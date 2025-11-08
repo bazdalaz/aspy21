@@ -41,3 +41,9 @@ Thumbs.db
 
 # Auto-generated version file
 src/aspy21/_version.py
+
+# coverage
+.coverage
+.coverage.xml
+.coverage.xml.gz
+coverage.json
