@@ -4,6 +4,10 @@ on:
   push:
     branches: [ main, develop ]
   pull_request:
+  workflow_call:  # the release workflow runs the full matrix before publishing
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -20,10 +24,10 @@ jobs:
     name: test (${{ matrix.python-version }}, ${{ matrix.resolution }})
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.2  # no floating major tags since v8
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2 (no floating major tags since v8)
 
       - name: Install locked dependencies
         if: matrix.resolution == 'locked'
@@ -51,7 +55,7 @@ jobs:
         run: pytest --cov=aspy21 --cov-report=xml --cov-report=term
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         if: matrix.python-version == '3.13' && matrix.resolution == 'locked'
         with:
           files: ./coverage.xml
