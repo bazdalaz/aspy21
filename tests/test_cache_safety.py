@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import logging
 from datetime import datetime, timedelta
 from typing import Any
@@ -13,6 +14,7 @@ import respx
 
 from aspy21 import AspenCache, AspenClient, CacheConfig
 from aspy21.cache import CacheEntry
+from aspy21.client import _object_token, _object_tokens
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 START = "2025-01-01 00:00:00"
@@ -142,18 +144,49 @@ class TestCredentialsInCacheKey:
         http_a.close()
         http_b.close()
 
-    def test_unhashable_auth_gets_own_identity(self):
-        """An Auth that cannot be a weak mapping key is not shared, not even with itself."""
+    def test_equal_auth_objects_get_own_identity(self):
+        """Objects are told apart by identity: equal Auth objects may send other credentials."""
 
+        class EqualAuth(httpx.Auth):
+            def __init__(self, password: str) -> None:
+                self.password = password
+
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, EqualAuth)
+
+            def __hash__(self) -> int:
+                return 0
+
+        a, b = EqualAuth("a"), EqualAuth("b")
+        with _client(auth=a) as c1, _client(auth=b) as c2, _client(auth=a) as c3:
+            assert c1._client_cache_identity() != c2._client_cache_identity()
+            assert c1._client_cache_identity() == c3._client_cache_identity()
+
+    def test_unhashable_auth_shared_by_identity(self):
         class UnhashableAuth(httpx.Auth):
-            def __eq__(self, other: object) -> bool:  # defining __eq__ drops __hash__
-                return self is other
+            __hash__ = None  # type: ignore[assignment]
 
         auth = UnhashableAuth()
         with _client(auth=auth) as c1, _client(auth=auth) as c2:
-            assert c1._client_cache_identity() != c2._client_cache_identity()
-            # Stable for one client, so invalidate_cache() matches its entries
-            assert c1._client_cache_identity() == c1._client_cache_identity()
+            assert c1._client_cache_identity() == c2._client_cache_identity()
+
+    def test_unweakrefable_object_gets_new_token(self):
+        """An object that cannot be weakly referenced is never shared."""
+
+        class Slotted:
+            __slots__ = ()
+
+        obj = Slotted()
+        assert _object_token(obj) != _object_token(obj)
+
+    def test_token_dropped_when_object_collected(self):
+        auth = httpx.BasicAuth("alice", "a")
+        key = id(auth)
+        _object_token(auth)
+        assert key in _object_tokens
+        del auth
+        gc.collect()
+        assert key not in _object_tokens
 
     @respx.mock
     def test_search_different_credentials_not_shared(self, mock_api):
@@ -286,6 +319,11 @@ class TestHistoricalAfter:
 
     def test_default(self):
         assert CacheConfig().historical_after == 3600
+
+    def test_positional_arguments_keep_meaning(self):
+        config = CacheConfig(True, 100, 600)
+        assert config.ttl_search == 600
+        assert config.historical_after == 3600
 
     @pytest.mark.parametrize("value", [-1, 1.5, True, "60", None])
     def test_invalid_rejected(self, value):
