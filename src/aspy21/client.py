@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import numbers
 import os
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -31,6 +32,25 @@ logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT = 30.0  # seconds
 
 _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
+
+_AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG)
+
+
+def _is_integer(value: object) -> bool:
+    """Whether value is an integer (numpy integers included), not a bool."""
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
+def _check_interval(interval: object) -> None:
+    """Raise ValueError unless interval is None or a positive integer."""
+    if interval is not None and (not _is_integer(interval) or interval <= 0):  # type: ignore[operator]
+        raise ValueError(f"interval must be a positive integer (seconds), got {interval!r}")
+
+
+def _check_limit(limit: object, minimum: int) -> None:
+    """Raise ValueError unless limit is an integer of at least minimum."""
+    if not _is_integer(limit) or limit < minimum:  # type: ignore[operator]
+        raise ValueError(f"limit must be an integer of at least {minimum}, got {limit!r}")
 
 
 @functools.cache
@@ -406,6 +426,61 @@ class AspenClient:
 
         return self._cache.invalidate_where(matches)
 
+    def _resolve_read_args(
+        self,
+        *,
+        start: str | None,
+        end: str | None,
+        interval: int | None,
+        limit: int,
+        read_type: ReaderType,
+    ) -> tuple[ReaderType, str | None, str | None]:
+        """Check read arguments and resolve the read type and server-time range.
+
+        Runs before the cache lookup and any request, so invalid calls never reach the
+        cache or IP.21.
+
+        Returns:
+            The effective read type and start/end as ISO server-local times (end is the
+            current time when only start is given)
+
+        Raises:
+            ValueError: If an argument is invalid (see read())
+        """
+        _check_interval(interval)
+        _check_limit(limit, 0)
+
+        if read_type == ReaderType.SNAPSHOT and (start is not None or end is not None):
+            raise ValueError("SNAPSHOT reads current values; omit start and end")
+        if start is None and end is not None:
+            raise ValueError("end requires start; omit both to read current values")
+
+        if start is None:
+            if read_type != ReaderType.SNAPSHOT:
+                logger.info("No start/end provided; defaulting to SNAPSHOT read")
+            return ReaderType.SNAPSHOT, None, None
+
+        # IP.21 interprets query times as server local time
+        start_ts = to_server_time(start, self.server_timezone)
+        if end is None:
+            end_ts = server_now(self.server_timezone)
+            logger.debug(f"End time not provided, using current time: {end_ts}")
+        else:
+            end_ts = to_server_time(end, self.server_timezone)
+
+        if end_ts < start_ts:
+            raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
+        if (
+            read_type in _AGGREGATE_TYPES
+            and interval is None
+            and end_ts - start_ts < pd.Timedelta(seconds=1)
+        ):
+            raise ValueError(
+                "Aggregate reads without interval need end at least 1 second after start"
+            )
+
+        return read_type, start_ts.isoformat(), end_ts.isoformat()
+
     @overload
     def read(
         self,
@@ -473,11 +548,13 @@ class AspenClient:
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
                 for AVG, MIN, MAX and RNG, the length of each aggregate period (without it,
                 one value covers start to end). IP.21 stamps each aggregate at the end of
-                its period. Leave it unset for RAW and SNAPSHOT reads.
+                its period. A positive whole number when given. Leave it unset for RAW and
+                SNAPSHOT reads.
             read_type: Type of data retrieval (default: INT)
                 - RAW: Values as stored in the historian
                 - INT: Interpolated values
-                - SNAPSHOT: Current values (also used when start and end are omitted)
+                - SNAPSHOT: Current values (also used when start and end are omitted);
+                  takes no start or end
                 - AVG, MIN, MAX, RNG: Aggregates (average, minimum, maximum, max - min)
             include: Field inclusion options (default: NONE)
                 - NONE: Include only timestamp and value
@@ -487,7 +564,7 @@ class AspenClient:
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
                 read. For several tags, tags cut short by the shared query are read again
-                one at a time.
+                one at a time. 0 means no limit.
             output: Output format (default: JSON)
                 - JSON: Return as list of dictionaries
                 - DATAFRAME: Return as pandas DataFrame
@@ -512,7 +589,10 @@ class AspenClient:
             An empty DataFrame or list when no tag returned data.
 
         Raises:
-            ValueError: If tags is empty or datasource is not set
+            ValueError: If tags is empty or datasource is not set; if end is given without
+                start, or start or end with read_type=SNAPSHOT; if end is before start, or
+                an aggregate read without interval covers less than 1 second; if interval
+                is not a positive integer or limit is not an integer of at least 0
             AspenSqlError: If IP.21 rejects the query (an AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
@@ -552,25 +632,9 @@ class AspenClient:
         # Convert output enum to boolean for internal use
         as_df = output == OutputFormat.DATAFRAME
 
-        # Auto-detect SNAPSHOT reads when start/end not provided
-        effective_read_type = read_type
-        if start is None and end is None:
-            if effective_read_type != ReaderType.SNAPSHOT:
-                logger.info(
-                    "No start/end provided; defaulting to SNAPSHOT read for %d tag(s)",
-                    len(tags),
-                )
-            effective_read_type = ReaderType.SNAPSHOT
-        elif start is not None and end is None:
-            # If start provided but end omitted, use current time
-            end = server_now(self.server_timezone).isoformat()
-            logger.debug(f"End time not provided, using current time: {end}")
-
-        # IP.21 interprets query times as server local time
-        if start is not None:
-            start = to_server_time(start, self.server_timezone).isoformat()
-        if end is not None:
-            end = to_server_time(end, self.server_timezone).isoformat()
+        effective_read_type, start, end = self._resolve_read_args(
+            start=start, end=end, interval=interval, limit=limit, read_type=read_type
+        )
 
         logger.debug(f"Tags: {tags}")
         logger.debug(f"Reader type: {effective_read_type.value}, Interval: {interval}")
@@ -885,9 +949,11 @@ class AspenClient:
             case_sensitive: Whether tag name matching should be case-sensitive (default: False).
                            Only applies to Browse endpoint (tag-only search).
             limit: In search-only mode: max number of tags to return (default: 10000).
-                   In hybrid mode: max number of rows per tag (default: 10000).
+                   In hybrid mode: max number of tags and max number of rows per tag
+                   (default: 10000). Must be at least 1.
             start: Start timestamp for data retrieval. When provided, triggers hybrid mode.
             end: End timestamp for data retrieval. If omitted, defaults to current time.
+                Requires start.
             interval: Interval in seconds for INT and aggregate reads (see read()).
             read_type: Type of data retrieval in hybrid mode (default: INT); see read().
             include: Field inclusion options (default: NONE).
@@ -908,7 +974,9 @@ class AspenClient:
             - An empty list or DataFrame when no tags match
 
         Raises:
-            ValueError: If datasource is not configured
+            ValueError: If datasource is not configured; if limit is not an integer of at
+                least 1; if end is given without start; in hybrid mode, for the invalid
+                read arguments listed in read(). Raised before any request
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
             AspenSqlError: If IP.21 reports an error for a description search or the read
@@ -947,6 +1015,16 @@ class AspenClient:
                 "Datasource is required for search. "
                 "Please set datasource when creating AspenClient: "
                 "AspenClient(base_url=..., datasource='your_datasource')"
+            )
+
+        _check_limit(limit, 1)
+        if start is None:
+            if end is not None:
+                raise ValueError("end requires start; give start to read data for the tags")
+        else:
+            # Hybrid mode: check the read arguments before searching
+            self._resolve_read_args(
+                start=start, end=end, interval=interval, limit=limit, read_type=read_type
             )
 
         # Determine if we need descriptions for search results
