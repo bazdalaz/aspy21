@@ -106,6 +106,10 @@ class SqlSnapshotResponseParser(ResponseParser):
             logger.warning("Snapshot SQL response contained no values")
             return pd.DataFrame(), descriptions
 
+        # Columns follow the requested order, not the order of the response rows
+        values = {name: values[name] for name in tag_names if name in values}
+        status_map = {name: status_map[name] for name in tag_names if name in status_map}
+
         # Build single-row DataFrame at snapshot time
         df = pd.DataFrame([values])
         df.index = pd.DatetimeIndex([snapshot_time], name="time")
