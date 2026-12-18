@@ -47,10 +47,10 @@ def _check_interval(interval: object) -> None:
         raise ValueError(f"interval must be a positive integer (seconds), got {interval!r}")
 
 
-def _check_limit(limit: object, minimum: int) -> None:
-    """Raise ValueError unless limit is an integer of at least minimum."""
-    if not _is_integer(limit) or limit < minimum:  # type: ignore[operator]
-        raise ValueError(f"limit must be an integer of at least {minimum}, got {limit!r}")
+def _check_limit(limit: object) -> None:
+    """Raise ValueError unless limit is a positive integer."""
+    if not _is_integer(limit) or limit < 1:  # type: ignore[operator]
+        raise ValueError(f"limit must be an integer of at least 1, got {limit!r}")
 
 
 @functools.cache
@@ -448,7 +448,7 @@ class AspenClient:
             ValueError: If an argument is invalid (see read())
         """
         _check_interval(interval)
-        _check_limit(limit, 0)
+        _check_limit(limit)
 
         if read_type == ReaderType.SNAPSHOT and (start is not None or end is not None):
             raise ValueError("SNAPSHOT reads current values; omit start and end")
@@ -564,7 +564,7 @@ class AspenClient:
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
                 read. For several tags, tags cut short by the shared query are read again
-                one at a time. 0 means no limit.
+                one at a time. Must be at least 1.
             output: Output format (default: JSON)
                 - JSON: Return as list of dictionaries
                 - DATAFRAME: Return as pandas DataFrame
@@ -592,7 +592,7 @@ class AspenClient:
             ValueError: If tags is empty or datasource is not set; if end is given without
                 start, or start or end with read_type=SNAPSHOT; if end is before start, or
                 an aggregate read without interval covers less than 1 second; if interval
-                is not a positive integer or limit is not an integer of at least 0
+                is not a positive integer or limit is not an integer of at least 1
             AspenSqlError: If IP.21 rejects the query (an AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
@@ -1017,7 +1017,7 @@ class AspenClient:
                 "AspenClient(base_url=..., datasource='your_datasource')"
             )
 
-        _check_limit(limit, 1)
+        _check_limit(limit)
         if start is None:
             if end is not None:
                 raise ValueError("end requires start; give start to read data for the tags")
