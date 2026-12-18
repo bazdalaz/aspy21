@@ -56,8 +56,8 @@ class SnapshotReader(BaseReader):
         """Check if this reader handles snapshot reads."""
         from ..models import ReaderType as RT
 
-        # Handle SNAPSHOT reads or reads without start/end
-        return read_type == RT.SNAPSHOT or (start is None or end is None)
+        # Handle SNAPSHOT reads or reads with neither start nor end
+        return read_type == RT.SNAPSHOT or (start is None and end is None)
 
     def read(
         self,

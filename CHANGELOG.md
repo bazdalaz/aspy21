@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `read()` and `search()` raise `ValueError` for invalid arguments before checking the
+  cache or sending a request: `end` without `start`; `start` or `end` with
+  `read_type=SNAPSHOT`; `end` before `start`; an aggregate read without `interval` that
+  covers less than one second; an `interval` that is not a positive integer; a `limit`
+  below 0 for `read()` (0 still means no limit) or below 1 for `search()`, or one that is
+  not an integer. `search()` checks the read arguments in hybrid mode before searching
+
+### Fixed
+- `read()` with `end` but no `start`, or with `read_type=SNAPSHOT` and a time range,
+  returned the current values stamped with the current time and, with the cache on and a
+  past `end`, cached them as history for 24 hours
+- Negative, zero or fractional `interval` and negative `limit` values were sent to IP.21
+  (for example `interval=0.5` became `period=0`, `limit=-1` became `m="-1"`)
+- `search(limit=0)` returned no tags; it is now rejected
+
 ## [0.1.0] - 2026-10-26
 
 First minor release. 0.1.x releases only add fixes; breaking changes go to 0.2.0 (see

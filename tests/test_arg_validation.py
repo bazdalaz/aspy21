@@ -1,0 +1,235 @@
+"""read() and search() reject invalid arguments before the cache and any request."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import numpy as np
+import pytest
+import respx
+
+from aspy21 import AspenClient, ReaderType
+from aspy21.readers import SnapshotReader
+
+BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
+START = "2025-01-01 00:00:00"
+END = "2025-01-01 02:00:00"
+
+SQL_ROWS = [
+    {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "value": 10.5, "quality": 0},
+    {"ts": "2025-01-01T01:00:00Z", "name": "TAG1", "value": 11.5, "quality": 0},
+]
+BROWSE_RESPONSE = {"data": {"tags": [{"t": "TAG1", "n": "Tag 1"}]}}
+
+
+def _client(**kwargs: Any) -> AspenClient:
+    kwargs.setdefault("base_url", BASE_URL)
+    kwargs.setdefault("datasource", "IP21")
+    return AspenClient(**kwargs)
+
+
+@pytest.fixture
+def routes():
+    """SQL and Browse routes; tests check which were called."""
+    with respx.mock(assert_all_called=False) as mock_api:
+        sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=SQL_ROWS))
+        browse = mock_api.get(f"{BASE_URL}/Browse").mock(
+            return_value=httpx.Response(200, json=BROWSE_RESPONSE)
+        )
+        yield sql, browse
+
+
+def _assert_no_request(routes) -> None:
+    for route in routes:
+        assert not route.called
+
+
+class TestReadTimeRange:
+    @pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.INT, ReaderType.AVG])
+    def test_end_without_start(self, routes, read_type):
+        with _client() as client, pytest.raises(ValueError, match="end requires start"):
+            client.read(["TAG1"], end=END, read_type=read_type)
+        _assert_no_request(routes)
+
+    def test_end_without_start_not_cached(self, routes):
+        """An end-only read once returned current values and cached them for 24 h."""
+        with _client(cache=True) as client:
+            with pytest.raises(ValueError, match="end requires start"):
+                client.read(["TAG1"], end=END, read_type=ReaderType.RAW)
+            stats = client.get_cache_stats()
+        assert stats is not None
+        assert stats["size"] == 0
+        assert stats["total_requests"] == 0
+        _assert_no_request(routes)
+
+    @pytest.mark.parametrize(
+        "times", [{"start": START, "end": END}, {"start": START}, {"end": END}]
+    )
+    def test_snapshot_with_times(self, routes, times):
+        with _client() as client, pytest.raises(ValueError, match="SNAPSHOT"):
+            client.read(["TAG1"], read_type=ReaderType.SNAPSHOT, **times)
+        _assert_no_request(routes)
+
+    def test_snapshot_with_range_not_cached(self, routes):
+        with _client(cache=True) as client:
+            with pytest.raises(ValueError, match="SNAPSHOT"):
+                client.read(["TAG1"], start=START, end=END, read_type=ReaderType.SNAPSHOT)
+            stats = client.get_cache_stats()
+        assert stats is not None
+        assert stats["size"] == 0
+        _assert_no_request(routes)
+
+    def test_end_before_start(self, routes):
+        with _client() as client, pytest.raises(ValueError, match="before start"):
+            client.read(["TAG1"], start=END, end=START)
+        _assert_no_request(routes)
+
+    def test_end_before_start_after_time_zone_conversion(self, routes):
+        """Times are compared as server times: 00:30+01:00 is before 00:00 UTC."""
+        with (
+            _client(server_timezone="UTC") as client,
+            pytest.raises(ValueError, match="before start"),
+        ):
+            client.read(
+                ["TAG1"], start="2025-01-01T00:00:00+00:00", end="2025-01-01T00:30:00+01:00"
+            )
+        _assert_no_request(routes)
+
+    def test_future_start_without_end(self, routes):
+        with _client() as client, pytest.raises(ValueError, match="before start"):
+            client.read(["TAG1"], start="2999-01-01 00:00:00")
+        _assert_no_request(routes)
+
+    @pytest.mark.parametrize("end", [START, "2025-01-01 00:00:00.500"])
+    @pytest.mark.parametrize("read_type", [ReaderType.AVG, ReaderType.MIN, ReaderType.RNG])
+    def test_aggregate_without_interval_under_one_second(self, routes, end, read_type):
+        with _client() as client, pytest.raises(ValueError, match="1 second"):
+            client.read(["TAG1"], start=START, end=end, read_type=read_type)
+        _assert_no_request(routes)
+
+    def test_aggregate_with_interval_and_equal_times_allowed(self, routes):
+        with _client() as client:
+            client.read(["TAG1"], start=START, end=START, interval=60, read_type=ReaderType.AVG)
+        assert routes[0].called
+
+    def test_aggregate_without_interval_one_second_allowed(self, routes):
+        with _client() as client:
+            client.read(["TAG1"], start=START, end="2025-01-01 00:00:01", read_type=ReaderType.MAX)
+        assert routes[0].called
+
+    def test_int_with_equal_times_allowed(self, routes):
+        with _client() as client:
+            client.read(["TAG1"], start=START, end=START)
+        assert routes[0].called
+
+
+class TestReadIntervalAndLimit:
+    @pytest.mark.parametrize("interval", [0, -5, 0.5, 60.0, "60", True, False])
+    def test_invalid_interval(self, routes, interval):
+        with _client() as client, pytest.raises(ValueError, match="interval"):
+            client.read(["TAG1"], start=START, end=END, interval=interval)
+        _assert_no_request(routes)
+
+    def test_invalid_interval_on_snapshot(self, routes):
+        with _client() as client, pytest.raises(ValueError, match="interval"):
+            client.read(["TAG1"], interval=-1)
+        _assert_no_request(routes)
+
+    @pytest.mark.parametrize("limit", [-1, 1.5, 100.0, "10", True, None])
+    def test_invalid_limit(self, routes, limit):
+        with _client() as client, pytest.raises(ValueError, match="limit"):
+            client.read(["TAG1"], start=START, end=END, limit=limit)
+        _assert_no_request(routes)
+
+    def test_invalid_arguments_never_touch_cache(self, routes):
+        with _client(cache=True) as client:
+            with pytest.raises(ValueError, match="interval"):
+                client.read(["TAG1"], start=START, end=END, interval=0)
+            stats = client.get_cache_stats()
+        assert stats is not None
+        assert stats["total_requests"] == 0
+
+    def test_limit_zero_means_no_limit(self, routes):
+        with _client() as client:
+            result = client.read(["TAG1"], start=START, end=END, read_type=ReaderType.RAW, limit=0)
+        assert len(result) == 2
+        assert 'm="0"' in routes[0].calls.last.request.content.decode()
+
+    def test_numpy_integers_accepted(self, routes):
+        with _client() as client:
+            client.read(
+                ["TAG1"],
+                start=START,
+                end=END,
+                interval=np.int64(60),  # pyright: ignore[reportArgumentType]
+                limit=np.int32(10),  # pyright: ignore[reportArgumentType]
+            )
+        assert "period=600" in routes[0].calls.last.request.content.decode()
+
+
+class TestSearch:
+    @pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+    def test_invalid_limit_search_only(self, routes, limit):
+        with _client() as client, pytest.raises(ValueError, match="at least 1"):
+            client.search(tag="TAG*", limit=limit)
+        _assert_no_request(routes)
+
+    @pytest.mark.parametrize("limit", [0, -1])
+    def test_invalid_limit_description_search(self, routes, limit):
+        with _client() as client, pytest.raises(ValueError, match="at least 1"):
+            client.search(description="temp", limit=limit)
+        _assert_no_request(routes)
+
+    @pytest.mark.parametrize("limit", [0, -1])
+    def test_invalid_limit_hybrid(self, routes, limit):
+        with _client() as client, pytest.raises(ValueError, match="at least 1"):
+            client.search(tag="TAG*", start=START, end=END, limit=limit)
+        _assert_no_request(routes)
+
+    def test_end_without_start(self, routes):
+        with _client() as client, pytest.raises(ValueError, match="end requires start"):
+            client.search(tag="TAG*", end=END)
+        _assert_no_request(routes)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"interval": 0}, "interval"),
+            ({"interval": 0.5}, "interval"),
+            ({"start": END, "end": START}, "before start"),
+            ({"read_type": ReaderType.SNAPSHOT}, "SNAPSHOT"),
+            ({"read_type": ReaderType.AVG, "end": START}, "1 second"),
+        ],
+    )
+    def test_hybrid_checks_before_searching(self, routes, kwargs, match):
+        args = {"start": START, "end": END, **kwargs}
+        with _client() as client, pytest.raises(ValueError, match=match):
+            client.search(tag="TAG*", **args)
+        _assert_no_request(routes)
+
+    def test_valid_hybrid_still_reads(self, routes):
+        with _client() as client:
+            result = client.search(tag="TAG*", start=START, end=END, interval=60, limit=1)
+        assert routes[1].called
+        assert routes[0].called
+        assert result
+
+
+class TestSnapshotReaderCanHandle:
+    @pytest.mark.parametrize(
+        ("start", "end"), [(None, "2025-01-02"), ("2025-01-01", None), ("2025-01-01", "2025-01-02")]
+    )
+    def test_history_read_with_any_time_not_handled(self, start, end):
+        with httpx.Client() as http_client:
+            reader = SnapshotReader(
+                base_url="https://aspen.local", datasource="IP21", http_client=http_client
+            )
+            assert not reader.can_handle(ReaderType.RAW, start=start, end=end)
+
+    def test_no_times_handled(self):
+        with httpx.Client() as http_client:
+            reader = SnapshotReader(
+                base_url="https://aspen.local", datasource="IP21", http_client=http_client
+            )
+            assert reader.can_handle(ReaderType.INT, start=None, end=None)
