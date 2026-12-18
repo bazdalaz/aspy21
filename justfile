@@ -108,29 +108,19 @@ version:
 # Show next version for different bump types
 version-next:
     #!/usr/bin/env -S uv run python
-    import re
-    from setuptools_scm import get_version
+    import sys
 
-    current = get_version()
-    # Remove .dev suffix if present
-    current = re.sub(r'\.dev.*', '', current)
-    # Parse version
-    match = re.match(r'(\d+)\.(\d+)\.(\d+)((?:a|b|rc)(\d+))?', current)
-    if match:
-        major, minor, patch, pre, pre_num = match.groups()
-        major, minor, patch = int(major), int(minor), int(patch)
-        pre_num = int(pre_num) if pre_num else 0
+    sys.path.insert(0, "scripts")
+    from bump_version import last_tag, next_version
 
-        print(f"Current: {current}")
-        print(f"\nNext versions:")
-        print(f"  major:   v{major + 1}.0.0")
-        print(f"  minor:   v{major}.{minor + 1}.0")
-        print(f"  patch:   v{major}.{minor}.{patch + 1}")
-        if pre:
-            print(f"  {pre[:-1]}:      v{major}.{minor}.{patch}{pre[:-1]}{pre_num + 1}")
-        else:
-            print(f"  beta:    v{major}.{minor}.{patch + 1}b1")
-            print(f"  rc:      v{major}.{minor}.{patch + 1}rc1")
+    current = last_tag()
+    print(f"Last tag: {current}\n")
+    print("Next versions:")
+    for part in ("major", "minor", "patch", "beta", "rc", "release"):
+        try:
+            print(f"  {part + ':':9}{next_version(current, part)}")
+        except ValueError:
+            pass
 
 # Bump version (create git tag)
 # Usage: just bump <major|minor|patch|beta|rc|release> [--yes] [--push]
@@ -145,4 +135,4 @@ tag TAG:
     echo "Creating tag: {{TAG}}"
     git tag -a {{TAG}} -m "Release {{TAG}}"
     echo "✓ Tag created"
-    echo "Push with: git push && git push --tags"
+    echo "Push with: git push && git push origin {{TAG}}"
