@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so they no longer appear in log messages or cache keys. They are still sent as before:
   as `auth` when none is given (an explicit `auth` takes precedence, with a warning), and
   by a provided `http_client` that has no auth of its own
+- `AspenClient` logs a warning when `verify_ssl=False`, and when credentials (`auth`, or
+  credentials in `base_url`) are sent over a plain `http://` base URL, in clear text
+- README: `DEBUG` logs contain full SQL queries and returned values
 
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
@@ -42,6 +45,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search(limit=0)` returned no tags
 - Empty search results are no longer cached, as for reads
 - Cache keys use the full SHA-256 digest instead of its first 64 bits
+- `read()` reads a tag listed more than once (also in a different case) once, under its
+  first spelling. Repeats gave repeated JSON records and duplicate DataFrame columns
+- `read()` and `invalidate_cache()` raise `ValueError` for a single string as `tags`;
+  `read("TAG1")` read one tag per character and returned nothing
+- `read()` and `search()` accept `read_type`, `include` and `output` as plain strings
+  such as `"RAW"`, and raise `ValueError` for unknown values. `read_type="RAW"` failed with
+  `AttributeError`, and unknown values were silently treated as the default
+- A `Retry-After: nan` or `inf` header no longer makes a retry fail with `ValueError`; the
+  usual backoff is used
+- `search()` raises `AspenBrowseError` for a Browse response that is `null`, a string or a
+  list, or has tag entries that are not objects, instead of `TypeError` or
+  `AttributeError`
+- `search()` returns an empty description for a tag without one; it returned the tag's map
+  type
+- Messages are no longer printed twice after `configure_logging()` when the application
+  has a handler on the root logger: the handler it adds stops aspy21 messages from also
+  reaching the root logger
+- Snapshot DataFrame columns follow the order of the requested tags, not the order of the
+  server's response
+- Assigning `base_url`, `datasource`, `server_timezone` or `retries` on a client after
+  creation applies to reads too; before, only `search()` and the cache keys used the new
+  value, while reads kept the old one. The new value is checked as at creation
 
 ## [0.1.0] - 2026-10-26
 
