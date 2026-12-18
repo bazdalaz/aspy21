@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any
 
@@ -59,6 +60,9 @@ def _retry_after(exc: BaseException | None) -> float | None:
         seconds = float(value)
     except ValueError:
         # HTTP-date values are rare for these responses; fall back to backoff
+        return None
+    if not math.isfinite(seconds):
+        # "nan" and "inf" parse as floats but are not usable waits
         return None
     return min(max(seconds, 0.0), RETRY_AFTER_MAX)
 
