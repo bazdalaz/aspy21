@@ -74,23 +74,37 @@ def _default_ssl_context() -> ssl.SSLContext:
 # memory, and a keyed digest stored in entry params cannot be cracked offline
 _CREDENTIALS_KEY = secrets.token_bytes(32)
 
-# One random token per Auth object or provided http_client, used in cache keys. Kept in a
-# weak mapping instead of using id(), which a later object could reuse
-_object_tokens: weakref.WeakKeyDictionary[object, str] = weakref.WeakKeyDictionary()
+# One random token per Auth object or provided http_client, used in cache keys. Keyed by
+# id() and checked against a weak reference, so objects that compare equal still get
+# different tokens and a later object reusing a freed id does not inherit one
+_object_tokens: dict[int, tuple[weakref.ref[object], str]] = {}
 _object_tokens_lock = threading.Lock()
+
+
+def _forget_object_token(key: int, ref: weakref.ref[object]) -> None:
+    """Drop the token of a collected object (weakref callback, so no lock: see below)."""
+    # Called during garbage collection, possibly while this thread holds the lock;
+    # _object_token() checks the reference, so a stale entry is harmless anyway
+    entry = _object_tokens.get(key)
+    if entry is not None and entry[0] is ref:
+        _object_tokens.pop(key, None)
 
 
 def _object_token(obj: object) -> str:
     """Return the cache identity token of an Auth object or http_client."""
+    key = id(obj)
     with _object_tokens_lock:
+        entry = _object_tokens.get(key)
+        if entry is not None and entry[0]() is obj:
+            return entry[1]
+        token = f"object:{uuid.uuid4().hex}"
         try:
-            token = _object_tokens.get(obj)
-            if token is None:
-                token = _object_tokens[obj] = f"object:{uuid.uuid4().hex}"
-            return token
+            ref = weakref.ref(obj, functools.partial(_forget_object_token, key))
         except TypeError:
             # Cannot be weakly referenced: entries are not shared with other clients
-            return f"object:{uuid.uuid4().hex}"
+            return token
+        _object_tokens[key] = (ref, token)
+        return token
 
 
 def _credentials_identity(

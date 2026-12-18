@@ -38,6 +38,11 @@ class CacheConfig:
     Attributes:
         enabled: Enable/disable caching (default: True)
         max_size: Maximum number of cache entries (default: 1000)
+        ttl_search: TTL for search results in seconds (default: 3600 = 1h)
+        ttl_metadata: Not used; kept for compatibility
+        ttl_historical: TTL for RAW and INT reads in seconds (default: 86400 = 24h)
+        ttl_snapshot: Not used: snapshot reads are not cached; kept for compatibility
+        ttl_aggregates: TTL for AVG, MIN, MAX and RNG reads in seconds (default: 86400 = 24h)
         historical_after: How long ago, in seconds, a read must end to be cached
             (default: 3600 = 1h). IP.21 can archive values late: store-and-forward
             replays values buffered during an interface outage, and compression holds
@@ -47,21 +52,17 @@ class CacheConfig:
             local time) is compared with this machine's local clock: if the two are in
             different zones, the margin is shifted by the difference. Set
             ``server_timezone`` on the client to compare correctly.
-        ttl_search: TTL for search results in seconds (default: 3600 = 1h)
-        ttl_metadata: Not used; kept for compatibility
-        ttl_historical: TTL for RAW and INT reads in seconds (default: 86400 = 24h)
-        ttl_snapshot: Not used: snapshot reads are not cached; kept for compatibility
-        ttl_aggregates: TTL for AVG, MIN, MAX and RNG reads in seconds (default: 86400 = 24h)
     """
 
     enabled: bool = True
     max_size: int = 1000
-    historical_after: int = 3600  # 1 hour
     ttl_search: int = 3600  # 1 hour
     ttl_metadata: int = 3600  # 1 hour
     ttl_historical: int = 86400  # 24 hours
     ttl_snapshot: int = 60  # 1 minute
     ttl_aggregates: int = 86400  # 24 hours
+    # Last, so positional arguments keep their meaning
+    historical_after: int = 3600  # 1 hour
 
     def __post_init__(self) -> None:
         """Validate the settle margin."""
