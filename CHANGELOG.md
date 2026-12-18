@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache or sending a request: `end` without `start`; `start` or `end` with
   `read_type=SNAPSHOT`; `end` before `start`; an aggregate read without `interval` that
   covers less than one second; an `interval` that is not a positive integer; a `limit`
-  below 1 or not an integer (`limit=0` is no longer accepted). `search()` checks the read arguments in hybrid mode before searching
+  below 1 or not an integer (`limit=0` is no longer accepted). `search()` checks the read
+  arguments in hybrid mode before searching
 
 ### Fixed
 - `read()` with `end` but no `start`, or with `read_type=SNAPSHOT` and a time range,
