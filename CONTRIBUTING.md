@@ -298,14 +298,15 @@ The version comes from the git tag (setuptools-scm); there is no version to edit
 
 1. Move the `[Unreleased]` entries in `CHANGELOG.md` under the new version and update the
    compare links at the bottom
-2. Merge to `main` with CI passing (the release workflow does not run the tests)
+2. Merge to `main` with CI passing (the release workflow runs the tests again)
 3. Create and push a tag:
    ```bash
    git tag -a v0.2.0 -m "Release v0.2.0"
    git push origin v0.2.0
    ```
-4. GitHub Actions builds the distribution packages and publishes them to PyPI. Pushing the tag
-   publishes the release; a version cannot be uploaded to PyPI twice
+4. GitHub Actions runs the full test matrix, then builds the distribution packages and publishes
+   them to PyPI from the `pypi` environment. Pushing the tag publishes the release (after the
+   tests pass); a version cannot be uploaded to PyPI twice
 
 ## Getting Help
 
