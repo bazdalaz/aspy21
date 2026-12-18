@@ -11,11 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clients sharing one `AspenCache` with different credentials no longer get each other's
   cached reads and searches. Cache keys include the credentials: a keyed digest of an
   `auth=(user, password)` tuple (the password itself is never stored), or the identity of
-  an `httpx.Auth` object or `http_client`, so only clients using the same tuple or object
-  share entries
-- Credentials in `base_url` (`https://user:password@server/...`) are moved into `auth` and
-  removed from the URL, so they no longer appear in log messages or cache keys. Passing
-  them together with `auth` or `http_client` raises `ValueError`
+  an `httpx.Auth` object or `http_client` and its current auth, so only clients using the
+  same tuple or object share entries
+- Credentials in `base_url` (`https://user:password@server/...`) are removed from the URL,
+  so they no longer appear in log messages or cache keys. They are still sent as before:
+  as `auth` when none is given (an explicit `auth` takes precedence, with a warning), and
+  by a provided `http_client` that has no auth of its own
 
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
