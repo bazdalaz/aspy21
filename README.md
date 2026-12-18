@@ -509,7 +509,8 @@ with AspenClient(base_url=url1, datasource="IP21", cache=shared_cache) as client
 
 Clients only share cached results when they use the same server, datasource and
 credentials: the same `(user, password)` tuple, or the same `httpx.Auth` object or
-`http_client` object. Two separate Auth objects or HTTP clients never share entries, even
+`http_client` object (with the same auth: replacing `http_client.auth` starts separate
+entries). Two separate Auth objects or HTTP clients never share entries, even
 with equal settings, because their credentials cannot be compared. Passwords are not
 stored in the cache: keys hold a keyed digest of the tuple.
 
@@ -603,7 +604,7 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `base_url` | str | required | URL of the ProcessData REST API, ending in `AtProcessDataREST.dll` |
-| `auth` | Auth\|tuple\|None | None | Authentication as (username, password) tuple or httpx Auth object. Credentials in `base_url` (`https://user:password@server/...`) are used as the tuple and removed from the URL |
+| `auth` | Auth\|tuple\|None | None | Authentication as (username, password) tuple or httpx Auth object. Credentials in `base_url` (`https://user:password@server/...`) are removed from the URL (so they are not logged) and used when `auth` is not given, or by an `http_client` without auth of its own |
 | `timeout` | float | 30.0 | Request timeout in seconds |
 | `verify_ssl` | bool | True | Whether to verify SSL certificates |
 | `datasource` | str\|None | None | IP.21 datasource name. Required: reads and searches raise `ValueError` without it |

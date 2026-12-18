@@ -107,44 +107,30 @@ def _object_token(obj: object) -> str:
         return token
 
 
-def _credentials_identity(
-    auth: Auth | tuple[str, str] | None, http_client: httpx.Client | None
-) -> str | None:
-    """Return the identity of the credentials a client sends, for cache keys.
+def _basic_identity(user: str, password: str) -> str:
+    """Return a keyed SHA-256 digest of basic auth credentials, never the password."""
+    data = json.dumps([str(user), str(password)]).encode()
+    return "basic:" + hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
 
-    Never contains a password: a (user, password) tuple gives a keyed SHA-256 digest.
-    """
-    if http_client is not None:
-        return _object_token(http_client)
+
+def _auth_identity(auth: Auth | tuple[str, str] | None) -> str | None:
+    """Return the cache identity of an auth argument: a digest or an object token."""
     if auth is None:
         return None
     if isinstance(auth, tuple):
-        data = json.dumps([str(part) for part in auth]).encode()
-        return "basic:" + hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
+        return _basic_identity(*auth)
     return _object_token(auth)
 
 
-def _split_url_credentials(
-    base_url: str, auth: Auth | tuple[str, str] | None, http_client: httpx.Client | None
-) -> tuple[str, Auth | tuple[str, str] | None]:
-    """Move credentials in base_url (http://user:pass@host/...) into auth.
+def _split_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
+    """Split credentials in base_url (http://user:pass@host/...) off the URL.
 
-    Returns the URL without them and the auth to use, so the password never reaches log
-    messages or cache keys.
-
-    Raises:
-        ValueError: If base_url has credentials and auth or http_client is also given
+    Returns the URL without them and the (user, password) tuple, or None if there are
+    none, so the password never reaches log messages or cache keys.
     """
     url = httpx.URL(base_url)
     if not url.userinfo:
-        return base_url, auth
-    if auth is not None:
-        raise ValueError("base_url contains credentials and auth is also given; pass only one")
-    if http_client is not None:
-        raise ValueError(
-            "base_url contains credentials, which are not applied to a provided "
-            "http_client; set auth on the httpx.Client instead"
-        )
+        return base_url, None
     stripped = str(url.copy_with(username=None, password=None))
     return stripped, (url.username, url.password)
 
@@ -206,8 +192,10 @@ class AspenClient:
                 e.g. "http://server/ProcessData/AtProcessDataREST.dll"
             auth: Authentication as (username, password) tuple or httpx Auth object.
                   If None, no authentication is used. Credentials in base_url
-                  (http://user:password@server/...) are used as the tuple and removed
-                  from the URL.
+                  (http://user:password@server/...) are removed from the URL, so they
+                  never appear in log messages or cache keys, and used as the tuple
+                  when auth is not given (auth takes precedence, as in httpx). With a
+                  provided http_client they are sent when it has no auth of its own.
             timeout: Request timeout in seconds (default: 30.0)
             verify_ssl: Whether to verify SSL certificates (default: True)
             datasource: IP.21 datasource name, e.g. "IP21". Required: read() and
@@ -234,9 +222,7 @@ class AspenClient:
                 timeouts, other HTTP errors and SQL errors are not retried.
 
         Raises:
-            ValueError: If retries is negative, server_timezone is not a known zone, or
-                base_url contains credentials (user:password@) while auth or
-                http_client is also given
+            ValueError: If retries is negative or server_timezone is not a known zone
             TypeError: If cache is not None, a bool, a CacheConfig or an AspenCache
 
         Example:
@@ -265,7 +251,16 @@ class AspenClient:
                 ...     http_client=http,
                 ... )
         """
-        base_url, auth = _split_url_credentials(base_url, auth, http_client)
+        base_url, url_credentials = _split_url_credentials(base_url)
+        # Sent by a provided http_client that has no auth of its own, as httpx would
+        self._url_credentials: tuple[str, str] | None = None
+        if url_credentials is not None:
+            if http_client is not None:
+                self._url_credentials = url_credentials
+            elif auth is not None:
+                logger.warning("base_url contains credentials; ignored because auth is given")
+            else:
+                auth = url_credentials
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.verify_ssl = verify_ssl
@@ -277,8 +272,14 @@ class AspenClient:
             raise ValueError(f"retries must be a non-negative integer, got {retries!r}")
         self.retries = retries
 
-        # Cached results are only shared with clients that send the same credentials
-        self._credentials_identity = _credentials_identity(auth, http_client)
+        # Cached results are only shared with clients that send the same credentials.
+        # Fixed for an own client; a provided one is checked each time (see
+        # _credentials_identity), as its auth can be replaced
+        self._auth_identity = _auth_identity(auth)
+
+        self._fallback_auth = (
+            httpx.BasicAuth(*self._url_credentials) if self._url_credentials else None
+        )
 
         # Support dependency injection of HTTP client
         self._owns_client = http_client is None
@@ -324,10 +325,12 @@ class AspenClient:
         )
 
         reader_args = (self.base_url, self.datasource, self._client, server_timezone)
+        fallback_auth = self._fallback_auth
         self._readers = [
-            SnapshotReader(*reader_args, retries=retries),
-            AggregatesReader(*reader_args, retries=retries),  # Check aggregates before history
-            SqlHistoryReader(*reader_args, retries=retries),
+            SnapshotReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
+            # Check aggregates before history
+            AggregatesReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
+            SqlHistoryReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
         ]
 
         logger.info(f"Initialized AspenClient for {self.base_url}")
@@ -426,8 +429,26 @@ class AspenClient:
         return {
             "base_url": self.base_url,
             "datasource": self.datasource,
-            "credentials": self._credentials_identity,
+            "credentials": self._credentials_identity(),
         }
+
+    def _credentials_identity(self) -> str | None:
+        """Return the identity of the credentials requests are sent with now.
+
+        A provided http_client is identified by its object and its current auth, so
+        replacing ``http_client.auth`` (a new tuple becomes a new Auth object) changes
+        the identity. Without auth of its own, credentials from base_url are sent.
+        """
+        if self._owns_client:
+            return self._auth_identity
+        client_auth = self._client.auth
+        if client_auth is not None:
+            sent = _object_token(client_auth)
+        elif self._url_credentials is not None:
+            sent = _basic_identity(*self._url_credentials)
+        else:
+            sent = None
+        return f"{_object_token(self._client)}|{sent}"
 
     def _read_cache_key_params(
         self,
@@ -870,6 +891,7 @@ class AspenClient:
                 "POST",
                 sql_url,
                 retries=self.retries,
+                fallback_auth=self._fallback_auth,
                 content=xml,
                 headers={"Content-Type": "text/xml"},
             )
@@ -1184,7 +1206,13 @@ class AspenClient:
             logger.debug(f"Query params: {params}")
 
             try:
-                response = send(self._client, "GET", browse_url, retries=self.retries)
+                response = send(
+                    self._client,
+                    "GET",
+                    browse_url,
+                    retries=self.retries,
+                    fallback_auth=self._fallback_auth,
+                )
                 logger.debug(f"Response status: {response.status_code}")
 
                 try:

@@ -34,6 +34,7 @@ class SnapshotReader(BaseReader):
         server_timezone: str | tzinfo | None = None,
         *,
         retries: int = 0,
+        fallback_auth: httpx.Auth | None = None,
     ):
         """Initialize snapshot reader with response parser.
 
@@ -43,8 +44,16 @@ class SnapshotReader(BaseReader):
             http_client: HTTP client for making requests
             server_timezone: Time zone of the IP.21 server, or None for this machine's zone
             retries: How many times to repeat a request that failed transiently
+            fallback_auth: Auth sent when http_client has no auth of its own
         """
-        super().__init__(base_url, datasource, http_client, server_timezone, retries=retries)
+        super().__init__(
+            base_url,
+            datasource,
+            http_client,
+            server_timezone,
+            retries=retries,
+            fallback_auth=fallback_auth,
+        )
         self.parser = SqlSnapshotResponseParser()
 
     def can_handle(

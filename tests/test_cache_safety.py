@@ -12,7 +12,7 @@ import httpx
 import pytest
 import respx
 
-from aspy21 import AspenCache, AspenClient, CacheConfig
+from aspy21 import AspenCache, AspenClient, CacheConfig, ReaderType
 from aspy21.cache import CacheEntry
 from aspy21.client import _object_token, _object_tokens
 
@@ -42,6 +42,10 @@ def _client(cache: Any = True, **kwargs: Any) -> AspenClient:
     kwargs.setdefault("base_url", BASE_URL)
     kwargs.setdefault("datasource", "IP21")
     return AspenClient(cache=cache, **kwargs)
+
+
+def _basic(user: str, password: str) -> str:
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
 
 
 def _entries(cache: AspenCache) -> list[CacheEntry]:
@@ -170,6 +174,27 @@ class TestCredentialsInCacheKey:
         with _client(auth=auth) as c1, _client(auth=auth) as c2:
             assert c1._client_cache_identity() == c2._client_cache_identity()
 
+    @respx.mock
+    def test_replaced_http_client_auth_not_shared(self, mock_api):
+        """Replacing http_client.auth later changes the identity, for reads and invalidation."""
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            httpx.Client(auth=("alice", "a")) as http,
+            _client(cache=shared, http_client=http) as client,
+        ):
+            client.read(["TAG1"], start=START, end=END)
+            http.auth = ("bob", "b")
+            client.read(["TAG1"], start=START, end=END)
+            assert len(mock_api.calls) == 2
+            # Only bob's entry belongs to the client now
+            assert client.invalidate_cache(tags=["TAG1"]) == 1
+            assert shared.get_stats()["size"] == 1
+
+    def test_http_client_identity_stable(self):
+        with httpx.Client(auth=("alice", "a")) as http, _client(http_client=http) as client:
+            assert client._client_cache_identity() == client._client_cache_identity()
+
     def test_unweakrefable_object_gets_new_token(self):
         """An object that cannot be weakly referenced is never shared."""
 
@@ -248,8 +273,7 @@ class TestCredentialsInBaseUrl:
             client.read(["TAG1"], start=START, end=END)
             client.search(tag="TEMP*")
 
-        expected = "Basic " + base64.b64encode(f"alice:{PASSWORD}".encode()).decode()
-        assert route.calls.last.request.headers["Authorization"] == expected
+        assert route.calls.last.request.headers["Authorization"] == _basic("alice", PASSWORD)
         assert caplog.records
         for record in caplog.records:
             assert PASSWORD not in record.getMessage()
@@ -270,15 +294,63 @@ class TestCredentialsInBaseUrl:
         ):
             assert c1._client_cache_identity() == c2._client_cache_identity()
 
-    def test_with_auth_raises(self):
-        with pytest.raises(ValueError, match="auth is also given") as exc_info:
-            AspenClient(self.URL_WITH_CREDENTIALS, datasource="IP21", auth=("bob", "b"))
-        assert PASSWORD not in str(exc_info.value)
+    @respx.mock
+    def test_auth_takes_precedence(self, mock_api, caplog):
+        """As in httpx, an explicit auth wins over credentials in the URL."""
+        caplog.set_level(logging.DEBUG)
+        route = _mock_sql(mock_api)
+        with _client(base_url=self.URL_WITH_CREDENTIALS, auth=("bob", "b")) as client:
+            assert client.base_url == BASE_URL
+            assert client.auth == ("bob", "b")
+            client.read(["TAG1"], start=START, end=END)
 
-    def test_with_http_client_raises(self):
-        with httpx.Client() as http, pytest.raises(ValueError, match="http_client") as exc_info:
-            AspenClient(self.URL_WITH_CREDENTIALS, datasource="IP21", http_client=http)
-        assert PASSWORD not in str(exc_info.value)
+        assert route.calls.last.request.headers["Authorization"] == _basic("bob", "b")
+        assert any("ignored because auth is given" in r.getMessage() for r in caplog.records)
+        for record in caplog.records:
+            assert PASSWORD not in record.getMessage()
+
+    @respx.mock
+    def test_sent_by_http_client_without_auth(self, mock_api, caplog):
+        """A provided http_client without auth sends the URL credentials, as httpx does."""
+        caplog.set_level(logging.DEBUG)
+        sql = _mock_sql(mock_api)
+        browse = _mock_browse(mock_api)
+        shared = AspenCache()
+        with (
+            httpx.Client() as http,
+            _client(cache=shared, base_url=self.URL_WITH_CREDENTIALS, http_client=http) as client,
+        ):
+            assert client.base_url == BASE_URL
+            client.read(["TAG1"], start=START, end=END)
+            client.read(
+                ["TAG1"],
+                start=START,
+                end=START.replace("00:00:00", "00:30:00"),
+                read_type=ReaderType.AVG,
+                interval=600,
+            )
+            client.search(tag="TEMP*")
+            client.search(tag="TEMP*", description="Temp")
+
+        expected = _basic("alice", PASSWORD)
+        assert sql.calls
+        for call in [*sql.calls, *browse.calls]:
+            assert call.request.headers["Authorization"] == expected
+        for record in caplog.records:
+            assert PASSWORD not in record.getMessage()
+        for entry in _entries(shared):
+            assert PASSWORD not in repr(entry.params)
+
+    @respx.mock
+    def test_http_client_auth_takes_precedence(self, mock_api):
+        route = _mock_sql(mock_api)
+        with (
+            httpx.Client(auth=("bob", "b")) as http,
+            _client(base_url=self.URL_WITH_CREDENTIALS, http_client=http) as client,
+        ):
+            client.read(["TAG1"], start=START, end=END)
+
+        assert route.calls.last.request.headers["Authorization"] == _basic("bob", "b")
 
 
 def _ago(**delta: float) -> str:
