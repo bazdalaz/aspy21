@@ -792,7 +792,14 @@ class TestReadCacheKeyParams:
         with _client() as client:
             params = client._read_cache_key_params(**self.BASE_PARAMS)
         assert set(self.BASE_PARAMS) <= set(params)
-        assert {"base_url", "datasource", "server_timezone"} <= set(params)
+        assert {"base_url", "datasource", "credentials", "server_timezone"} <= set(params)
+
+    def test_credentials_digest_never_password(self):
+        """Credentials are part of the key as a digest, never as the password itself."""
+        with _client(auth=("alice", "s3cr3t-P4ss")) as client:
+            params = client._read_cache_key_params(**self.BASE_PARAMS)
+        assert params["credentials"]
+        assert "s3cr3t-P4ss" not in repr(params)
 
 
 class TestCachedResultsAreCopies:

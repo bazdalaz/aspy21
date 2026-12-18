@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Clients sharing one `AspenCache` with different credentials no longer get each other's
+  cached reads and searches. Cache keys include the credentials: a keyed digest of an
+  `auth=(user, password)` tuple (the password itself is never stored), or the identity of
+  an `httpx.Auth` object or `http_client`, so only clients using the same tuple or object
+  share entries
+- Credentials in `base_url` (`https://user:password@server/...`) are moved into `auth` and
+  removed from the URL, so they no longer appear in log messages or cache keys. Passing
+  them together with `auth` or `http_client` raises `ValueError`
+
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
   cache or sending a request: `end` without `start`; `start` or `end` with
@@ -14,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covers less than one second; an `interval` that is not a positive integer; a `limit`
   below 1 or not an integer (`limit=0` is no longer accepted). `search()` checks the read
   arguments in hybrid mode before searching
+- Reads ending within the last hour are no longer cached: IP.21 can archive values late
+  (store-and-forward, compression). The new `CacheConfig(historical_after=...)` sets the
+  margin in seconds (default 3600); `historical_after=60` restores the previous behaviour
+- Cache expiry uses a monotonic clock, so changes of the system clock no longer expire
+  entries early or keep them too long
+- Cached values are copied outside the cache lock, so copying a large result no longer
+  holds up other threads
 
 ### Fixed
 - `read()` with `end` but no `start`, or with `read_type=SNAPSHOT` and a time range,
@@ -22,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Negative, zero or fractional `interval` and negative `limit` values were sent to IP.21
   (for example `interval=0.5` became `period=0`, `limit=-1` became `m="-1"`)
 - `search(limit=0)` returned no tags
+- Empty search results are no longer cached, as for reads
+- Cache keys use the full SHA-256 digest instead of its first 64 bits
 
 ## [0.1.0] - 2026-10-26
 
