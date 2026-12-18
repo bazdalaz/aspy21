@@ -136,7 +136,7 @@ class TestReadIntervalAndLimit:
             client.read(["TAG1"], interval=-1)
         _assert_no_request(routes)
 
-    @pytest.mark.parametrize("limit", [-1, 1.5, 100.0, "10", True, None])
+    @pytest.mark.parametrize("limit", [0, -1, 1.5, 100.0, "10", True, None])
     def test_invalid_limit(self, routes, limit):
         with _client() as client, pytest.raises(ValueError, match="limit"):
             client.read(["TAG1"], start=START, end=END, limit=limit)
@@ -149,12 +149,6 @@ class TestReadIntervalAndLimit:
             stats = client.get_cache_stats()
         assert stats is not None
         assert stats["total_requests"] == 0
-
-    def test_limit_zero_means_no_limit(self, routes):
-        with _client() as client:
-            result = client.read(["TAG1"], start=START, end=END, read_type=ReaderType.RAW, limit=0)
-        assert len(result) == 2
-        assert 'm="0"' in routes[0].calls.last.request.content.decode()
 
     def test_numpy_integers_accepted(self, routes):
         with _client() as client:
