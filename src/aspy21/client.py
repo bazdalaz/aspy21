@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
     from httpx import Auth
 
+    from .readers.base_reader import BaseReader
+
 logger = logging.getLogger(__name__)
 
 # Cache operations used for read() results (see _determine_cache_operation)
@@ -135,10 +137,42 @@ def _split_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
     return stripped, (url.username, url.password)
 
 
+def _reject_str_tags(tags: object) -> None:
+    """Raise ValueError for a single string, which would be read as one tag per character."""
+    if isinstance(tags, str):
+        # ValueError, like the other argument checks, so callers catch one exception type
+        raise ValueError(  # noqa: TRY004
+            f"tags must be a list of tag names, not a string; use [{tags!r}] for one tag"
+        )
+
+
+def _unique_tags(tags: list[str]) -> list[str]:
+    """Return tags without repeats, in order; names differing only in case are one tag.
+
+    The first spelling of a tag is kept.
+    """
+    seen: set[str] = set()
+    unique = []
+    for tag in tags:
+        key = tag_key(tag)
+        if key not in seen:
+            seen.add(key)
+            unique.append(tag)
+    if len(unique) < len(tags):
+        logger.debug(f"Repeated tags read once: {len(tags)} names, {len(unique)} tags")
+    return unique
+
+
 def configure_logging(level: str | None = None) -> None:
     """Configure logging level for aspy21 library.
 
     Applies to every aspy21 module (client, readers, retries, cache), not only the client.
+
+    Unless the aspy21 logger already has a handler, adds one that prints to stderr and
+    stops aspy21 records from also reaching the root logger's handlers, so a message is
+    not printed twice when the application has configured logging. Applications that
+    route log records themselves (files, error trackers) should not call this function
+    but set the level directly: ``logging.getLogger("aspy21").setLevel(logging.INFO)``.
 
     Args:
         level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).
@@ -160,6 +194,8 @@ def configure_logging(level: str | None = None) -> None:
         )
         handler.setFormatter(formatter)
         package_logger.addHandler(handler)
+        # Our handler prints each record; root handlers would print it again
+        package_logger.propagate = False
 
 
 class AspenClient:
@@ -221,6 +257,15 @@ class AspenClient:
                 backoff (0.5s, 1s, ... up to 8s) or the server's Retry-After. Read
                 timeouts, other HTTP errors and SQL errors are not retried.
 
+        base_url, datasource, server_timezone and retries can be changed later by
+        assigning the attribute; the new value applies to reads, searches and cache keys
+        (a new base_url must not contain credentials).
+        timeout, verify_ssl and auth are applied when the HTTP client is created:
+        assigning them later has no effect on requests. Create a new client instead.
+
+        A warning is logged when verify_ssl is False, and when auth is sent over a
+        plain http:// base_url (credentials in clear text).
+
         Raises:
             ValueError: If retries is negative or server_timezone is not a known zone
             TypeError: If cache is not None, a bool, a CacheConfig or an AspenCache
@@ -228,7 +273,7 @@ class AspenClient:
         Example:
             Using context manager with authentication:
                 >>> with AspenClient(
-                ...     "http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+                ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
                 ...     auth=("user", "pass"),
                 ...     datasource="IP21",
                 ... ) as client:
@@ -261,15 +306,14 @@ class AspenClient:
                 logger.warning("base_url contains credentials; ignored because auth is given")
             else:
                 auth = url_credentials
-        self.base_url = base_url.rstrip("/")
+        # Readers are created below; the setters push later changes to them
+        self._readers: list[BaseReader] = []
+        self.base_url = base_url
         self.timeout = timeout
         self.verify_ssl = verify_ssl
-        self.datasource = datasource or ""  # Empty string = use server default
+        self.datasource = datasource
         self.auth = auth
-        check_timezone(server_timezone)
         self.server_timezone = server_timezone
-        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
-            raise ValueError(f"retries must be a non-negative integer, got {retries!r}")
         self.retries = retries
 
         # Cached results are only shared with clients that send the same credentials.
@@ -286,8 +330,16 @@ class AspenClient:
         if http_client is None:
             verify = _default_ssl_context() if verify_ssl else False
             self._client = httpx.Client(timeout=timeout, verify=verify, auth=auth)
+            if not verify_ssl:
+                logger.warning("SSL certificate verification is disabled (verify_ssl=False)")
+            # auth includes credentials taken from base_url
+            if auth is not None:
+                self._warn_if_clear_text()
         else:
             self._client = http_client
+            if self._url_credentials is not None and http_client.auth is None:
+                # Sent by the readers and searches as fallback auth
+                self._warn_if_clear_text()
             ignored = [
                 name
                 for name, passed in (
@@ -324,13 +376,13 @@ class AspenClient:
             SqlHistoryReader,
         )
 
-        reader_args = (self.base_url, self.datasource, self._client, server_timezone)
+        reader_args = (self.base_url, self.datasource, self._client, self.server_timezone)
         fallback_auth = self._fallback_auth
         self._readers = [
-            SnapshotReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
+            SnapshotReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
             # Check aggregates before history
-            AggregatesReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
-            SqlHistoryReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
+            AggregatesReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
+            SqlHistoryReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
         ]
 
         logger.info(f"Initialized AspenClient for {self.base_url}")
@@ -342,6 +394,72 @@ class AspenClient:
         logger.debug(f"Config: {http_config}, datasource={datasource}, retries={retries}")
         if self._cache:
             logger.info(f"Cache enabled: {self._cache.get_stats()}")
+
+    # base_url, datasource, server_timezone and retries are used by the readers as well
+    # as by search() and the cache keys: the setters check the value like __init__ and
+    # pass it on to every reader, so all of them use the same value.
+
+    @property
+    def base_url(self) -> str:
+        """URL of the ProcessData REST API, without a trailing slash."""
+        return self._base_url
+
+    @base_url.setter
+    def base_url(self, value: str) -> None:
+        # Credentials in the URL are only taken apart at init, where they become auth;
+        # the message leaves out the URL, which would show the password
+        if httpx.URL(value).userinfo:
+            raise ValueError(
+                "base_url must not contain credentials when changed after creation; "
+                "create a new client, or pass auth when creating it"
+            )
+        self._base_url = value.rstrip("/")
+        self._update_readers(base_url=self._base_url)
+
+    @property
+    def datasource(self) -> str:
+        """IP.21 datasource name; "" when not set."""
+        return self._datasource
+
+    @datasource.setter
+    def datasource(self, value: str | None) -> None:
+        self._datasource = value or ""  # Empty string = use server default
+        self._update_readers(datasource=self._datasource)
+
+    @property
+    def server_timezone(self) -> str | tzinfo | None:
+        """Time zone of the IP.21 server, as given."""
+        return self._server_timezone
+
+    @server_timezone.setter
+    def server_timezone(self, value: str | tzinfo | None) -> None:
+        check_timezone(value)
+        self._server_timezone = value
+        self._update_readers(server_timezone=value)
+
+    @property
+    def retries(self) -> int:
+        """How many times a request is repeated after a transient failure."""
+        return self._retries
+
+    @retries.setter
+    def retries(self, value: int) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"retries must be a non-negative integer, got {value!r}")
+        self._retries = value
+        self._update_readers(retries=value)
+
+    def _warn_if_clear_text(self) -> None:
+        """Warn that credentials are sent unencrypted when base_url uses http://."""
+        if httpx.URL(self.base_url).scheme == "http":
+            logger.warning(
+                "Credentials are sent in clear text: base_url uses http://, not https://"
+            )
+
+    def _update_readers(self, **settings: object) -> None:
+        for reader in self._readers:
+            for name, value in settings.items():
+                setattr(reader, name, value)
 
     def __enter__(self) -> Self:
         """Enter context manager.
@@ -513,14 +631,18 @@ class AspenClient:
         any string accepted by read() for the same instant matches.
 
         Args:
-            tags: Tag names to invalidate, in any letter case. If None, entries for any
-                tags match.
+            tags: Tag names to invalidate, in any letter case (a list, not a single
+                string). If None, entries for any tags match.
             start: Start timestamp to match. If None, any start matches.
             end: End timestamp to match. If None, any end matches.
 
         Returns:
             Number of entries invalidated
+
+        Raises:
+            ValueError: If tags is a string
         """
+        _reject_str_tags(tags)
         if not self._cache:
             return 0
 
@@ -662,8 +784,10 @@ class AspenClient:
         """Read process data for multiple tags.
 
         Args:
-            tags: List of tag names to retrieve. Case does not matter, as in IP.21; results
-                use the names as given here.
+            tags: List of tag names to retrieve (a list, not a single string). Case does
+                not matter, as in IP.21; results use the names as given here. A tag listed
+                more than once, also in a different case, is read once under its first
+                spelling.
             start: Start timestamp (ISO format or compatible string). If start and end are
                 both omitted, the current values are read (SNAPSHOT). Naive values are server
                 local time; timezone-aware values are converted (see server_timezone).
@@ -713,10 +837,12 @@ class AspenClient:
             An empty DataFrame or list when no tag returned data.
 
         Raises:
-            ValueError: If tags is empty or datasource is not set; if end is given without
-                start, or start or end with read_type=SNAPSHOT; if end is before start, or
-                an aggregate read without interval covers less than 1 second; if interval
-                is not a positive integer or limit is not an integer of at least 1
+            ValueError: If tags is empty or a string, or datasource is not set; if read_type,
+                include or output is not a value of its enum (plain strings such as "RAW"
+                are accepted); if end is given without start, or start or end with
+                read_type=SNAPSHOT; if end is before start, or an aggregate read without
+                interval covers less than 1 second; if interval is not a positive integer
+                or limit is not an integer of at least 1
             AspenSqlError: If IP.21 rejects the query (an AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
@@ -746,8 +872,15 @@ class AspenClient:
         """
         from .readers import DataFormatter
 
+        _reject_str_tags(tags)
+        # Plain strings such as "RAW" are accepted; unknown values raise ValueError
+        read_type = ReaderType(read_type)
+        include = IncludeFields(include)
+        output = OutputFormat(output)
+
         if not tags:
             raise ValueError("At least one tag is required")
+        tags = _unique_tags(tags)
 
         # Convert include enum to boolean flags for internal use
         include_status = include in (IncludeFields.STATUS, IncludeFields.ALL)
@@ -1099,9 +1232,11 @@ class AspenClient:
             - An empty list or DataFrame when no tags match
 
         Raises:
-            ValueError: If datasource is not configured; if limit is not an integer of at
-                least 1; if end is given without start; in hybrid mode, for the invalid
-                read arguments listed in read(). Raised before any request
+            ValueError: If datasource is not configured; if read_type, include or output is
+                not a value of its enum (plain strings such as "DESCRIPTION" are accepted);
+                if limit is not an integer of at least 1; if end is given without start; in
+                hybrid mode, for the invalid read arguments listed in read(). Raised before
+                any request
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
             AspenSqlError: If IP.21 reports an error for a description search or the read
@@ -1134,6 +1269,11 @@ class AspenClient:
             >>> # Returns: DataFrame with time index and TEMP_* columns
         """
         import urllib.parse
+
+        # Plain strings such as "DESCRIPTION" are accepted; unknown values raise ValueError
+        read_type = ReaderType(read_type)
+        include = IncludeFields(include)
+        output = OutputFormat(output)
 
         if not self.datasource:
             raise ValueError(
@@ -1222,7 +1362,7 @@ class AspenClient:
                     raise AspenBrowseError(message) from e
 
                 # Check for API error response
-                if "data" in data and isinstance(data["data"], dict):
+                if isinstance(data, dict) and isinstance(data.get("data"), dict):
                     data_obj = data["data"]
 
                     # Check for error in result
@@ -1247,8 +1387,13 @@ class AspenClient:
                     raise AspenBrowseError(f"Unexpected Browse response: {str(data)[:200]}")
 
                 for tag_entry in tags_data:
+                    if not isinstance(tag_entry, dict):
+                        raise AspenBrowseError(
+                            f"Unexpected Browse response: tag entry is {type(tag_entry).__name__}"
+                        )
                     tag_name = tag_entry.get("t", "")
-                    tag_desc = tag_entry.get("n", tag_entry.get("m", ""))
+                    # "m" is the map type, not a description
+                    tag_desc = tag_entry.get("n") or ""
 
                     # Apply case-insensitive filtering if needed
                     if (
