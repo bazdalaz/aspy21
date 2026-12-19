@@ -361,7 +361,8 @@ def pick_agg_tag(ctx: Context) -> str | None:
     for candidate in ctx.s.tags:
         try:
             df = ctx.read([candidate], read_type=ReaderType.AVG, interval=600)
-        except AspenError:
+        except Exception as e:  # a bad tag or a network error must not end the run
+            ctx.r.info(f"aggregate probe of {candidate} failed", f"{type(e).__name__}: {e}")
             continue
         if candidate in df.columns and df[candidate].notna().any():
             return candidate
@@ -701,8 +702,11 @@ def section_reads(ctx: Context) -> None:
             r.info("empty-body handling", "not in this build; an empty body may raise")
         df = ctx.read([tag], **span)
         r.check("RAW of a tag without data in 1990 is empty", df.empty, f"{len(df)} rows")
-        records = ctx.read([agg or tag], read_type=ReaderType.AVG, output=OutputFormat.JSON, **span)
-        r.info("AVG over 1990", records[:3])
+        if agg is None:
+            r.skip("AVG over 1990", "no test tag returned AVG values")
+        else:
+            records = ctx.read([agg], read_type=ReaderType.AVG, output=OutputFormat.JSON, **span)
+            r.info("AVG over 1990", records[:3])
 
     with r.guard("validation"):
         cases: list[tuple[str, dict[str, Any]]] = [
@@ -981,8 +985,7 @@ def section_rowlimits(ctx: Context) -> None:
             for t in names_of(ctx.client.search(pattern, limit=max(50, n * 5)))
             if not t.startswith("#") and " " not in t
         ]
-        with_values = tags_with_values(ctx, candidates[: n * 3])
-        many = with_values[:n]
+        many = tags_with_values(ctx, candidates[: min(n * 3, 60)], n)
         r.info("tags for the re-reads", f"{len(many)} with values in the range, from {pattern!r}")
         if len(many) < 2:
             r.skip(
@@ -1002,15 +1005,25 @@ def section_rowlimits(ctx: Context) -> None:
         read_many(ctx, numeric, ReaderType.AVG, {"interval": 60})
 
 
-def tags_with_values(ctx: Context, tags: list[str]) -> list[str]:
-    """The tags that have at least one value in the default range."""
-    if not tags:
-        return []
-    try:
-        df = ctx.read(tags, limit=1)
-    except AspenError:
-        return []
-    return [t for t in tags if t in df.columns and df[t].notna().any()]
+def tags_with_values(ctx: Context, tags: list[str], wanted: int) -> list[str]:
+    """Up to `wanted` tags with a value in the last 30 minutes of the default range.
+
+    One plain read per tag without a limit, so the choice does not depend on the
+    multi-tag and row-limit logic the section tests. A failing tag is reported and dropped.
+    """
+    start = str(max(pd.Timestamp(ctx.start), pd.Timestamp(ctx.end) - pd.Timedelta(minutes=30)))
+    found: list[str] = []
+    for t in tags:
+        if len(found) >= wanted:
+            break
+        try:
+            df = ctx.read([t], start=start)
+        except Exception as e:
+            ctx.r.info(f"read of {t} failed, tag dropped", f"{type(e).__name__}: {e}")
+            continue
+        if t in df.columns and df[t].notna().any():
+            found.append(t)
+    return found
 
 
 def read_many(
