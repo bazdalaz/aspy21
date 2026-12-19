@@ -22,7 +22,7 @@ import pandas as pd
 from .cache import AspenCache, CacheConfig
 from .errors import AspenBrowseError, AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
-from .query_builder import SqlSearchQueryBuilder, elapsed_time
+from .query_builder import SqlSearchQueryBuilder, checked_aggregate_period
 from .retry import send
 from .utils import check_timezone, localize_server_index, server_now, tag_key, to_server_time
 
@@ -792,16 +792,9 @@ class AspenClient:
 
         if end_ts < start_ts:
             raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
-        # Checked on the elapsed time: 02:00-02:15 in the hour skipped when clocks go
-        # forward is no time at all (see aggregate_period() for the period sent)
-        if (
-            read_type in _AGGREGATE_TYPES
-            and interval is None
-            and elapsed_time(start_ts.isoformat(), end_ts.isoformat(), tz) < pd.Timedelta(seconds=1)
-        ):
-            raise ValueError(
-                "Aggregate reads without interval need end at least 1 second after start"
-            )
+        if read_type in _AGGREGATE_TYPES and interval is None:
+            # Raises before any request if the period sent would be under 1 second
+            checked_aggregate_period(start_ts.isoformat(), end_ts.isoformat(), tz)
 
         return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 

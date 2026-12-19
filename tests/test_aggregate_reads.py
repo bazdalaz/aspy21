@@ -473,3 +473,26 @@ def test_hybrid_search_period_matches_the_range_read(mock_api, monkeypatch):
 
     sql = ET.fromstring(route.calls[-1].request.content.decode()).text or ""
     assert "AND '01-Jan-25 01:01:00' AND period = 36600" in sql  # 61 minutes
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        # An hour of elapsed time (02:00 is in the repeated hour), but a period of 0.5 s
+        pytest.param("2026-10-25T01:59:59.5", "2026-10-25T02:00:00", id="fall-back"),
+        # 15 minutes on the clock, but no time at all
+        pytest.param("2026-03-29T02:00:00", "2026-03-29T02:15:00", id="skipped-hour"),
+    ],
+)
+def test_period_under_one_second_raises_before_any_request(mock_api, start, end):
+    """The minimum is checked on both the elapsed time and the period sent.
+
+    No route is mocked, so a request would fail the test with a respx error.
+    """
+    with (
+        AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as c,
+        pytest.raises(ValueError, match="at least 1 second"),
+    ):
+        c.read(["T1"], start=start, end=end, read_type=ReaderType.AVG)
+    with pytest.raises(ValueError, match="at least 1 second"):
+        build_xml(start=start, end=end, server_timezone="Europe/Berlin")

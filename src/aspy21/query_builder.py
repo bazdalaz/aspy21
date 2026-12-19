@@ -339,12 +339,10 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             period_tenths = int(interval) * 10
             logger.debug(f"Using interval={interval}s, period={period_tenths} tenths of seconds")
         else:
-            if elapsed_time(start, end, server_timezone) < pd.Timedelta(seconds=1):
-                # read() checks this first; a period of 0 must never reach IP.21
-                raise ValueError(
-                    "Aggregate reads without interval need end at least 1 second after start"
-                )
-            period_seconds = int(aggregate_period(start, end, server_timezone).total_seconds())
+            # read() checks this first; a period of 0 must never reach IP.21
+            period_seconds = int(
+                checked_aggregate_period(start, end, server_timezone).total_seconds()
+            )
             period_tenths = period_seconds * 10
             logger.debug(f"Period from time range: {period_seconds}s = {period_tenths} tenths")
 
@@ -416,6 +414,25 @@ def aggregate_period(start: str, end: str, server_timezone: str | tzinfo | None)
     ):
         return elapsed_time(start, end, server_timezone)
     return _timestamp(end, None).tz_localize(None) - _timestamp(start, None).tz_localize(None)
+
+
+def checked_aggregate_period(
+    start: str, end: str, server_timezone: str | tzinfo | None
+) -> pd.Timedelta:
+    """Return aggregate_period(), checking that the range is at least 1 second long.
+
+    Both the elapsed time and the period sent must be at least 1 second: 02:00-02:15 in
+    the hour skipped when clocks go forward is no time at all, and 01:59:59.5-02:00:00 on
+    the day clocks go back is an hour of elapsed time but a period of half a second.
+
+    Raises:
+        ValueError: If either is under 1 second
+    """
+    period = aggregate_period(start, end, server_timezone)
+    one_second = pd.Timedelta(seconds=1)
+    if period < one_second or elapsed_time(start, end, server_timezone) < one_second:
+        raise ValueError("Aggregate reads without interval need end at least 1 second after start")
+    return period
 
 
 def _unclear_local_time(value: str, server_timezone: str | tzinfo) -> bool:
