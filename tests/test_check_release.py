@@ -5,6 +5,7 @@ an exception escaping main(), a leaked password or a missing summary are not.
 """
 
 import importlib.util
+import logging
 import sys
 from pathlib import Path
 
@@ -26,6 +27,16 @@ def check_release():
     spec.loader.exec_module(module)
     yield module
     sys.modules.pop("check_release", None)
+
+
+@pytest.fixture(autouse=True)
+def restore_logging():
+    """main() calls configure_logging(); keep its level and handler out of other tests."""
+    logger = logging.getLogger("aspy21")
+    saved = (logger.handlers[:], logger.level, logger.propagate)
+    yield
+    logger.handlers, level, logger.propagate = saved
+    logger.setLevel(level)
 
 
 @pytest.fixture
