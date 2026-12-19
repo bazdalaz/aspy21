@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are left out of the output. It picks the aggregate tag by a short probe,
   skips the aggregate checks when no test tag returns values, and prints the git commit
   and branch of the checkout
+- `search(max_tags=...)`: in hybrid mode (with `start`), the maximum number of tags read
+  (default: up to 10,000). Like `limit`, it takes a whole number of at least 1 (a float
+  such as `10.0` is accepted). Raises `ValueError` without `start`, where `limit` caps the
+  tags
 
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
@@ -55,6 +59,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entries early or keep them too long
 - Cached values are copied outside the cache lock, so copying a large result no longer
   holds up other threads
+- Breaking: in hybrid `search()` (with `start`), `limit` **no longer caps the tags read**;
+  it only caps the rows read per tag (10,000 by default, while `read()` defaults to
+  100,000), as documented. Before, `search("FIC*", start=..., limit=100)` read only the
+  first 100 matching tags. A hybrid search now reads up to 10,000 tags: use the new
+  `max_tags` argument to keep it small, e.g. `search("*", start=..., limit=10, max_tags=10)`
+- Breaking: `search()` patterns follow one rule for tag and description, on both the
+  Browse and the SQL endpoint: `*` and `?` are the only wildcards, a pattern without them
+  matches as a substring, and a pattern with them is used as written. As a result:
+  - `description="pump*"` now means "starts with pump" (it used to match "pump" anywhere);
+    `"*pump"` still means "ends with pump"
+  - `_` and `%` in patterns are literal: `search("FIC_101", description=...)` no longer
+    matches `FICX101`, and a pattern with `_` now matches as a substring like any other
+  - `case_sensitive=True` now compares case, on both endpoints (it used to only turn off
+    filtering). IP.21 stores tag names upper case, so a lower-case pattern with
+    `case_sensitive=True` finds nothing on such servers
+  - Results are filtered on the client after the server applies `limit`, so a search can
+    return fewer than `limit` tags even when more match
+  - A tag pattern without wildcards is sent to the Browse endpoint as `*pattern*`, so
+    the server returns substring matches
+  - In hybrid mode, `search("FIC101", start=...)` reads every tag containing `FIC101`.
+    To read one known tag, use `read()` or `max_tags=1` (exact matches come first)
 
 ### Performance
 - Multi-tag reads cut short by the row limit need fewer requests. Tags returned whole
@@ -124,6 +149,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result object that reports no error (`{"result": {"er": 0}}`) still mean no data. Records without a tag name, snapshot
   items that are not records, and malformed description search rows are skipped with a
   warning
+- A description search with a tag pattern containing `_` treated `_` as "any character"
+  and matched the whole name instead of a substring
+- `case_sensitive=False` filtered Browse results only when the pattern had no wildcards
+- `search("FIC101", limit=1)` could return another tag containing `FIC101` instead of
+  `FIC101` itself. For a pattern without wildcards, exact name matches now come first
+- The `search()` docstring and README no longer claim that description matching is
+  case-insensitive on the server
+- Search results with a name that is not a string are skipped with a warning instead of
+  raising `AttributeError`; a description that is not a string is read as empty
+- New `scripts/check_search_patterns.py` checks pattern matching against a live server
 
 ## [0.1.0] - 2026-10-26
 

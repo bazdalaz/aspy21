@@ -85,7 +85,7 @@ try:
         # Use hybrid mode: search + read in single call
         result = client.search(
             tag="NAI*",
-            limit=5,
+            max_tags=5,  # tags to read; limit would be rows per tag
             start="1-NOV-25 8:00:00",
             end="1-NOV-25 9:00:00",
             read_type=ReaderType.INT,
@@ -111,7 +111,7 @@ try:
         # Use hybrid mode with description search
         result = client.search(
             description="V1-01",
-            limit=5,
+            max_tags=5,  # tags to read; limit would be rows per tag
             start="1-NOV-25 8:00:00",
             end="1-NOV-25 9:00:00",
             read_type=ReaderType.INT,
