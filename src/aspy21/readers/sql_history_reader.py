@@ -82,6 +82,7 @@ class SqlHistoryReader(BaseReader):
         include_status: bool,
         max_rows: int,
         with_description: bool,
+        auth: httpx.Auth | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read historical data for all tags using SQL endpoint.
 
@@ -105,6 +106,7 @@ class SqlHistoryReader(BaseReader):
                 include_status,
                 row_limit,
                 with_description,
+                auth,
             )
 
         batch_limit = max_rows * len(tags)
@@ -167,6 +169,7 @@ class SqlHistoryReader(BaseReader):
         include_status: bool,
         row_limit: int,
         with_description: bool,
+        auth: httpx.Auth | None = None,
     ) -> list:
         """Send one history query and return its records ([] for an empty response)."""
         xml_query = SqlHistoryQueryBuilder().build(
@@ -184,7 +187,7 @@ class SqlHistoryReader(BaseReader):
         logger.debug(f"POST {self.base_url}/SQL")
         logger.debug(f"SQL query XML: {xml_query}")
 
-        response = self._post_sql(xml_query)
+        response = self._post_sql(xml_query, auth)
 
         # Log response details for debugging
         logger.debug(f"Response status: {response.status_code}")

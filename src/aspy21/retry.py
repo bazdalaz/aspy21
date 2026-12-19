@@ -91,6 +91,7 @@ def send(
     url: str,
     *,
     retries: int,
+    auth: httpx.Auth | None = None,
     fallback_auth: httpx.Auth | None = None,
     **kwargs: Any,
 ) -> httpx.Response:
@@ -101,6 +102,8 @@ def send(
         method: HTTP method, e.g. "GET" or "POST"
         url: Request URL
         retries: How many times to repeat a request that failed transiently (0 = never)
+        auth: Sent with every attempt in place of the client's auth, so all attempts
+            use the same credentials even if the client's auth is replaced meanwhile
         fallback_auth: Sent when the client has no auth of its own: credentials taken
             from base_url for a provided http_client
         **kwargs: Passed to httpx.Client.request()
@@ -113,7 +116,9 @@ def send(
         httpx.RequestError: For a failed request, after any retries
     """
 
-    if fallback_auth is not None and client.auth is None:
+    if auth is not None:
+        kwargs["auth"] = auth
+    elif fallback_auth is not None and client.auth is None:
         kwargs["auth"] = fallback_auth
 
     def attempt() -> httpx.Response:
