@@ -390,13 +390,18 @@ with AspenClient(
 
 ```python
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"  # Required for historical reads
 ) as client:
     # Your code here
     pass
 ```
+
+Basic authentication sends the password with every request. Over a plain `http://`
+base URL it travels in clear text, and the client logs a warning (also for credentials in
+`base_url` and for the auth of a provided `http_client`); use `https://` where the server
+offers it. `verify_ssl=False` also logs a warning.
 
 ### No Authentication
 
@@ -613,6 +618,14 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 | `server_timezone` | str\|tzinfo\|None | None | Time zone of the IP.21 server, e.g. `"Europe/Berlin"`. See [Timestamps and Time Zones](#timestamps-and-time-zones) |
 | `retries` | int | 2 | How many times to repeat a request after a transient failure; 0 disables retries. See [Retries](#retries) |
 
+`base_url`, `datasource`, `server_timezone` and `retries` can be changed after creation
+(`client.datasource = "IP21B"`); the new value applies to reads, searches and cache keys.
+A new `base_url` must not contain credentials, and when the credentials came from
+`base_url` it must stay on the same server (scheme, host and port); otherwise
+`ValueError`.
+`timeout`, `verify_ssl` and `auth` are applied when the HTTP client is created, so
+changing them later has no effect; create a new client instead.
+
 ### read() Method
 
 Read historical or snapshot data for multiple tags.
@@ -639,7 +652,7 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `tags` | list[str] | required | List of tag names to retrieve. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given |
+| `tags` | list[str] | required | List of tag names to retrieve. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given. A tag listed twice (in any case) is read once, under its first spelling. A single string is rejected |
 | `start` | str\|None | None | Start timestamp (ISO format). With neither `start` nor `end`, current values are read (SNAPSHOT) |
 | `end` | str\|None | None | End timestamp (ISO format). Defaults to the current time when only `start` is given |
 | `interval` | int\|None | None | Seconds between interpolated values (INT), or the length of each aggregate period (AVG, MIN, MAX, RNG) |
@@ -648,11 +661,15 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 | `limit` | int | 100000 | Maximum rows to return per tag. A tag that reaches it logs a warning, since later values in the range are not read |
 | `output` | OutputFormat | JSON | Output format (JSON or DATAFRAME) |
 
+`read_type`, `include` and `output` also accept the enum values as plain strings, such as
+`"RAW"`; other values raise `ValueError`.
+
 **Returns**:
 - If `output=OutputFormat.DATAFRAME`: pandas.DataFrame with time index and columns for each tag. See [Reading Several Tags](#reading-several-tags).
 - If `output=OutputFormat.JSON`: List of dictionaries with `timestamp`, `tag`, `value`, and optional `description`/`status` fields.
 
-**Raises**: `ValueError` (no tags, or no `datasource`), `AspenSqlError` (IP.21 rejected the
+**Raises**: `ValueError` (no tags, tags given as a string, an unknown `read_type`,
+`include` or `output`, or no `datasource`), `AspenSqlError` (IP.21 rejected the
 query), `httpx.HTTPStatusError` and `httpx.RequestError` (after any retries). See
 [Error Handling](#error-handling).
 
@@ -894,9 +911,23 @@ configure_logging("INFO")  # DEBUG, INFO, WARNING (default), ERROR or CRITICAL
 configure_logging()        # level from the ASPEN_LOG_LEVEL environment variable
 ```
 
-At `DEBUG`, every request is logged with its SQL query and the start of the response.
-Applications that configure logging themselves can set the level of the `aspy21` logger
-instead.
+At `DEBUG`, every request is logged with its full SQL query, the tag names and the start
+of each response, including returned values. Don't leave `DEBUG` on where logs are shared
+or kept for long.
+
+`configure_logging()` adds a handler for the `aspy21` logger, unless that logger already
+has one or the root logger has one (the application has configured logging, for example
+with `logging.basicConfig()`): then messages go to the root handlers and only the level is
+set. Messages always reach the root logger, so log files and error trackers keep receiving
+them. If the application configures root logging after calling `configure_logging()`,
+messages are printed twice; applications that configure logging themselves can set the
+level of the `aspy21` logger instead:
+
+```python
+import logging
+
+logging.getLogger("aspy21").setLevel(logging.INFO)
+```
 
 ### Retries
 

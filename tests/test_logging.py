@@ -11,17 +11,34 @@ BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 
 @pytest.fixture
 def package_logger():
-    """The aspy21 package logger, restored after the test."""
+    """The aspy21 package logger, restored after the test.
+
+    The root logger's handlers are restored too, for tests that call bare_root().
+    """
     logger = logging.getLogger("aspy21")
-    level, handlers = logger.level, logger.handlers[:]
+    root = logging.getLogger()
+    level, handlers, propagate = logger.level, logger.handlers[:], logger.propagate
+    root_handlers = root.handlers[:]
     logger.handlers.clear()
     yield logger
+    root.handlers[:] = root_handlers
     logger.handlers[:] = handlers
     logger.setLevel(level)
+    logger.propagate = propagate
+
+
+def bare_root() -> None:
+    """Remove the root logger's handlers, as in a script that has not configured logging.
+
+    Called inside the test: pytest adds its handlers to the root logger after fixtures
+    are set up. The package_logger fixture restores them.
+    """
+    logging.getLogger().handlers.clear()
 
 
 def test_configure_logging_with_level(package_logger):
     """Test configure_logging with explicit level."""
+    bare_root()
     configure_logging("DEBUG")
     assert package_logger.level == logging.DEBUG
     assert len(package_logger.handlers) > 0
@@ -43,6 +60,7 @@ def test_configure_logging_default(package_logger, monkeypatch):
 
 def test_configure_logging_handler_format(package_logger):
     """Test that handler has correct format."""
+    bare_root()
     configure_logging("INFO")
 
     assert len(package_logger.handlers) == 1
@@ -58,10 +76,70 @@ def test_configure_logging_handler_format(package_logger):
 
 
 def test_configure_logging_twice_adds_one_handler(package_logger):
+    bare_root()
     configure_logging("INFO")
     configure_logging("DEBUG")
     assert len(package_logger.handlers) == 1
     assert package_logger.level == logging.DEBUG
+
+
+def test_root_configured_first_prints_once_through_root(package_logger, capsys):
+    """basicConfig() then configure_logging(): no own handler, records reach root."""
+    bare_root()
+    root_handler = logging.StreamHandler()
+    root_handler.setFormatter(logging.Formatter("ROOT %(message)s"))
+    logging.getLogger().addHandler(root_handler)
+
+    configure_logging("INFO")
+    logging.getLogger("aspy21.client").info("once please")
+
+    err = capsys.readouterr().err
+    assert err.count("once please") == 1
+    assert "ROOT once please" in err
+    assert package_logger.handlers == []
+    assert package_logger.propagate is True
+    assert package_logger.level == logging.INFO
+
+
+def test_root_configured_later_prints_twice(package_logger, capsys):
+    """The documented remaining case: root handlers added after configure_logging()."""
+    bare_root()
+    configure_logging("INFO")
+    root_handler = logging.StreamHandler()
+    root_handler.setFormatter(logging.Formatter("ROOT %(message)s"))
+    logging.getLogger().addHandler(root_handler)
+
+    logging.getLogger("aspy21.client").info("twice")
+
+    err = capsys.readouterr().err
+    assert " - aspy21.client - INFO - twice" in err
+    assert "ROOT twice" in err
+    assert package_logger.propagate is True
+
+
+def test_records_reach_root_handlers_after_configure_logging(package_logger):
+    bare_root()
+    configure_logging("INFO")
+    records: list[logging.LogRecord] = []
+    collector = logging.Handler()
+    collector.emit = records.append  # type: ignore[method-assign]
+    logging.getLogger().addHandler(collector)
+
+    logging.getLogger("aspy21.client").warning("to root")
+
+    assert [record.getMessage() for record in records] == ["to root"]
+
+
+def test_existing_handler_keeps_propagation(package_logger):
+    """A handler added by the application is left alone, and so is propagation."""
+    own = logging.NullHandler()
+    package_logger.addHandler(own)
+    package_logger.propagate = True
+
+    configure_logging("INFO")
+
+    assert package_logger.handlers == [own]
+    assert package_logger.propagate is True
 
 
 @pytest.mark.parametrize(
@@ -80,6 +158,7 @@ def test_level_applies_to_every_module(module):
 @pytest.mark.usefixtures("package_logger")
 def test_module_messages_use_configured_format(capsys):
     """Messages from modules other than the client are formatted, not bare."""
+    bare_root()
     configure_logging("DEBUG")
     logging.getLogger("aspy21.readers.snapshot_reader").warning("no data")
 
@@ -104,6 +183,7 @@ def test_retry_warnings_follow_configured_level(capsys):
 @pytest.mark.usefixtures("package_logger")
 @respx.mock
 def test_retry_warnings_shown_at_warning_level(capsys):
+    bare_root()
     configure_logging("WARNING")
     respx.post(f"{BASE_URL}/SQL").mock(
         side_effect=[httpx.Response(503), httpx.Response(200, json=[])]
@@ -179,3 +259,105 @@ def test_failed_search_not_logged_as_error(caplog, description):
         client.search("T*", description=description)
 
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+class TestInitWarnings:
+    SSL_WARNING = "SSL certificate verification is disabled"
+    CLEAR_TEXT_WARNING = "Credentials are sent in clear text"
+
+    def test_verify_ssl_false_warns(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="aspy21.client"):
+            AspenClient(BASE_URL, datasource="IP21", verify_ssl=False).close()
+
+        assert self.SSL_WARNING in caplog.text
+
+    @pytest.mark.parametrize("url", ["http://aspen.local/x.dll", "HTTP://aspen.local/x.dll"])
+    def test_auth_over_http_warns(self, caplog, url):
+        with caplog.at_level(logging.WARNING, logger="aspy21.client"):
+            AspenClient(url, datasource="IP21", auth=("user", "pass")).close()
+
+        assert self.CLEAR_TEXT_WARNING in caplog.text
+        assert "pass" not in caplog.text.replace(self.CLEAR_TEXT_WARNING, "")
+
+    def test_base_url_credentials_over_http_warn(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="aspy21.client"):
+            AspenClient("http://user:s3cret@aspen.local/x.dll", datasource="IP21").close()
+
+        assert self.CLEAR_TEXT_WARNING in caplog.text
+        assert "s3cret" not in caplog.text
+
+    def test_base_url_credentials_for_provided_client_over_http_warn(self, caplog):
+        """A provided client without auth sends the base_url credentials."""
+        with httpx.Client() as http, caplog.at_level(logging.WARNING, logger="aspy21.client"):
+            AspenClient("http://user:s3cret@aspen.local/x.dll", datasource="IP21", http_client=http)
+
+        assert self.CLEAR_TEXT_WARNING in caplog.text
+        assert "s3cret" not in caplog.text
+
+    def test_provided_client_own_auth_over_http_warns(self, caplog):
+        with (
+            httpx.Client(auth=("other", "pw")) as http,
+            caplog.at_level(logging.WARNING, logger="aspy21.client"),
+        ):
+            AspenClient("http://aspen.local/x.dll", datasource="IP21", http_client=http)
+
+        assert self.CLEAR_TEXT_WARNING in caplog.text
+
+    def test_provided_client_own_auth_over_https_no_warning(self, caplog):
+        with (
+            httpx.Client(auth=("other", "pw")) as http,
+            caplog.at_level(logging.WARNING, logger="aspy21.client"),
+        ):
+            AspenClient(BASE_URL, datasource="IP21", http_client=http)
+
+        assert self.CLEAR_TEXT_WARNING not in caplog.text
+
+    def test_setter_to_http_warns_when_credentials_in_use(self, caplog):
+        # https at creation, so no warning before the change
+        with (
+            AspenClient(BASE_URL, datasource="IP21", auth=("user", "pass")) as aspen,
+            caplog.at_level(logging.WARNING, logger="aspy21.client"),
+        ):
+            aspen.base_url = "http://aspen.local/x.dll"
+
+        assert self.CLEAR_TEXT_WARNING in caplog.text
+
+    def test_setter_to_http_without_credentials_no_warning(self, caplog):
+        # https at creation, so no warning before the change
+        with (
+            AspenClient(BASE_URL, datasource="IP21") as aspen,
+            caplog.at_level(logging.WARNING, logger="aspy21.client"),
+        ):
+            aspen.base_url = "http://aspen.local/x.dll"
+
+        assert self.CLEAR_TEXT_WARNING not in caplog.text
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"base_url": BASE_URL, "auth": ("user", "pass")},
+            {"base_url": "https://user:pass@aspen.local/x.dll"},
+            {"base_url": "http://aspen.local/x.dll"},
+            {"base_url": BASE_URL, "verify_ssl": True},
+        ],
+    )
+    def test_no_warning_for_safe_settings(self, caplog, kwargs):
+        with caplog.at_level(logging.WARNING, logger="aspy21.client"):
+            AspenClient(datasource="IP21", **kwargs).close()
+
+        assert caplog.records == []
+
+    def test_no_warning_with_provided_http_client(self, caplog):
+        """With a provided client these arguments are not applied; that has its own warning."""
+        with httpx.Client() as http, caplog.at_level(logging.WARNING, logger="aspy21.client"):
+            AspenClient(
+                "http://aspen.local/x.dll",
+                datasource="IP21",
+                http_client=http,
+                auth=("user", "pass"),
+                verify_ssl=False,
+            )
+
+        assert self.SSL_WARNING not in caplog.text
+        assert self.CLEAR_TEXT_WARNING not in caplog.text
+        assert "auth, verify_ssl not applied" in caplog.text
