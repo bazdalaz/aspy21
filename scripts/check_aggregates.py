@@ -130,6 +130,13 @@ def wall_clock(index: pd.Index) -> list[pd.Timestamp]:
     return list(times.tz_localize(None) if times.tz is not None else times)
 
 
+def numeric_values(values: pd.Series) -> pd.Series:
+    """The numeric values of a column; the server may return padded text like "    52.8"."""
+    if not pd.api.types.is_numeric_dtype(values):
+        values = values.astype("string").str.strip()
+    return pd.to_numeric(values, errors="coerce").dropna().astype(float)
+
+
 def avg(client: AspenClient, tags: list[str], start: str, end: str, **kwargs) -> pd.DataFrame:
     return client.read(
         tags,
@@ -281,10 +288,13 @@ def probe_repeated_hour(client, tag: str, tz: str) -> None:
     )
     if tag in raw.columns and isinstance(raw.index, pd.DatetimeIndex) and raw.index.tz:
         for label, end_aware in (("first", first), ("second", second)):
-            values = raw[tag][raw.index <= end_aware].dropna()
-            mean = float(values.mean()) if len(values) else None
+            values = numeric_values(raw[tag][raw.index <= end_aware])
+            if values.empty:
+                print(f"  [INFO]   RAW up to the {label} occurrence: no numeric values")
+                continue
             print(
-                f"  [INFO]   RAW mean up to the {label} occurrence: {mean} ({len(values)} values)"
+                f"  [INFO]   RAW mean up to the {label} occurrence: "
+                f"{float(values.mean())} ({len(values)} values)"
             )
     print(
         "  [INFO]   The AVG that returns one value close to a RAW mean shows which "
