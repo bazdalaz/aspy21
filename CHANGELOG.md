@@ -26,8 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under those credentials. Changing the
   auth of a shared `http_client` from another thread during a read could send it with the
   other user's credentials, or store one user's result under the other user's identity
-  and serve it to them. A change of `base_url`, `datasource` or `server_timezone` during
-  a call skips caching its result
+  and serve it to them. Changing `base_url`, `datasource` or `server_timezone` while
+  other threads use the client is not supported; as a best-effort guard, a call that sees
+  such a change during its run does not cache its result
 
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the

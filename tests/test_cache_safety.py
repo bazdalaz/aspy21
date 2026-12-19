@@ -470,7 +470,9 @@ class TestAuthChangeDuringCall:
 class TestSettingChangeDuringCall:
     """Another thread changes base_url, datasource or server_timezone while a call runs.
 
-    The requests may have been sent with either value, so the result is not cached.
+    Not supported; the store check is a best-effort guard: when it sees a change, the
+    result is not cached, as the requests may have been sent with either value. A change
+    reverted before the call ends is not detected.
     """
 
     @pytest.mark.parametrize("change", [_change_datasource, _change_base_url, _change_timezone])
