@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 import httpx
@@ -125,7 +128,25 @@ class TestReadTimeRange:
 
 
 class TestReadIntervalAndLimit:
-    @pytest.mark.parametrize("interval", [0, -5, 0.5, 60.0, "60", True, False])
+    @pytest.mark.parametrize(
+        "interval",
+        [
+            0,
+            -5,
+            0.5,
+            0.0,
+            -60.0,
+            60.5,
+            float("nan"),
+            float("inf"),
+            np.float64(0.5),
+            "60",
+            Decimal(60),
+            True,
+            False,
+            np.bool_(True),
+        ],
+    )
     def test_invalid_interval(self, routes, interval):
         with _client() as client, pytest.raises(ValueError, match="interval"):
             client.read(["TAG1"], start=START, end=END, interval=interval)
@@ -136,7 +157,9 @@ class TestReadIntervalAndLimit:
             client.read(["TAG1"], interval=-1)
         _assert_no_request(routes)
 
-    @pytest.mark.parametrize("limit", [0, -1, 1.5, 100.0, "10", True, None])
+    @pytest.mark.parametrize(
+        "limit", [0, -1, 1.5, 0.0, 0.5, float("nan"), float("inf"), "10", True, np.bool_(1), None]
+    )
     def test_invalid_limit(self, routes, limit):
         with _client() as client, pytest.raises(ValueError, match="limit"):
             client.read(["TAG1"], start=START, end=END, limit=limit)
@@ -161,9 +184,32 @@ class TestReadIntervalAndLimit:
             )
         assert "period=600" in routes[0].calls.last.request.content.decode()
 
+    @pytest.mark.parametrize(
+        "interval",
+        [60.0, np.float64(60), np.float32(60), Fraction(60), timedelta(minutes=1).total_seconds()],
+    )
+    def test_whole_number_float_interval_sent_as_int(self, routes, interval):
+        with _client() as client:
+            client.read(["TAG1"], start=START, end=END, interval=interval)
+        content = routes[0].calls.last.request.content.decode()
+        assert "period=600]" in content
+
+    @pytest.mark.parametrize("limit", [10.0, np.float64(10)])
+    def test_whole_number_float_limit_sent_as_int(self, routes, limit):
+        with _client() as client:
+            client.read(["TAG1"], start=START, end=END, limit=limit)
+        assert 'm="10"' in routes[0].calls.last.request.content.decode()
+
+    def test_float_and_int_share_cache_entry(self, routes):
+        with _client(cache=True) as client:
+            first = client.read(["TAG1"], start=START, end=END, interval=600, limit=100)
+            second = client.read(["TAG1"], start=START, end=END, interval=600.0, limit=100.0)
+        assert routes[0].call_count == 1
+        assert second == first
+
 
 class TestSearch:
-    @pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+    @pytest.mark.parametrize("limit", [0, -1, 1.5, 0.0, float("nan"), True])
     def test_invalid_limit_search_only(self, routes, limit):
         with _client() as client, pytest.raises(ValueError, match="at least 1"):
             client.search(tag="TAG*", limit=limit)
@@ -201,6 +247,21 @@ class TestSearch:
         with _client() as client, pytest.raises(ValueError, match=match):
             client.search(tag="TAG*", **args)
         _assert_no_request(routes)
+
+    def test_whole_number_float_limit_search_only(self, routes):
+        with _client(cache=True) as client:
+            client.search(tag="TAG*", limit=5.0)
+            client.search(tag="TAG*", limit=5)
+        assert routes[1].call_count == 1
+        assert "max=5&" in str(routes[1].calls.last.request.url)
+
+    def test_whole_number_float_hybrid(self, routes):
+        with _client() as client:
+            client.search(tag="TAG*", start=START, end=END, interval=60.0, limit=1.0)
+        assert "max=1&" in str(routes[1].calls.last.request.url)
+        content = routes[0].calls.last.request.content.decode()
+        assert "period=600]" in content
+        assert 'm="1"' in content
 
     def test_valid_hybrid_still_reads(self, routes):
         with _client() as client:

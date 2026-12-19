@@ -52,11 +52,12 @@ class BaseReader(ABC):
         self.retries = retries
         self.fallback_auth = fallback_auth
 
-    def _post_sql(self, xml_query: str) -> httpx.Response:
+    def _post_sql(self, xml_query: str, auth: httpx.Auth | None = None) -> httpx.Response:
         """POST a query to the SQL endpoint, retrying transient failures.
 
         Args:
             xml_query: XML request body
+            auth: Auth to send in place of the client's (see read())
 
         Returns:
             Successful response
@@ -66,6 +67,7 @@ class BaseReader(ABC):
             "POST",
             f"{self.base_url}/SQL",
             retries=self.retries,
+            auth=auth,
             fallback_auth=self.fallback_auth,
             content=xml_query,
             headers={"Content-Type": "text/xml"},
@@ -82,6 +84,7 @@ class BaseReader(ABC):
         include_status: bool,
         max_rows: int,
         with_description: bool,
+        auth: httpx.Auth | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read data for the given tags.
 
@@ -94,6 +97,8 @@ class BaseReader(ABC):
             include_status: Include status column in output
             max_rows: Maximum number of rows to return per tag
             with_description: Include tag descriptions in response
+            auth: Auth sent with every request of this read in place of the client's,
+                so they all use the same credentials; None for the client's own auth
 
         Returns:
             Tuple of (list of DataFrames, dict of tag descriptions)

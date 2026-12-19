@@ -2,12 +2,14 @@
 """Version bumping script for aspy21.
 
 Computes the next version from the last v* git tag and creates the tag. With --push it
-pushes the branch and the new tag only (a pushed v* tag publishes the release to PyPI).
+pushes the new tag only (a pushed v* tag publishes the release to PyPI), and only when HEAD
+is main, the tree is clean and HEAD equals origin/main after a fetch.
 """
 
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 
 PARTS = ("major", "minor", "patch", "beta", "rc", "release")
 
@@ -63,6 +65,43 @@ def last_tag() -> str:
     return result.stdout.strip()
 
 
+def _git(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+
+
+def check_push_allowed(
+    git: Callable[..., subprocess.CompletedProcess[str]] = _git,
+) -> str | None:
+    """Return why the release may not be pushed, or None if it may.
+
+    A pushed tag publishes HEAD, so HEAD must be the published main: on branch main,
+    with a clean tree, and equal to origin/main after a fetch.
+    """
+    branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    if branch.returncode != 0:
+        return "HEAD is detached; check out main"
+    if branch.stdout.strip() != "main":
+        return f"HEAD is on {branch.stdout.strip()!r}, not main"
+
+    status = git("status", "--porcelain")
+    if status.returncode != 0:
+        return f"git status failed: {status.stderr.strip()}"
+    if status.stdout.strip():
+        return "the working tree has uncommitted changes"
+
+    fetch = git("fetch", "origin", "main")
+    if fetch.returncode != 0:
+        return f"git fetch origin main failed: {fetch.stderr.strip()}"
+
+    head = git("rev-parse", "HEAD")
+    remote = git("rev-parse", "origin/main")
+    if head.returncode != 0 or remote.returncode != 0:
+        return "cannot resolve HEAD or origin/main"
+    if head.stdout.strip() != remote.stdout.strip():
+        return "HEAD is not origin/main; pull or push main first"
+    return None
+
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: bump_version.py <major|minor|patch|beta|rc|release> [--push] [--yes]")
@@ -90,6 +129,13 @@ def main():
         print(f"\nError: Tag {new_version} already exists!", file=sys.stderr)
         sys.exit(1)
 
+    # Checked before the tag is created, so a refused push leaves no tag behind
+    if push:
+        reason = check_push_allowed()
+        if reason is not None:
+            print(f"\nError: refusing --push: {reason}", file=sys.stderr)
+            sys.exit(1)
+
     print()
     if not auto_yes:
         response = input("Create tag? [y/N]: ")
@@ -103,12 +149,11 @@ def main():
 
     # Push if --push flag provided
     if push:
-        print("\nPushing to remote...")
-        subprocess.run(["git", "push"], check=True)
+        print("\nPushing the tag...")
         subprocess.run(["git", "push", "origin", new_version], check=True)
-        print("✓ Pushed to remote")
+        print(f"✓ Pushed {new_version}")
     else:
-        print(f"\nPush with: git push && git push origin {new_version}")
+        print(f"\nPush with: git push origin {new_version}")
 
 
 if __name__ == "__main__":

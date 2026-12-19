@@ -26,6 +26,16 @@ SQL_ROWS = [
     {"ts": "2025-01-01T01:00:00Z", "name": "TAG1", "value": 11.5, "quality": 0},
 ]
 BROWSE_RESPONSE = {"data": {"tags": [{"t": "TEMP_101", "n": "Temperature 101"}]}}
+SQL_SEARCH_RESPONSE = {
+    "data": [
+        {
+            "g": "aspy21_search",
+            "r": "D",
+            "cols": [{"i": 0, "n": "name"}, {"i": 1, "n": "d"}],
+            "rows": [{"fld": [{"i": 0, "v": "TEMP_101"}, {"i": 1, "v": "Temperature 101"}]}],
+        }
+    ]
+}
 
 
 def _mock_sql(mock_api):
@@ -254,6 +264,278 @@ class TestCredentialsInCacheKey:
         for entry in entries:
             assert PASSWORD not in repr(entry.params)
             assert PASSWORD not in repr(entry)
+
+
+ALICE = httpx.BasicAuth("alice", "a")
+BOB = httpx.BasicAuth("bob", "b")
+
+
+def _change_datasource(client: AspenClient, http: httpx.Client) -> None:
+    client.datasource = "OTHER"
+
+
+def _change_base_url(client: AspenClient, http: httpx.Client) -> None:
+    client.base_url = BASE_URL + "2"
+
+
+def _change_timezone(client: AspenClient, http: httpx.Client) -> None:
+    client.server_timezone = "Europe/Berlin"
+
+
+def _respond_after(change, client_ref: list, http: httpx.Client, response: httpx.Response):
+    """respx side effect: apply change (as another thread would), then respond."""
+
+    def side_effect(request: httpx.Request) -> httpx.Response:
+        change(client_ref[0], http)
+        return response
+
+    return side_effect
+
+
+class TestAuthChangeDuringCall:
+    """Another thread replaces the auth of a shared http_client while a call runs.
+
+    Every request of a call sends the auth the call started with, and its result is
+    cached under that auth's identity.
+    """
+
+    @respx.mock
+    def test_read_keeps_starting_credentials(self, mock_api):
+        shared = AspenCache()
+        client_ref: list = []
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            client_ref.append(client)
+            alice_identity = client._client_cache_identity()
+
+            def to_bob(client: AspenClient, http: httpx.Client) -> None:
+                http.auth = BOB
+
+            route = mock_api.post(f"{BASE_URL}/SQL").mock(
+                side_effect=[
+                    _respond_after(to_bob, client_ref, http, httpx.Response(200, json=SQL_ROWS)),
+                    httpx.Response(200, json=SQL_ROWS),
+                ]
+            )
+            client.read(["TAG1"], start=START, end=END)
+
+            assert route.calls[0].request.headers["Authorization"] == _basic("alice", "a")
+            entries = _entries(shared)
+            assert len(entries) == 1
+            assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
+
+            # bob's read is not served alice's entry, and is sent as bob
+            client.read(["TAG1"], start=START, end=END)
+            assert route.call_count == 2
+            assert route.calls[1].request.headers["Authorization"] == _basic("bob", "b")
+
+    @respx.mock
+    def test_read_reverted_change_sends_starting_credentials(self, mock_api, monkeypatch):
+        """alice -> bob -> alice during one read: the request goes out as alice.
+
+        Comparing the key before and after the read cannot see a reverted change, so
+        without pinning the auth bob's rows would be cached under alice.
+        """
+        shared = AspenCache()
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            alice_identity = client._client_cache_identity()
+            reader = next(r for r in client._readers if r.can_handle(ReaderType.INT, START, END))
+            original_read = reader.read
+
+            def read_after_switch(*args: Any, **kwargs: Any):
+                http.auth = BOB  # thread 2, after the cache lookup
+                return original_read(*args, **kwargs)
+
+            def respond_and_revert(request: httpx.Request) -> httpx.Response:
+                http.auth = ALICE  # thread 3, before the store
+                return httpx.Response(200, json=SQL_ROWS)
+
+            monkeypatch.setattr(reader, "read", read_after_switch)
+            route = mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=respond_and_revert)
+            client.read(["TAG1"], start=START, end=END)
+
+            assert route.call_count == 1
+            assert route.calls[0].request.headers["Authorization"] == _basic("alice", "a")
+            entries = _entries(shared)
+            assert len(entries) == 1
+            assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
+
+    @respx.mock
+    def test_retries_keep_starting_credentials(self, mock_api, monkeypatch):
+        """A retried request is sent with the same auth as the first attempt."""
+        monkeypatch.setattr("aspy21.retry._sleep", lambda seconds: None)
+        client_ref: list = []
+        with (
+            httpx.Client(auth=ALICE) as http,
+            _client(cache=False, http_client=http, retries=1) as client,
+        ):
+            client_ref.append(client)
+
+            def to_bob(client: AspenClient, http: httpx.Client) -> None:
+                http.auth = BOB
+
+            route = mock_api.post(f"{BASE_URL}/SQL").mock(
+                side_effect=[
+                    _respond_after(to_bob, client_ref, http, httpx.Response(503)),
+                    httpx.Response(200, json=SQL_ROWS),
+                ]
+            )
+            client.read(["TAG1"], start=START, end=END)
+
+        assert route.call_count == 2
+        for call in route.calls:
+            assert call.request.headers["Authorization"] == _basic("alice", "a")
+
+    @respx.mock
+    def test_no_auth_call_sends_no_credentials(self, mock_api):
+        """Auth set on a shared client during an unauthenticated call is not sent by it."""
+        client_ref: list = []
+        with httpx.Client() as http, _client(cache=False, http_client=http) as client:
+            client_ref.append(client)
+
+            def to_bob(client: AspenClient, http: httpx.Client) -> None:
+                http.auth = BOB
+
+            route = mock_api.post(f"{BASE_URL}/SQL").mock(
+                side_effect=[
+                    _respond_after(to_bob, client_ref, http, httpx.Response(503)),
+                    httpx.Response(200, json=SQL_ROWS),
+                ]
+            )
+            client.retries = 1
+            client.read(["TAG1"], start=START, end=END)
+
+        assert route.call_count == 2
+        assert all("Authorization" not in call.request.headers for call in route.calls)
+
+    @pytest.mark.parametrize("description", [None, "temp"])
+    @respx.mock
+    def test_search_keeps_starting_credentials(self, mock_api, description):
+        shared = AspenCache()
+        client_ref: list = []
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            client_ref.append(client)
+            alice_identity = client._client_cache_identity()
+
+            def to_bob(client: AspenClient, http: httpx.Client) -> None:
+                http.auth = BOB
+
+            if description:
+                response = httpx.Response(200, json=SQL_SEARCH_RESPONSE)
+                route = mock_api.post(f"{BASE_URL}/SQL")
+            else:
+                response = httpx.Response(200, json=BROWSE_RESPONSE)
+                route = mock_api.get(f"{BASE_URL}/Browse")
+            route.mock(side_effect=_respond_after(to_bob, client_ref, http, response))
+            client.search(tag="TEMP*", description=description)
+
+            assert route.calls[0].request.headers["Authorization"] == _basic("alice", "a")
+            entries = _entries(shared)
+            assert len(entries) == 1
+            assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
+
+    @respx.mock
+    def test_hybrid_search_reads_with_search_credentials(self, mock_api):
+        """An auth switch between the Browse step and the read of one hybrid search.
+
+        The rows must come from the user whose search found the tags: the read sends the
+        search's auth and is cached under it.
+        """
+        shared = AspenCache()
+        client_ref: list = []
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            client_ref.append(client)
+            alice_identity = client._client_cache_identity()
+
+            def to_bob(client: AspenClient, http: httpx.Client) -> None:
+                http.auth = BOB
+
+            browse = mock_api.get(f"{BASE_URL}/Browse").mock(
+                side_effect=_respond_after(
+                    to_bob, client_ref, http, httpx.Response(200, json=BROWSE_RESPONSE)
+                )
+            )
+            rows = [{**row, "name": "TEMP_101"} for row in SQL_ROWS]
+            sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=rows))
+            assert client.search(tag="TEMP*", start=START, end=END)
+
+            assert http.auth is BOB
+            assert browse.calls[0].request.headers["Authorization"] == _basic("alice", "a")
+            assert sql.call_count == 1
+            assert sql.calls[0].request.headers["Authorization"] == _basic("alice", "a")
+            entries = _entries(shared)
+            assert len(entries) == 1
+            assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
+
+
+class TestSettingChangeDuringCall:
+    """Another thread changes base_url, datasource or server_timezone while a call runs.
+
+    Not supported; the store check is a best-effort guard: when it sees a change, the
+    result is not cached, as the requests may have been sent with either value. A change
+    reverted before the call ends is not detected.
+    """
+
+    @pytest.mark.parametrize("change", [_change_datasource, _change_base_url, _change_timezone])
+    @respx.mock
+    def test_read_not_cached(self, mock_api, change, caplog):
+        shared = AspenCache()
+        client_ref: list = []
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            client_ref.append(client)
+            route = mock_api.post(f"{BASE_URL}/SQL").mock(
+                side_effect=_respond_after(
+                    change, client_ref, http, httpx.Response(200, json=SQL_ROWS)
+                )
+            )
+            with caplog.at_level(logging.DEBUG, logger="aspy21.client"):
+                result = client.read(["TAG1"], start=START, end=END)
+
+            assert len(result) > 0
+            assert route.call_count == 1
+            assert shared.get_stats()["size"] == 0
+            assert "changed during the read" in caplog.text
+
+    @respx.mock
+    def test_unchanged_read_cached_under_identity_before_call(self, mock_api):
+        shared = AspenCache()
+        _mock_sql(mock_api)
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            before = client._client_cache_identity()
+            client.read(["TAG1"], start=START, end=END)
+            client.read(["TAG1"], start=START, end=END)
+            assert len(mock_api.calls) == 1
+            entries = _entries(shared)
+            assert len(entries) == 1
+            assert {k: entries[0].params[k] for k in before} == before
+
+    @pytest.mark.parametrize("change", [_change_datasource, _change_base_url])
+    @respx.mock
+    def test_search_not_cached(self, mock_api, change, caplog):
+        shared = AspenCache()
+        client_ref: list = []
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            client_ref.append(client)
+            route = mock_api.get(f"{BASE_URL}/Browse").mock(
+                side_effect=_respond_after(
+                    change, client_ref, http, httpx.Response(200, json=BROWSE_RESPONSE)
+                )
+            )
+            with caplog.at_level(logging.DEBUG, logger="aspy21.client"):
+                result = client.search(tag="TEMP*")
+
+            assert result == ["TEMP_101"]
+            assert route.call_count == 1
+            assert shared.get_stats()["size"] == 0
+            assert "changed during the search" in caplog.text
+
+    @respx.mock
+    def test_unchanged_search_cached(self, mock_api):
+        shared = AspenCache()
+        _mock_browse(mock_api)
+        with _client(cache=shared, auth=("alice", "a")) as client:
+            client.search(tag="TEMP*")
+            client.search(tag="TEMP*")
+        assert len(mock_api.calls) == 1
 
 
 class TestCredentialsInBaseUrl:
