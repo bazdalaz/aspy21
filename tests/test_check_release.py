@@ -128,3 +128,55 @@ def test_credentials_in_base_url_are_decoded(check_release, env, monkeypatch):
     settings = check_release.load_settings(env)
     assert (settings.username, settings.password) == ("us@er", "p:w%")
     assert settings.base_url == "https://aspen.local/ProcessData"
+
+
+def test_no_server_timezone_branch_does_not_crash(
+    check_release, env, mock_server, monkeypatch, capsys
+):
+    monkeypatch.delenv("ASPEN_SERVER_TIMEZONE")
+    check_release.main(["--env-file", str(env), "--section", "timezones"])
+    out = capsys.readouterr().out
+    assert "section timezones stopped" not in out
+    assert "aware start/end in this machine's zone" in out
+
+
+def test_aggregate_tag_is_the_first_one_with_values(check_release, env, mock_server, capsys):
+    def only_tag_b(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode()
+        if "FROM aggregates" not in body:
+            return sql_response(request)
+        if "name = 'tag_b'" not in body:
+            return httpx.Response(200, json=[])
+        records = [
+            {"ts": f"2025-06-20T08:{minute:02d}:00.000000Z", "name": "TAG_B", "avg": 1.0}
+            for minute in range(0, 60, 10)
+        ]
+        return httpx.Response(200, json=records)
+
+    mock_server.post(f"{BASE_URL}/SQL").mock(side_effect=only_tag_b)
+    check_release.main(["--env-file", str(env), "--section", "reads"])
+    assert "aggregate tag: tag_b" in capsys.readouterr().out.lower()
+
+
+def test_aggregates_are_skipped_when_no_tag_returns_values(check_release, env, mock_server, capsys):
+    mock_server.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
+    check_release.main(["--env-file", str(env), "--section", "reads"])
+    out = capsys.readouterr().out
+    assert "aggregate tag: none" in out
+    assert "no test tag returned AVG values" in out
+    assert "section reads stopped" not in out
+
+
+def test_range_ends_one_hour_before_the_servers_now(check_release, env, mock_server, capsys):
+    check_release.main(["--env-file", str(env), "--section", "client"])
+    out = capsys.readouterr().out
+    assert "ends 1 h before the server's now" in out
+    assert "Checkout: " in out or not check_release.git_revision()
+
+
+def test_git_revision_without_git(check_release, monkeypatch):
+    def no_git(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(check_release.subprocess, "run", no_git)
+    assert check_release.git_revision() == ""
