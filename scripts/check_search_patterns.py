@@ -123,6 +123,40 @@ def main() -> None:
                 + (f", e.g. {found[:3]}" if found else "")
             )
 
+        # SQLplus wildcards are % (any run) and _ (one character): does Browse take them?
+        one_char = [
+            (f"{tag[:-1]}_", tag[-1]),
+            (f"{tag[0]}_{tag[2:]}", tag[1]),
+        ]
+        underscore_hits = []
+        for pattern, replaced in one_char:
+            found = raw_browse(client, datasource, pattern)
+            hit = upper in found
+            if replaced != "_":
+                underscore_hits.append(hit)
+            info(
+                f"_ for one character ({pattern!r}): {len(found)} results, "
+                f"tag {'found' if hit else 'NOT found'}" + (f", e.g. {found[:3]}" if found else "")
+            )
+        for label, pattern in (
+            ("% at the end", f"{tag[:-2]}%"),
+            ("% in the middle", f"{tag[:3]}%{tag[-2:]}"),
+        ):
+            found = raw_browse(client, datasource, pattern)
+            info(
+                f"{label} ({pattern!r}): {len(found)} results, "
+                f"tag {'found' if upper in found else 'NOT found'}"
+                + (f", e.g. {found[:3]}" if found else "")
+            )
+        if not underscore_hits:
+            info("_ as a Browse wildcard: undetermined (the replaced characters are _)")
+        elif all(underscore_hits):
+            info("_ as a Browse wildcard: YES, _ matches one character")
+        elif any(underscore_hits):
+            info("_ as a Browse wildcard: MIXED, found by one probe only")
+        else:
+            info("_ as a Browse wildcard: NO, _ is not a one-character wildcard")
+
         entries = raw_browse_entries(client, datasource, tag)
         entry = next((e for e in entries if str(e.get("t", "")).upper() == upper), None)
         info(f"raw Browse entry for {tag}: {entry!r}")
