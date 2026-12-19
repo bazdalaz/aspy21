@@ -111,9 +111,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   local time, falls in the hour repeated when clocks go back or skipped when they go
   forward. If one does, the period is the wall-clock difference as before, since the query
   sends naive local times and which occurrence IP.21 reads is not known; timezone-aware
-  times there are treated the same, as they give the same query. The one-second minimum is
-  checked on the elapsed time, so a range inside the skipped hour raises `ValueError`
-  instead of sending a period of 0
+  times there are treated the same, as they give the same query. Both the elapsed time and
+  the period sent must be at least one second, so a range inside the skipped hour, or one
+  ending at the start of the repeated hour with less than a second on the clock, raises
+  `ValueError` instead of sending a period of 0
 - An IP.21 error reported after partial results raises `AspenSqlError`; the partial results
   were returned and the error ignored. An error reported as
   `{"data": {"result": {"er": ..., "es": ...}}}` raises with its message
