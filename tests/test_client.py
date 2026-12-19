@@ -1345,3 +1345,324 @@ def test_aggregates_period_calculation(mock_api):
     assert "period = '24:00'" not in sql_query, f"Should not use HH:MM format: {sql_query}"
 
     c.close()
+
+
+BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
+
+
+def _browse_response(*names: str) -> httpx.Response:
+    return httpx.Response(200, json={"data": {"tags": [{"t": n, "n": ""} for n in names]}})
+
+
+def _sql_search_response(*rows: tuple[str, str]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "data": [
+                {
+                    "rows": [
+                        {"fld": [{"i": 0, "v": name}, {"i": 1, "v": desc}, {"i": 2, "v": "1"}]}
+                        for name, desc in rows
+                    ]
+                }
+            ]
+        },
+    )
+
+
+def _search_client() -> AspenClient:
+    return AspenClient(base_url=BASE_URL, timeout=2, verify_ssl=False, datasource="IP21")
+
+
+@pytest.mark.parametrize(
+    ("pattern", "case_sensitive", "expected"),
+    [
+        ("FIC_101", False, ["FIC_101", "XFIC_101.PV"]),  # substring, _ literal
+        ("fic_1*", False, ["FIC_101", "FIC_102"]),  # wildcards: anchored, any case
+        ("fic_1*", True, []),  # names are stored upper case
+        ("FIC_1*", True, ["FIC_101", "FIC_102"]),
+        ("FIC?101", False, ["FIC_101", "FICX101"]),
+    ],
+)
+def test_search_browse_filters_by_pattern(mock_api, pattern, case_sensitive, expected):
+    """Browse results are filtered client-side with the documented pattern rule."""
+    route = mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=_browse_response("FIC_101", "FIC_102", "FICX101", "XFIC_101.PV")
+    )
+
+    with _search_client() as c:
+        assert c.search(pattern, case_sensitive=case_sensitive) == expected
+
+    # A pattern without wildcards is sent wrapped in *...*, others as given
+    sent = pattern if "*" in pattern or "?" in pattern else f"*{pattern}*"
+    assert f"tag={sent.replace('?', '%3F')}&" in str(route.calls.last.request.url)
+
+
+def test_search_sql_drops_rows_that_only_like_matched(mock_api):
+    """Literal _ and % reach LIKE as wildcards; the client drops the extra rows."""
+    route = mock_api.post(f"{BASE_URL}/SQL").mock(
+        return_value=_sql_search_response(
+            ("FIC_101", "Valve 50% open"),
+            ("FICX101", "Valve 50% open"),  # _ matched X
+            ("FIC_101.B", "Valve 500 open"),  # % matched 0
+        )
+    )
+
+    with _search_client() as c:
+        assert c.search("FIC_101", description="50%") == ["FIC_101"]
+
+    body = route.calls.last.request.content.decode()
+    assert "d like '%50%%'" in body
+    assert "name like '%FIC_101%'" in body
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        ("pump*", ["P1"]),  # starts with
+        ("*pump", ["P2"]),  # ends with
+        ("PUMP", ["P1", "P2", "P3"]),  # substring, case-insensitive
+    ],
+)
+def test_search_sql_description_rule(mock_api, description, expected):
+    mock_api.post(f"{BASE_URL}/SQL").mock(
+        return_value=_sql_search_response(
+            ("P1", "Pump motor"), ("P2", "Main pump"), ("P3", "Old pump motor")
+        )
+    )
+
+    with _search_client() as c:
+        assert c.search(description=description) == expected
+
+
+def test_search_sql_case_sensitive_applies_to_tag(mock_api):
+    mock_api.post(f"{BASE_URL}/SQL").mock(
+        return_value=_sql_search_response(("FIC101", "Flow"), ("fic102", "Flow"))
+    )
+
+    with _search_client() as c:
+        assert c.search("FIC*", description="flow") == ["FIC101", "fic102"]
+        assert c.search("FIC*", description="flow", case_sensitive=True) == ["FIC101"]
+
+
+def test_search_hybrid_limit_is_rows_per_tag(mock_api):
+    """In hybrid mode limit caps rows per tag, not the number of tags read."""
+    browse = mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=_browse_response("FIC101", "FIC102")
+    )
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
+
+    with _search_client() as c:
+        c.search("FIC*", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", limit=1)
+
+    assert "max=10000" in str(browse.calls.last.request.url)
+    body = " ".join(call.request.content.decode() for call in sql.calls)
+    assert "FIC101" in body and "FIC102" in body
+
+
+def test_search_sql_row_with_null_fields(mock_api):
+    """A JSON null name or description does not break the client filter."""
+    mock_api.post(f"{BASE_URL}/SQL").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "rows": [
+                            {"fld": [{"i": 0, "v": "FIC101"}, {"i": 1, "v": None}]},
+                            {"fld": [{"i": 0, "v": None}, {"i": 1, "v": "Flow"}]},
+                            {"fld": [{"i": 0, "v": "FIC102"}, {"i": 1, "v": "Flow"}]},
+                        ]
+                    }
+                ]
+            },
+        )
+    )
+
+    with _search_client() as c:
+        assert c.search("FIC*", description="flow") == ["FIC102"]
+
+
+def test_search_browse_sends_substring_pattern(mock_api):
+    """Browse gets the *-wrapped pattern, so the server returns substring matches."""
+    route = mock_api.get(f"{BASE_URL}/Browse").mock(return_value=_browse_response("FIC_101.PV"))
+
+    with _search_client() as c:
+        assert c.search("IC_101.P") == ["FIC_101.PV"]
+
+    assert "tag=*IC_101.P*&" in str(route.calls.last.request.url)
+
+
+def test_search_browse_handles_non_string_entries(mock_api, caplog):
+    """A non-text name drops the tag; a non-text description is read as empty."""
+    mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "tags": [
+                        {"t": 101, "n": "Flow"},
+                        {"t": None, "n": "Flow"},
+                        {"t": "FIC101", "n": 5},
+                        {"t": "FIC102", "n": "Flow"},
+                    ]
+                }
+            },
+        )
+    )
+
+    with _search_client() as c:
+        assert c.search("*", include=IncludeFields.DESCRIPTION) == [
+            {"name": "FIC101", "description": ""},
+            {"name": "FIC102", "description": "Flow"},
+        ]
+        assert c.search("*") == ["FIC101", "FIC102"]
+    assert (
+        "Unexpected Browse tags: skipped 2 without a text name, "
+        "read 1 non-text description(s) as empty"
+    ) in caplog.text
+
+
+def test_search_sql_handles_non_string_rows(mock_api, caplog):
+    """Malformed rows and non-text names are skipped; non-text descriptions read as empty."""
+    mock_api.post(f"{BASE_URL}/SQL").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "rows": [
+                            {"fld": [{"i": 0, "v": "FIC101"}, {"i": 1, "v": 42}]},
+                            {"fld": [{"i": 0, "v": 7}, {"i": 1, "v": "Flow"}]},
+                            {"fld": [{"i": 0, "v": None}, {"i": 1, "v": "Flow"}]},
+                            {"fld": ["x", "y"]},
+                            {"fld": [{"i": 0, "v": "FIC102"}]},
+                            {"fld": [{"i": 0, "v": "FIC103"}, {"i": 1, "v": None}]},
+                            {"fld": [{"i": 0, "v": "FIC104"}, {"i": 1, "v": "Flow"}]},
+                        ]
+                    }
+                ]
+            },
+        )
+    )
+
+    with _search_client() as c:
+        assert c.search(description="*") == ["FIC101", "FIC103", "FIC104"]
+    assert (
+        "Unexpected search rows: skipped 4 without a text name, "
+        "read 1 non-text description(s) as empty"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_search_exact_match_comes_first(mock_api, hybrid):
+    """A pattern without wildcards asks for the full cap and puts exact names first."""
+    browse = mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=_browse_response("AFIC101", "FIC101.PV", "fic101")
+    )
+    with _search_client() as c:
+        if hybrid:
+            sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
+            c.search("FIC101", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=1)
+            body = sql.calls.last.request.content.decode()
+            assert "fic101" in body and "AFIC101" not in body
+        else:
+            assert c.search("FIC101", limit=1) == ["fic101"]
+            assert c.search("FIC101", limit=2) == ["fic101", "AFIC101"]
+
+    assert "max=10000" in str(browse.calls.last.request.url)
+
+
+def test_search_exact_match_first_on_sql_path(mock_api):
+    route = mock_api.post(f"{BASE_URL}/SQL").mock(
+        return_value=_sql_search_response(("AFIC101", "Flow"), ("FIC101", "Flow"))
+    )
+
+    with _search_client() as c:
+        assert c.search("FIC101", description="flow", limit=1) == ["FIC101"]
+
+    assert 'm="10000"' in route.calls.last.request.content.decode()
+
+
+def test_search_exact_match_respects_case_sensitive(mock_api):
+    mock_api.get(f"{BASE_URL}/Browse").mock(return_value=_browse_response("XFIC101", "FIC101"))
+
+    with _search_client() as c:
+        assert c.search("FIC101", limit=1, case_sensitive=True) == ["FIC101"]
+
+
+def test_search_wildcard_pattern_asks_server_for_limit(mock_api):
+    browse = mock_api.get(f"{BASE_URL}/Browse").mock(return_value=_browse_response("FIC101"))
+
+    with _search_client() as c:
+        c.search("FIC*", limit=5)
+
+    assert "max=5&" in str(browse.calls.last.request.url)
+
+
+def test_search_hybrid_max_tags_caps_tags_read(mock_api):
+    browse = mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=_browse_response("FIC101", "FIC102", "FIC103")
+    )
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
+
+    with _search_client() as c:
+        c.search("FIC*", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=2)
+
+    assert "max=2&" in str(browse.calls.last.request.url)
+    body = " ".join(call.request.content.decode() for call in sql.calls)
+    assert "FIC101" in body and "FIC102" in body and "FIC103" not in body
+
+
+@pytest.mark.parametrize("max_tags", [0, -1, 0.0, 2.5, float("nan"), "10", True])
+def test_search_rejects_invalid_max_tags(max_tags):
+    with _search_client() as c, pytest.raises(ValueError, match="max_tags"):
+        c.search("FIC*", start="2025-01-01 00:00:00", max_tags=max_tags)
+
+
+def test_search_max_tags_requires_start():
+    with _search_client() as c, pytest.raises(ValueError, match="max_tags applies to hybrid"):
+        c.search("FIC*", max_tags=10)
+
+
+def test_search_hybrid_exact_name_with_max_tags_1_reads_only_that_tag(mock_api):
+    mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=_browse_response("AFIC101", "FIC101.PV", "FIC101")
+    )
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
+
+    with _search_client() as c:
+        c.search("FIC101", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=1)
+
+    body = " ".join(call.request.content.decode() for call in sql.calls)
+    assert "'FIC101'" in body
+    assert "AFIC101" not in body and "FIC101.PV" not in body
+
+
+@pytest.mark.parametrize(("hybrid", "cap"), [(False, 20_000), (True, 15_000)])
+def test_search_substring_asks_server_for_more_than_default_cap(mock_api, hybrid, cap):
+    """A limit or max_tags above 10,000 raises the server request for wrapped patterns."""
+    browse = mock_api.get(f"{BASE_URL}/Browse").mock(return_value=_browse_response("FIC101"))
+
+    with _search_client() as c:
+        if hybrid:
+            mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
+            c.search("FIC", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=cap)
+        else:
+            c.search("FIC", limit=cap)
+
+    assert f"max={cap}&" in str(browse.calls.last.request.url)
+
+
+def test_search_max_tags_accepts_whole_number_float(mock_api):
+    browse = mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=_browse_response("FIC101", "FIC102", "FIC103")
+    )
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
+
+    with _search_client() as c:
+        c.search("FIC*", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=2.0)
+
+    assert "max=2&" in str(browse.calls.last.request.url)
+    body = " ".join(call.request.content.decode() for call in sql.calls)
+    assert "FIC102" in body and "FIC103" not in body

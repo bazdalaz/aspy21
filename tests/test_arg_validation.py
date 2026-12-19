@@ -257,7 +257,8 @@ class TestSearch:
 
     def test_whole_number_float_hybrid(self, routes):
         with _client() as client:
-            client.search(tag="TAG*", start=START, end=END, interval=60.0, limit=1.0)
+            client.search(tag="TAG*", start=START, end=END, interval=60.0, limit=1.0, max_tags=1.0)
+        # limit is rows per tag in hybrid mode; max_tags caps the tags
         assert "max=1&" in str(routes[1].calls.last.request.url)
         content = routes[0].calls.last.request.content.decode()
         assert "period=600]" in content
