@@ -5,7 +5,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
+from aspy21 import AspenClient, AspenSqlError, IncludeFields, OutputFormat, ReaderType
 
 
 def test_read_basic(mock_api):
@@ -103,17 +103,15 @@ def test_api_error_response(mock_api):
         datasource="IP21",
     )
 
-    df = c.read(
-        tags=["INVALID_TAG"],
-        start="2025-06-20 08:00:00",
-        end="2025-06-20 09:00:00",
-        read_type=ReaderType.RAW,
-        output=OutputFormat.DATAFRAME,
-    )
-
-    # Should return empty DataFrame for error responses
-    assert isinstance(df, pd.DataFrame)
-    assert df.empty
+    # Not a history response: raised, not mistaken for "no data"
+    with pytest.raises(AspenSqlError, match="Unexpected history SQL response"):
+        c.read(
+            tags=["INVALID_TAG"],
+            start="2025-06-20 08:00:00",
+            end="2025-06-20 09:00:00",
+            read_type=ReaderType.RAW,
+            output=OutputFormat.DATAFRAME,
+        )
     c.close()
 
 
@@ -363,12 +361,9 @@ def test_datasource_parameter(mock_api):
 
 def test_empty_response(mock_api):
     """Test handling of empty response from API."""
-    # Mock API returning no samples
+    # Mock API returning no records
     mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL").mock(
-        return_value=httpx.Response(
-            200,
-            json={"data": [{"samples": []}]},
-        )
+        return_value=httpx.Response(200, json=[])
     )
 
     c = AspenClient(
@@ -1115,10 +1110,7 @@ def test_context_manager_returns_self():
 def test_read_as_df_empty_response(mock_api):
     """Test output=OutputFormat.JSON with empty response returns empty list."""
     mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL").mock(
-        return_value=httpx.Response(
-            200,
-            json={"data": [{"samples": []}]},
-        )
+        return_value=httpx.Response(200, json=[])
     )
 
     with AspenClient(

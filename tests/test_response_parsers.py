@@ -19,28 +19,26 @@ class TestSqlSnapshotResponseParser:
     """Tests for SqlSnapshotResponseParser error handling and edge cases."""
 
     def test_response_not_a_list(self):
-        """Test when response is a dict instead of a list."""
+        """A dict is not a Record-format response: raised, not taken as no data."""
         parser = SqlSnapshotResponseParser()
-        df, descriptions = parser.parse(
-            response={"error": "invalid"},  # type: ignore[arg-type]
-            tag_names=["TAG1"],
-            include_status=False,
-            snapshot_time=pd.Timestamp("2025-01-01 00:00:00"),  # type: ignore[arg-type]
-        )
-        assert df.empty
-        assert descriptions == {}
+        with pytest.raises(AspenSqlError, match="expected a list, got dict"):
+            parser.parse(
+                response={"error": "invalid"},
+                tag_names=["TAG1"],
+                include_status=False,
+                snapshot_time=pd.Timestamp("2025-01-01 00:00:00"),  # type: ignore[arg-type]
+            )
 
     def test_response_is_none(self):
-        """Test when response is None."""
+        """A NoneType is not a Record-format response: raised, not taken as no data."""
         parser = SqlSnapshotResponseParser()
-        df, descriptions = parser.parse(
-            response=None,  # type: ignore[arg-type]
-            tag_names=["TAG1"],
-            include_status=False,
-            snapshot_time=pd.Timestamp("2025-01-01 00:00:00"),  # type: ignore[arg-type]
-        )
-        assert df.empty
-        assert descriptions == {}
+        with pytest.raises(AspenSqlError, match="expected a list, got NoneType"):
+            parser.parse(
+                response=None,
+                tag_names=["TAG1"],
+                include_status=False,
+                snapshot_time=pd.Timestamp("2025-01-01 00:00:00"),  # type: ignore[arg-type]
+            )
 
     def test_empty_response_list(self):
         """Test when response is an empty list."""
@@ -92,28 +90,26 @@ class TestSqlHistoryResponseParser:
     """Tests for SqlHistoryResponseParser error handling and edge cases."""
 
     def test_response_not_a_list(self):
-        """Test when response is not a list."""
+        """A dict is not a Record-format response: raised, not taken as no data."""
         parser = SqlHistoryResponseParser()
-        frames, descriptions = parser.parse(
-            response={"error": "invalid"},  # type: ignore[arg-type]
-            tag_names=["TAG1"],
-            include_status=False,
-            max_rows=1000,
-        )
-        assert frames == []
-        assert descriptions == {}
+        with pytest.raises(AspenSqlError, match="expected a list, got dict"):
+            parser.parse(
+                response={"error": "invalid"},
+                tag_names=["TAG1"],
+                include_status=False,
+                max_rows=1000,
+            )
 
     def test_response_is_none(self):
-        """Test when response is None."""
+        """A NoneType is not a Record-format response: raised, not taken as no data."""
         parser = SqlHistoryResponseParser()
-        frames, descriptions = parser.parse(
-            response=None,  # type: ignore[arg-type]
-            tag_names=["TAG1"],
-            include_status=False,
-            max_rows=1000,
-        )
-        assert frames == []
-        assert descriptions == {}
+        with pytest.raises(AspenSqlError, match="expected a list, got NoneType"):
+            parser.parse(
+                response=None,
+                tag_names=["TAG1"],
+                include_status=False,
+                max_rows=1000,
+            )
 
     def test_empty_response_list(self):
         """Test when response is an empty list."""

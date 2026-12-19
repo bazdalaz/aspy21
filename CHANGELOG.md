@@ -56,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cached values are copied outside the cache lock, so copying a large result no longer
   holds up other threads
 
+### Performance
+- Multi-tag reads cut short by the row limit need fewer requests. Tags returned whole
+  before the cut are no longer read again, and when those tags have at most 4 times
+  `limit` values, the tags left are read again together instead of one request per tag
+  (200 tags with `limit=10` and 30 values each: 2 requests instead of 134). Denser tags,
+  or a cut tag that returned more than that, are still read one per request
+
 ### Fixed
 - `read()` with `end` but no `start`, or with `read_type=SNAPSHOT` and a time range,
   returned the current values stamped with the current time and, with the cache on and a
@@ -89,6 +96,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, while reads kept the old one. The new value is checked as at creation; a
   `base_url` with credentials, or one on another server when the credentials came from
   `base_url`, raises `ValueError` so they are not sent elsewhere
+- Aggregate reads (AVG, MIN, MAX, RNG) send the row limit to IP.21 and log the row-limit
+  warning when a tag reaches it, as RAW and INT reads do. Rows past the limit were dropped
+  without a warning. As for RAW and INT reads, tags cut short by the shared limit of a
+  multi-tag read are read again. Periods without a value count towards the limit, as they
+  do on the server
+- An aggregate read that IP.21 answers with an empty body returns no data with a warning,
+  like RAW, INT and snapshot reads; it raised `AspenSqlError`. A description search does the
+  same, and raises `AspenSqlError` for a response that is not JSON instead of a
+  `JSONDecodeError`
+- An aggregate read without `interval` over a daylight saving change (a 23 or 25 hour day)
+  uses the elapsed time from `start` to `end` as its period when `server_timezone` is set;
+  it used the wall-clock difference. This applies when neither `start` nor `end`, as server
+  local time, falls in the hour repeated when clocks go back or skipped when they go
+  forward. If one does, the period is the wall-clock difference as before, since the query
+  sends naive local times and which occurrence IP.21 reads is not known; timezone-aware
+  times there are treated the same, as they give the same query. Both the elapsed time and
+  the period sent must be at least one second, so a range inside the skipped hour, or one
+  ending at the start of the repeated hour with less than a second on the clock, raises
+  `ValueError` instead of sending a period of 0
+- An IP.21 error reported after partial results raises `AspenSqlError`; the partial results
+  were returned and the error ignored. An error reported as
+  `{"data": {"result": {"er": ..., "es": ...}}}` raises with its message
+- Responses with an unexpected structure raise `AspenSqlError` instead of being returned as
+  no data, for RAW, INT, aggregate and snapshot reads and description searches, as do
+  history records without a timestamp or value. An empty `data` list (`{"data": []}`) and a
+  result object that reports no error (`{"result": {"er": 0}}`) still mean no data. Records without a tag name, snapshot
+  items that are not records, and malformed description search rows are skipped with a
+  warning
 
 ## [0.1.0] - 2026-10-26
 

@@ -285,8 +285,9 @@ df = client.read(
   its own row, so the index of a RAW read can contain a timestamp more than once
 - Tags that returned no data have no column (DataFrame) or no records (JSON)
 - `limit` applies to each tag. All tags are read in one query; if a tag has more than
-  `limit` values in the range, the tags that query cut short are read again one at a time,
-  so each tag gets up to `limit` values. Reads below the limit take a single query
+  `limit` values in the range, the tags that query cut short are read again together in
+  further queries, so each tag gets up to `limit` values. Reads below the limit take a
+  single query
 - JSON values are plain Python `int`, `float` or `str`. In a DataFrame, a tag column with
   gaps holds floats, since pandas needs a float column to hold `NaN`
 
@@ -799,7 +800,10 @@ Data retrieval modes:
 - `ReaderType.RNG` - Range (max-min) over the period (from aggregates table)
 
 **Aggregates types** (AVG, MIN, MAX, RNG) query the `aggregates` table with the period automatically calculated in tenths of seconds:
-- **Without interval**: `period = (end - start) * 10` → returns 1 aggregate value for entire range
+- **Without interval**: `period = (end - start) * 10` → returns 1 aggregate value for entire range.
+  With `server_timezone` set, `end - start` is the elapsed time, so a day on which clocks
+  change counts 23 or 25 hours. If `start` or `end` falls in the hour repeated or skipped
+  when clocks change, it is the wall-clock difference instead
 - **With interval**: `period = interval * 10` → returns multiple values (one per interval period)
 
 Example: A 24-hour period becomes `864000` tenths of seconds (24 × 60 × 60 × 10), while a 10-minute interval becomes `6000` (600 × 10).
