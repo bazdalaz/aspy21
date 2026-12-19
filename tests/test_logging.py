@@ -313,16 +313,22 @@ class TestInitWarnings:
         assert self.CLEAR_TEXT_WARNING not in caplog.text
 
     def test_setter_to_http_warns_when_credentials_in_use(self, caplog):
-        with AspenClient(BASE_URL, datasource="IP21", auth=("user", "pass")) as aspen:
-            with caplog.at_level(logging.WARNING, logger="aspy21.client"):
-                aspen.base_url = "http://aspen.local/x.dll"
+        # https at creation, so no warning before the change
+        with (
+            AspenClient(BASE_URL, datasource="IP21", auth=("user", "pass")) as aspen,
+            caplog.at_level(logging.WARNING, logger="aspy21.client"),
+        ):
+            aspen.base_url = "http://aspen.local/x.dll"
 
         assert self.CLEAR_TEXT_WARNING in caplog.text
 
     def test_setter_to_http_without_credentials_no_warning(self, caplog):
-        with AspenClient(BASE_URL, datasource="IP21") as aspen:
-            with caplog.at_level(logging.WARNING, logger="aspy21.client"):
-                aspen.base_url = "http://aspen.local/x.dll"
+        # https at creation, so no warning before the change
+        with (
+            AspenClient(BASE_URL, datasource="IP21") as aspen,
+            caplog.at_level(logging.WARNING, logger="aspy21.client"),
+        ):
+            aspen.base_url = "http://aspen.local/x.dll"
 
         assert self.CLEAR_TEXT_WARNING not in caplog.text
 
