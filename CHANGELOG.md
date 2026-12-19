@@ -21,14 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials in `base_url`, or the auth of a provided `http_client`) are sent over a
   plain `http://` base URL, in clear text, at creation or when `base_url` is changed
 - README: `DEBUG` logs contain full SQL queries and returned values
+- A read or search result is cached under the identity (credentials, `base_url`,
+  `datasource`, `server_timezone`) it was looked up with, and is not cached if that
+  identity changes while the call runs. Changing the auth of a provided `http_client` from
+  another thread during a read could store one user's result under the other user's
+  identity and serve it to them
 
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
   cache or sending a request: `end` without `start`; `start` or `end` with
   `read_type=SNAPSHOT`; `end` before `start`; an aggregate read without `interval` that
-  covers less than one second; an `interval` that is not a positive integer; a `limit`
-  below 1 or not an integer (`limit=0` is no longer accepted). `search()` checks the read
-  arguments in hybrid mode before searching
+  covers less than one second; an `interval` that is not a positive whole number of
+  seconds; a `limit` below 1 or not a whole number (`limit=0` is no longer accepted).
+  Whole-number floats such as `600.0` (numpy floats included) are accepted and sent as
+  integers, so `interval=600` and `interval=600.0` share a cache entry; bools, fractional,
+  `nan` and `inf` values are rejected. `search()` checks the read arguments in hybrid mode
+  before searching
 - Reads ending within the last hour are no longer cached: IP.21 can archive values late
   (store-and-forward, compression). The new `CacheConfig(historical_after=...)` sets the
   margin in seconds (default 3600); `historical_after=60` restores the previous behaviour
