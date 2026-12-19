@@ -23,7 +23,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from aspy21 import AspenClient, configure_logging, query_builder
+from aspy21 import AspenClient, IncludeFields, configure_logging, query_builder
 from aspy21.retry import send
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -201,6 +201,21 @@ def main() -> None:
         for pattern in (f"{tag[:-1]}?", f"{tag[0]}?{tag[2:]}"):
             found = names(client.search(pattern))
             check(f"? matches one character ({pattern!r})", upper in found, f"{len(found)} results")
+        # Browse sends no descriptions: search() fetches them through SQL
+        results = client.search(tag, include=IncludeFields.DESCRIPTION)
+        got = next(
+            (
+                r.get("description")
+                for r in results
+                if isinstance(r, dict) and str(r.get("name", "")).upper() == upper
+            ),
+            None,
+        )
+        check(
+            "search(include=DESCRIPTION) returns the ip_description from SQL",
+            got == description,
+            f"search {got!r}, SQL {description!r}",
+        )
 
         print("\n=== 2. Description search (SQL LIKE)")
         # Browse returns no descriptions: the word to search for comes from ip_description
