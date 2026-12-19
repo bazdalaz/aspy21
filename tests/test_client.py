@@ -1394,8 +1394,9 @@ def test_search_browse_filters_by_pattern(mock_api, pattern, case_sensitive, exp
         assert c.search(pattern, case_sensitive=case_sensitive) == expected
 
     # A pattern without wildcards is sent wrapped in *...*, others as given
+    # ? is widened to * because Browse does not treat ? as a wildcard
     sent = pattern if "*" in pattern or "?" in pattern else f"*{pattern}*"
-    assert f"tag={sent.replace('?', '%3F')}&" in str(route.calls.last.request.url)
+    assert f"tag={sent.replace('?', '*')}&" in str(route.calls.last.request.url)
 
 
 def test_search_sql_drops_rows_that_only_like_matched(mock_api):
@@ -1666,3 +1667,20 @@ def test_search_max_tags_accepts_whole_number_float(mock_api):
     assert "max=2&" in str(browse.calls.last.request.url)
     body = " ".join(call.request.content.decode() for call in sql.calls)
     assert "FIC102" in body and "FIC103" not in body
+
+
+@pytest.mark.parametrize(
+    ("pattern", "sent"), [("TI118.P?", "TI118.P*"), ("T?118.PV", "T*118.PV")]
+)
+def test_search_browse_question_mark_is_one_character(mock_api, pattern, sent):
+    """Browse gets * in place of ?; the client keeps only names of the right length."""
+    route = mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=_browse_response("TI118.PV", "TI118.PVX", "TI118.P", "XTI118.PV")
+    )
+
+    with _search_client() as c:
+        assert c.search(pattern) == ["TI118.PV"]
+
+    url = str(route.calls.last.request.url)
+    assert f"tag={sent}&" in url
+    assert "%3F" not in url

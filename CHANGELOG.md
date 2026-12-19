@@ -158,6 +158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   case-insensitive on the server
 - Search results with a name that is not a string are skipped with a warning instead of
   raising `AttributeError`; a description that is not a string is read as empty
+- `?` in a tag-name search (Browse endpoint) matched nothing: the endpoint does not treat
+  `?` as a wildcard. It is now sent as `*`, and the client keeps only names where `?`
+  stands for exactly one character
 - New `scripts/check_search_patterns.py` checks pattern matching against a live server
 
 ## [0.1.0] - 2026-10-26
