@@ -325,7 +325,8 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             include_status: Include status field in response (not supported for aggregates)
             max_rows: Maximum number of rows in the whole result (0 = no limit, m left out)
             server_timezone: Server time zone; with it, a period without interval is the
-                elapsed time from start to end, also across a DST change
+                elapsed time from start to end, also across a DST change (see
+                aggregate_period())
 
         Returns:
             XML query string for SQL endpoint
@@ -338,12 +339,12 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             period_tenths = int(interval) * 10
             logger.debug(f"Using interval={interval}s, period={period_tenths} tenths of seconds")
         else:
-            period_seconds = int(elapsed_time(start, end, server_timezone).total_seconds())
-            if period_seconds < 1:
+            if elapsed_time(start, end, server_timezone) < pd.Timedelta(seconds=1):
                 # read() checks this first; a period of 0 must never reach IP.21
                 raise ValueError(
                     "Aggregate reads without interval need end at least 1 second after start"
                 )
+            period_seconds = int(aggregate_period(start, end, server_timezone).total_seconds())
             period_tenths = period_seconds * 10
             logger.debug(f"Period from time range: {period_seconds}s = {period_tenths} tenths")
 
@@ -399,6 +400,32 @@ def elapsed_time(start: str, end: str, server_timezone: str | tzinfo | None) -> 
     start_ts = _timestamp(start, server_timezone)
     end_ts = _timestamp(end, server_timezone)
     return end_ts - start_ts
+
+
+def aggregate_period(start: str, end: str, server_timezone: str | tzinfo | None) -> pd.Timedelta:
+    """Return the period of an aggregate read without interval, from start to end.
+
+    The query sends start and end as naive server local times. When both are unambiguous
+    in server_timezone, the period is the elapsed time between them, so a day on which
+    clocks change counts 23 or 25 hours. When either falls in the hour repeated when
+    clocks go back or skipped when they go forward, how IP.21 reads it is not known, so
+    the period is the wall-clock difference, as without server_timezone.
+    """
+    if server_timezone is not None and not any(
+        _unclear_local_time(value, server_timezone) for value in (start, end)
+    ):
+        return elapsed_time(start, end, server_timezone)
+    return _timestamp(end, None).tz_localize(None) - _timestamp(start, None).tz_localize(None)
+
+
+def _unclear_local_time(value: str, server_timezone: str | tzinfo) -> bool:
+    """Return True if a naive local time is repeated or skipped in server_timezone."""
+    ts = _timestamp(value, None)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(server_timezone).tz_localize(None)
+    first = ts.tz_localize(server_timezone, ambiguous=True, nonexistent="NaT")
+    second = ts.tz_localize(server_timezone, ambiguous=False, nonexistent="NaT")
+    return bool(pd.isna(first) or first != second)
 
 
 def _timestamp(value: str, server_timezone: str | tzinfo | None) -> pd.Timestamp:

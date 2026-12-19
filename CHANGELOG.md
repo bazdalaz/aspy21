@@ -106,19 +106,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same, and raises `AspenSqlError` for a response that is not JSON instead of a
   `JSONDecodeError`
 - An aggregate read without `interval` over a daylight saving change (a 23 or 25 hour day)
-  uses the elapsed time as its period when `server_timezone` is set; it used the wall-clock
-  difference. Timezone-aware `start` and `end` keep their offsets for it, so a time in the
-  hour repeated when clocks go back counts from the right offset (naive times there are
-  taken as standard time). The one-second minimum is checked on the elapsed time too, so
-  a range inside the hour skipped when clocks go forward raises `ValueError` instead of
-  sending a period of 0
+  uses the elapsed time from `start` to `end` as its period when `server_timezone` is set;
+  it used the wall-clock difference. This applies when neither `start` nor `end`, as server
+  local time, falls in the hour repeated when clocks go back or skipped when they go
+  forward. If one does, the period is the wall-clock difference as before, since the query
+  sends naive local times and which occurrence IP.21 reads is not known; timezone-aware
+  times there are treated the same, as they give the same query. The one-second minimum is
+  checked on the elapsed time, so a range inside the skipped hour raises `ValueError`
+  instead of sending a period of 0
 - An IP.21 error reported after partial results raises `AspenSqlError`; the partial results
   were returned and the error ignored. An error reported as
   `{"data": {"result": {"er": ..., "es": ...}}}` raises with its message
 - Responses with an unexpected structure raise `AspenSqlError` instead of being returned as
   no data, for RAW, INT, aggregate and snapshot reads and description searches, as do
-  history records without a timestamp or value. A result object that reports no error
-  (`{"result": {"er": 0}}`) still means no data. Records without a tag name, snapshot
+  history records without a timestamp or value. An empty `data` list (`{"data": []}`) and a
+  result object that reports no error (`{"result": {"er": 0}}`) still mean no data. Records without a tag name, snapshot
   items that are not records, and malformed description search rows are skipped with a
   warning
 
