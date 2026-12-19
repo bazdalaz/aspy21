@@ -637,10 +637,10 @@ def read(
     *,
     start: str | None = None,
     end: str | None = None,
-    interval: int | None = None,
+    interval: int | float | None = None,
     read_type: ReaderType = ReaderType.INT,
     include: IncludeFields = IncludeFields.NONE,
-    limit: int = 100_000,
+    limit: int | float = 100_000,
     output: OutputFormat = OutputFormat.JSON,
 ) -> pd.DataFrame | list[dict]: ...
 ```
@@ -707,11 +707,11 @@ def search(
     *,
     description: str | None = None,
     case_sensitive: bool = False,
-    limit: int = 10_000,
+    limit: int | float = 10_000,
     # Optional read parameters for hybrid mode
     start: str | None = None,
     end: str | None = None,
-    interval: int | None = None,
+    interval: int | float | None = None,
     read_type: ReaderType = ReaderType.INT,
     include: IncludeFields = IncludeFields.NONE,
     output: OutputFormat = OutputFormat.JSON,

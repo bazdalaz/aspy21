@@ -6,6 +6,7 @@ fails `pyright` with an assert_type error.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import assert_type
 
 import pandas as pd
@@ -35,6 +36,18 @@ def check_read(client: AspenClient, output: OutputFormat) -> None:
         pd.DataFrame,
     )
     assert_type(client.read(["A"]), list[dict])  # snapshot
+    # interval and limit accept whole-number floats, e.g. from timedelta.total_seconds()
+    assert_type(
+        client.read(
+            ["A"],
+            start=start,
+            end=end,
+            interval=timedelta(minutes=10).total_seconds(),
+            read_type=ReaderType.AVG,
+            limit=10.0,
+        ),
+        list[dict],
+    )
     # Output only known at runtime
     assert_type(
         client.read(["A"], start=start, end=end, output=output), "pd.DataFrame | list[dict]"
@@ -50,6 +63,9 @@ def check_search(client: AspenClient, include: IncludeFields, start: str | None)
 
     # Hybrid mode
     assert_type(client.search("T*", start="2025-01-01 00:00:00"), list[dict])
+    assert_type(
+        client.search("T*", start="2025-01-01 00:00:00", interval=600.0, limit=5.0), list[dict]
+    )
     assert_type(
         client.search("T*", start="2025-01-01 00:00:00", output=OutputFormat.DATAFRAME),
         pd.DataFrame,

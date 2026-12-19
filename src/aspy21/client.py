@@ -728,8 +728,8 @@ class AspenClient:
         *,
         start: str | None,
         end: str | None,
-        interval: int | None,
-        limit: int,
+        interval: float | None,
+        limit: float,
         read_type: ReaderType,
     ) -> tuple[ReaderType, str | None, str | None, int | None, int]:
         """Check read arguments and resolve the read type and server-time range.
@@ -785,10 +785,10 @@ class AspenClient:
         *,
         start: str | None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
-        limit: int = 100_000,
+        limit: float = 100_000,
         output: Literal[OutputFormat.DATAFRAME],
     ) -> pd.DataFrame: ...
 
@@ -799,10 +799,10 @@ class AspenClient:
         *,
         start: str | None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
-        limit: int = 100_000,
+        limit: float = 100_000,
         output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
@@ -813,10 +813,10 @@ class AspenClient:
         *,
         start: str | None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
-        limit: int = 100_000,
+        limit: float = 100_000,
         output: OutputFormat = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict]: ...
 
@@ -826,10 +826,10 @@ class AspenClient:
         *,
         start: str | None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
-        limit: int = 100_000,
+        limit: float = 100_000,
         output: OutputFormat = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict]:
         """Read process data for multiple tags.
@@ -847,7 +847,7 @@ class AspenClient:
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
                 for AVG, MIN, MAX and RNG, the length of each aggregate period (without it,
                 one value covers start to end). IP.21 stamps each aggregate at the end of
-                its period. A positive whole number when given (600.0 is read as 600).
+                its period. Whole seconds, above 0; a float must be a whole number (600.0).
                 Leave it unset for RAW and SNAPSHOT reads.
             read_type: Type of data retrieval (default: INT)
                 - RAW: Values as stored in the historian
@@ -863,7 +863,7 @@ class AspenClient:
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
                 read. For several tags, tags cut short by the shared query are read again
-                one at a time. A whole number of at least 1 (100.0 is read as 100).
+                one at a time. At least 1; a float must be a whole number (100.0).
             output: Output format (default: JSON)
                 - JSON: Return as list of dictionaries
                 - DATAFRAME: Return as pandas DataFrame
@@ -1148,10 +1148,10 @@ class AspenClient:
         *,
         description: str | None = None,
         case_sensitive: bool = False,
-        limit: int = 10_000,
+        limit: float = 10_000,
         start: str,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
         output: Literal[OutputFormat.DATAFRAME],
@@ -1164,10 +1164,10 @@ class AspenClient:
         *,
         description: str | None = None,
         case_sensitive: bool = False,
-        limit: int = 10_000,
+        limit: float = 10_000,
         start: str,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
         output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
@@ -1180,10 +1180,10 @@ class AspenClient:
         *,
         description: str | None = None,
         case_sensitive: bool = False,
-        limit: int = 10_000,
+        limit: float = 10_000,
         start: None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: Literal[IncludeFields.NONE, IncludeFields.STATUS] = IncludeFields.NONE,
         output: OutputFormat = OutputFormat.JSON,
@@ -1196,10 +1196,10 @@ class AspenClient:
         *,
         description: str | None = None,
         case_sensitive: bool = False,
-        limit: int = 10_000,
+        limit: float = 10_000,
         start: None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: Literal[IncludeFields.DESCRIPTION, IncludeFields.ALL],
         output: OutputFormat = OutputFormat.JSON,
@@ -1212,10 +1212,10 @@ class AspenClient:
         *,
         description: str | None = None,
         case_sensitive: bool = False,
-        limit: int = 10_000,
+        limit: float = 10_000,
         start: str | None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
         output: OutputFormat = OutputFormat.JSON,
@@ -1227,11 +1227,11 @@ class AspenClient:
         *,
         description: str | None = None,
         case_sensitive: bool = False,
-        limit: int = 10_000,
+        limit: float = 10_000,
         # Read parameters (optional, triggers hybrid mode when start is provided)
         start: str | None = None,
         end: str | None = None,
-        interval: int | None = None,
+        interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
         output: OutputFormat = OutputFormat.JSON,
@@ -1263,11 +1263,12 @@ class AspenClient:
                            Only applies to Browse endpoint (tag-only search).
             limit: In search-only mode: max number of tags to return (default: 10000).
                    In hybrid mode: max number of tags and max number of rows per tag
-                   (default: 10000). Must be at least 1.
+                   (default: 10000). At least 1; a float must be a whole number.
             start: Start timestamp for data retrieval. When provided, triggers hybrid mode.
             end: End timestamp for data retrieval. If omitted, defaults to current time.
                 Requires start.
-            interval: Interval in seconds for INT and aggregate reads (see read()).
+            interval: Interval in seconds for INT and aggregate reads (see read()). Whole
+                seconds; a float must be a whole number.
             read_type: Type of data retrieval in hybrid mode (default: INT); see read().
             include: Field inclusion options (default: NONE).
                     In search-only mode, DESCRIPTION or ALL returns descriptions with
