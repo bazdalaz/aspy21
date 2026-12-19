@@ -163,6 +163,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stands for exactly one character
 - New `scripts/check_search_patterns.py` checks pattern matching against a live server
 
+### Documentation
+- `.env.example` documents every variable the examples and scripts read, with the live check
+  settings (`ASPEN_TEST_TAGS`, `ASPEN_LOG_LEVEL_EXISTING`) in their own section and an
+  `https://` placeholder URL
+
 ## [0.1.0] - 2026-10-26
 
 First minor release. 0.1.x releases only add fixes; breaking changes go to 0.2.0 (see
