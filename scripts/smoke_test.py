@@ -19,6 +19,8 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -213,15 +215,20 @@ class RetryLog(logging.Handler):
         self.messages.append(record.getMessage())
 
 
-def flaky_client(transport: httpx.BaseTransport, **kwargs) -> AspenClient:
-    http = httpx.Client(transport=transport, auth=(username, password), timeout=timeout)
-    return AspenClient(
-        base_url,
-        datasource=datasource,
-        http_client=http,
-        server_timezone=server_timezone,
-        **kwargs,
-    )
+@contextmanager
+def flaky_client(transport: httpx.BaseTransport, **kwargs) -> Iterator[AspenClient]:
+    """Yield a client on `transport`; the httpx client is closed too (AspenClient keeps it)."""
+    with (
+        httpx.Client(transport=transport, auth=(username, password), timeout=timeout) as http,
+        AspenClient(
+            base_url,
+            datasource=datasource,
+            http_client=http,
+            server_timezone=server_timezone,
+            **kwargs,
+        ) as client,
+    ):
+        yield client
 
 
 def retry_recovers(fail: int, error: str, operation: str) -> str:
@@ -264,17 +271,19 @@ def retry_gives_up(fail: int, retries: int) -> str:
 def retry_unreachable() -> str:
     """A refused connection on this machine: retried, then ConnectError (no server contact)."""
     began = time.monotonic()
-    with RetryLog() as warnings:
-        http = httpx.Client(timeout=5)
-        with AspenClient(
+    with (
+        RetryLog() as warnings,
+        httpx.Client(timeout=5) as http,
+        AspenClient(
             "http://127.0.0.1:1/ProcessData", datasource=datasource, http_client=http
-        ) as client:
-            try:
-                client.read([tag])
-            except httpx.ConnectError:
-                pass
-            else:
-                raise AssertionError("Read succeeded against a closed port")
+        ) as client,
+    ):
+        try:
+            client.read([tag])
+        except httpx.ConnectError:
+            pass
+        else:
+            raise AssertionError("Read succeeded against a closed port")
     elapsed = time.monotonic() - began
     if len(warnings) != 2 or elapsed < 1.5:
         raise AssertionError(f"Expected 2 retries over >=1.5s, got {warnings} in {elapsed:.1f}s")

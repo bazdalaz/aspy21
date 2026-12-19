@@ -17,12 +17,13 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from aspy21 import AspenClient, OutputFormat, ReaderType, configure_logging
+from aspy21.utils import server_now
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
@@ -70,7 +71,8 @@ def main() -> None:
         sys.exit(1)
 
     username, password = os.getenv("ASPEN_USERNAME"), os.getenv("ASPEN_PASSWORD")
-    end = datetime.now().replace(microsecond=0)
+    server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
+    end = server_now(server_timezone).replace(microsecond=0)
     start = end - timedelta(hours=args.hours)
     span = (str(start), str(end))
     limit = args.limit
@@ -82,7 +84,7 @@ def main() -> None:
         base_url,
         datasource=datasource,
         auth=(username, password) if username and password else None,
-        server_timezone=os.getenv("ASPEN_SERVER_TIMEZONE") or None,
+        server_timezone=server_timezone,
         verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
     ) as client:
         print("\n=== 1. Values per tag, one tag per read, no limit (reference)")
