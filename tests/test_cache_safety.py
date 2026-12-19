@@ -433,6 +433,39 @@ class TestAuthChangeDuringCall:
             assert len(entries) == 1
             assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
 
+    @respx.mock
+    def test_hybrid_search_reads_with_search_credentials(self, mock_api):
+        """An auth switch between the Browse step and the read of one hybrid search.
+
+        The rows must come from the user whose search found the tags: the read sends the
+        search's auth and is cached under it.
+        """
+        shared = AspenCache()
+        client_ref: list = []
+        with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
+            client_ref.append(client)
+            alice_identity = client._client_cache_identity()
+
+            def to_bob(client: AspenClient, http: httpx.Client) -> None:
+                http.auth = BOB
+
+            browse = mock_api.get(f"{BASE_URL}/Browse").mock(
+                side_effect=_respond_after(
+                    to_bob, client_ref, http, httpx.Response(200, json=BROWSE_RESPONSE)
+                )
+            )
+            rows = [{**row, "name": "TEMP_101"} for row in SQL_ROWS]
+            sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=rows))
+            assert client.search(tag="TEMP*", start=START, end=END)
+
+            assert http.auth is BOB
+            assert browse.calls[0].request.headers["Authorization"] == _basic("alice", "a")
+            assert sql.call_count == 1
+            assert sql.calls[0].request.headers["Authorization"] == _basic("alice", "a")
+            entries = _entries(shared)
+            assert len(entries) == 1
+            assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
+
 
 class TestSettingChangeDuringCall:
     """Another thread changes base_url, datasource or server_timezone while a call runs.

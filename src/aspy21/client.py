@@ -937,6 +937,31 @@ class AspenClient:
             ...     output=OutputFormat.DATAFRAME,
             ... )
         """
+        return self._read_impl(
+            tags,
+            start=start,
+            end=end,
+            interval=interval,
+            read_type=read_type,
+            include=include,
+            limit=limit,
+            output=output,
+        )
+
+    def _read_impl(
+        self,
+        tags: list[str],
+        *,
+        start: str | None,
+        end: str | None,
+        interval: float | None,
+        read_type: ReaderType,
+        include: IncludeFields,
+        limit: float,
+        output: OutputFormat,
+        call_auth: tuple[Auth, str | None] | None = None,
+    ) -> pd.DataFrame | list[dict]:
+        """read(), with the auth snapshot of the calling search() (see _call_auth)."""
         from .readers import DataFormatter
 
         _reject_str_tags(tags)
@@ -965,7 +990,8 @@ class AspenClient:
 
         # The auth is read once: every request of this read sends it and the cache key
         # carries its identity, whatever other threads do to a shared http_client
-        call_auth = self._call_auth()
+        if call_auth is None:
+            call_auth = self._call_auth()
 
         # Check cache before making API call (only for historical data). The key params
         # are built once, here, and used for the lookup and the store. base_url,
@@ -1540,8 +1566,9 @@ class AspenClient:
 
         logger.info(f"Reading data for {len(tag_names)} tags")
 
-        # Call read() method with the found tags
-        return self.read(
+        # Read the found tags with the same auth as the search, so the rows come from
+        # the user whose search found the tags
+        return self._read_impl(
             tags=tag_names,
             start=start,
             end=end,
@@ -1550,4 +1577,5 @@ class AspenClient:
             include=include,
             limit=limit,
             output=output,
+            call_auth=call_auth,
         )
