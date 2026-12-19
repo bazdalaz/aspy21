@@ -561,7 +561,9 @@ def check_aggregates(ctx: Context, agg: str, hours: float) -> None:
                 r.check(f"{read_type} without interval: one value", ok, f"{len(df)} rows")
                 if ok:
                     numeric = numeric_values(df[agg])
-                    r.check(f"{read_type} without interval: numeric", len(numeric) == 1, df[agg].iloc[0])
+                    r.check(
+                        f"{read_type} without interval: numeric", len(numeric) == 1, df[agg].iloc[0]
+                    )
                     if len(numeric) == 1:
                         values[read_type] = float(numeric.iloc[0])
                     stamp = wall_clock(df.index)[0]

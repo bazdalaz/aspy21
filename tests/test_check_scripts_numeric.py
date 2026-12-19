@@ -1,6 +1,7 @@
 """The live check scripts handle values the server returns as padded text."""
 
 import importlib.util
+import logging
 import sys
 from pathlib import Path
 
@@ -15,10 +16,15 @@ def load(name: str):
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
+    # Importing check_aggregates calls configure_logging(); keep that out of other tests
+    logger = logging.getLogger("aspy21")
+    saved = (logger.handlers[:], logger.level, logger.propagate)
     try:
         spec.loader.exec_module(module)
     finally:
         sys.modules.pop(name, None)
+        logger.handlers, level, logger.propagate = saved
+        logger.setLevel(level)
     return module
 
 
