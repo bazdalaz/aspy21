@@ -709,6 +709,7 @@ def search(
     description: str | None = None,
     case_sensitive: bool = False,
     limit: int | float = 10_000,
+    max_tags: int | float | None = None,
     # Optional read parameters for hybrid mode
     start: str | None = None,
     end: str | None = None,
@@ -730,9 +731,10 @@ Type checkers and editors infer the exact type:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `tag` | str | `"*"` | Tag name pattern with wildcards (`*`, `?`) |
-| `description` | str\|None | None | Description filter (case-insensitive). Uses SQL endpoint when provided. |
-| `case_sensitive` | bool | False | Case-sensitive tag matching (Browse endpoint only) |
-| `limit` | int | 10000 | Max results (search mode) or max rows per tag (hybrid mode) |
+| `description` | str\|None | None | Description pattern (substring match unless it has wildcards). Uses SQL endpoint when provided. |
+| `case_sensitive` | bool | False | Case-sensitive tag name matching |
+| `limit` | int | 10000 | Max tags (search mode) or max rows per tag (hybrid mode) |
+| `max_tags` | int\|None | None | Hybrid mode only: max tags read (None: up to 10,000) |
 | `start` | str\|None | None | **Triggers hybrid mode**: Start timestamp for data retrieval |
 | `end` | str\|None | None | End timestamp (defaults to current time if omitted) |
 | `interval` | int\|None | None | Interval in seconds for aggregated data |
@@ -755,9 +757,35 @@ Type checkers and editors infer the exact type:
 1. **Search-only** (no `start`): Find tags matching criteria
 2. **Hybrid mode** (with `start`): Search for tags AND read their data in one call
 
-**Wildcards**:
+**Patterns** (`tag` and `description`):
 - `*` - Matches any number of characters
 - `?` - Matches exactly one character
+- Every other character is literal, including `%` and `_`
+- A pattern without `*` or `?` matches as a substring: `"FIC_101"` finds `XFIC_101.PV`.
+  A pattern with wildcards is used as written: `"pump*"` means starts with `pump`
+- Descriptions are compared case-insensitively by the client (whether the server's SQL
+  `LIKE` ignores case depends on the server). Tag names are compared case-insensitively
+  unless `case_sensitive=True`; IP.21 stores tag names upper case, so a lower-case pattern
+  with `case_sensitive=True` finds nothing there
+- Results are filtered on the client after the server applies `limit`, so a search can
+  return fewer than `limit` tags even when more match
+- On description searches the server's SQL `LIKE` filters first: if the server compares
+  case, a pattern in another case than the stored text finds nothing
+- In hybrid mode `limit` is the number of rows read per tag (default 10,000, while `read()`
+  defaults to 100,000) and no longer caps the tags read: pass `max_tags` for that (default:
+  up to 10,000 tags)
+- For a pattern without wildcards, tags whose name equals the pattern come first, so
+  `search("FIC101", limit=1)` returns `FIC101` when it exists. Such a search asks the
+  server for at least 10,000 tags even when `limit` is small, and the server cuts its
+  answer at the larger of 10,000 and `limit` (or `max_tags`) before the exact match is
+  moved first: with more matches than that, the exact tag can be missing
+- The same cap applies when the server matches more than the pattern and the client
+  filters: a tag-name pattern with `?` (the Browse endpoint only knows `*`, so `?` is sent
+  as `*`) and a description search pattern with a literal `_` or `%`. The client keeps the
+  right names, but only among the first 10,000 (or `limit`, if larger) the server returned
+- The substring rule holds in hybrid mode too: `search("FIC101", start=...)` reads every
+  tag containing `FIC101`. To read one known tag, use `read()`, or pass `max_tags=1` (the
+  exact match comes first)
 
 **Examples**:
 ```python

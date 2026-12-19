@@ -112,8 +112,11 @@ def aggregates(field: str):
     return build
 
 
-# search() maps the user wildcards * and ? to SQL % and _
-WILDCARDS = {"search description": {"*": "%"}, "search tag pattern": {"*": "%", "?": "_"}}
+# search() maps the user wildcards * and ? to SQL % and _ in both patterns
+WILDCARDS = {
+    "search description": {"*": "%", "?": "_"},
+    "search tag pattern": {"*": "%", "?": "_"},
+}
 
 INPUTS = {
     "read tags (multi)": history,
