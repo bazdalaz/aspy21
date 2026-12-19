@@ -779,6 +779,10 @@ Type checkers and editors infer the exact type:
   server for at least 10,000 tags even when `limit` is small, and the server cuts its
   answer at the larger of 10,000 and `limit` (or `max_tags`) before the exact match is
   moved first: with more matches than that, the exact tag can be missing
+- The same cap applies when the server matches more than the pattern and the client
+  filters: a tag-name pattern with `?` (the Browse endpoint only knows `*`, so `?` is sent
+  as `*`) and a description search pattern with a literal `_` or `%`. The client keeps the
+  right names, but only among the first 10,000 (or `limit`, if larger) the server returned
 - The substring rule holds in hybrid mode too: `search("FIC101", start=...)` reads every
   tag containing `FIC101`. To read one known tag, use `read()`, or pass `max_tags=1` (the
   exact match comes first)

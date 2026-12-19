@@ -1407,7 +1407,11 @@ class AspenClient:
         make that possible, such a search asks the server for at least 10000 tags,
         even when `limit` is small. The server cuts its answer at max(10000, limit)
         (or max_tags) before the exact match is moved first, so with more matches
-        than that the exact tag can be missing.
+        than that the exact tag can be missing. The same applies when the server
+        matches more than the pattern and the client filters: a tag-name pattern
+        with ? (sent to Browse as *), and a description search pattern with a
+        literal _ or %. The client keeps the right names, but only among the
+        first max(10000, limit) the server returned.
         This holds in hybrid mode too: `search("FIC101", start=...)` reads every
         tag containing FIC101. To read one known tag, use read(), or pass
         max_tags=1 (the exact match comes first).
@@ -1557,7 +1561,14 @@ class AspenClient:
         # A pattern without wildcards is a substring search: ask for the full cap so an
         # exact match is not cut off by other matches, put exact matches first, then cut
         substring = "*" not in tag and "?" not in tag
-        server_limit = max(SEARCH_TAG_CAP, tag_limit) if substring else tag_limit
+        # When the server matches a superset of the pattern, the client filter can drop
+        # rows the server counted, so ask for the full cap and cut on the client. That is
+        # a substring search on both endpoints, a ? sent to Browse as *, and a literal _
+        # or % that SQL LIKE treats as a wildcard
+        wide = max(SEARCH_TAG_CAP, tag_limit)
+        sql_superset = substring or any(c in p for p in (tag, description or "") for c in "_%")
+        sql_limit = wide if sql_superset else tag_limit
+        browse_limit = wide if substring or "?" in tag else tag_limit
 
         # Step 1: Search for tags
         # If description is provided, use SQL endpoint for efficient server-side search
@@ -1565,7 +1576,7 @@ class AspenClient:
             search_results = self._search_by_sql(
                 description=description,
                 tag_pattern=tag,
-                max_results=server_limit,
+                max_results=sql_limit,
                 return_desc=need_descriptions,
                 case_sensitive=case_sensitive,
                 auth=call_auth[0],
@@ -1583,7 +1594,7 @@ class AspenClient:
                 # *...* when it has no wildcards, with ? widened to *. The server then
                 # returns a superset, and the client filter below keeps the result exact
                 "tag": effective_pattern(tag).replace("?", "*"),
-                "max": server_limit,
+                "max": browse_limit,
                 "getTrendable": 0,
             }
 
