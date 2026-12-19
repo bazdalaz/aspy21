@@ -92,7 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search()` with `include=DESCRIPTION` or `ALL` and no `description` pattern returned
   empty descriptions: the Browse endpoint sends none. They are now read from
   `ip_description` through the SQL endpoint, one request per 500 found tags (none for a
-  names-only search or in hybrid mode)
+  names-only search or in hybrid mode). If that request fails (no SQL rights, an HTTP
+  error status, an IP.21 error), the tags are returned with empty descriptions, a
+  warning is logged and the result is not cached
 - `read()` with `end` but no `start`, or with `read_type=SNAPSHOT` and a time range,
   returned the current values stamped with the current time and, with the cache on and a
   past `end`, cached them as history for 24 hours

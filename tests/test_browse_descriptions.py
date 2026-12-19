@@ -10,7 +10,6 @@ import httpx
 import pytest
 
 from aspy21 import AspenClient, IncludeFields
-from aspy21.errors import AspenSqlError
 from aspy21.query_builder import SqlDescriptionQueryBuilder
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -139,13 +138,60 @@ def test_empty_answer_means_no_descriptions(mock_api, response):
     assert results == [{"name": "TEMP_101", "description": ""}]
 
 
-def test_sql_error_propagates(mock_api):
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(403, text="Forbidden"),
+        httpx.Response(404, text="Not Found"),
+        httpx.Response(500, text="Server Error"),
+        httpx.Response(200, json={"data": [{"r": "E", "ec": 1, "es": "bad query"}]}),
+        httpx.Response(200, text="<html>not json</html>"),
+        httpx.Response(200, json={"unexpected": True}),
+    ],
+    ids=["403", "404", "500", "sql-error", "not-json", "bad-shape"],
+)
+def test_failed_description_query_keeps_search_result(mock_api, caplog, response):
+    browse = _browse(mock_api, ["TEMP_101", "TEMP_102"])
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=response)
+    with _client(cache=True) as c:
+        first = c.search("TEMP*", include=IncludeFields.DESCRIPTION)
+        second = c.search("TEMP*", include=IncludeFields.DESCRIPTION)
+    expected = [
+        {"name": "TEMP_101", "description": ""},
+        {"name": "TEMP_102", "description": ""},
+    ]
+    assert first == second == expected
+    assert "descriptions unavailable" in caplog.text
+    # Not cached: the second search asks the server again
+    assert browse.call_count == 2
+    assert sql.call_count >= 2
+
+
+def test_connection_error_propagates(mock_api):
     _browse(mock_api, ["TEMP_101"])
-    mock_api.post(f"{BASE_URL}/SQL").mock(
-        return_value=httpx.Response(200, json={"data": [{"r": "E", "ec": 1, "es": "bad query"}]})
-    )
-    with _client() as c, pytest.raises(AspenSqlError, match="bad query"):
+    mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=httpx.ConnectError("refused"))
+    with _client() as c, pytest.raises(httpx.ConnectError):
         c.search("TEMP*", include=IncludeFields.DESCRIPTION)
+
+
+def test_name_with_cdata_terminator_left_out(mock_api):
+    _browse(mock_api, ["BAD]]>TAG", "TEMP_101"])
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=_echo_descriptions)
+    with _client() as c:
+        results = c.search("*", include=IncludeFields.DESCRIPTION)
+    assert results == [
+        {"name": "BAD]]>TAG", "description": ""},
+        {"name": "TEMP_101", "description": "desc TEMP_101"},
+    ]
+    assert sql.call_count == 1
+    assert _requested_names(sql.calls[0].request) == ["TEMP_101"]
+
+
+def test_only_names_with_cdata_terminator_send_no_request(mock_api):
+    _browse(mock_api, ["BAD]]>TAG"])  # no /SQL route mocked
+    with _client() as c:
+        results = c.search("*", include=IncludeFields.DESCRIPTION)
+    assert results == [{"name": "BAD]]>TAG", "description": ""}]
 
 
 def test_non_empty_n_is_used_and_not_queried(mock_api):

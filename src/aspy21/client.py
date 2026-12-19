@@ -20,7 +20,13 @@ import httpx
 import pandas as pd
 
 from .cache import AspenCache, CacheConfig
-from .errors import AspenBrowseError, AspenSqlError, is_no_data_result, sql_response_json
+from .errors import (
+    AspenBrowseError,
+    AspenError,
+    AspenSqlError,
+    is_no_data_result,
+    sql_response_json,
+)
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import (
     SqlDescriptionQueryBuilder,
@@ -1290,7 +1296,8 @@ class AspenClient:
 
         Browse entries carry no description, so search() fetches them through the SQL
         endpoint: one query per DESCRIPTION_CHUNK names. A tag the server does not return
-        is missing from the result.
+        is missing from the result, and so is a tag whose name holds "]]>" (it cannot be
+        sent inside the query's CDATA section).
 
         Args:
             names: Tag names
@@ -1302,8 +1309,14 @@ class AspenClient:
         Raises:
             AspenSqlError: If IP.21 reports an error, or the response is not JSON or does
                 not have the expected structure
+            httpx.HTTPStatusError: If the server answers with an HTTP error status
         """
         descriptions: dict[str, str] = {}
+        # A name holding the CDATA terminator cannot be sent in the query; it gets ""
+        unsendable = [name for name in names if "]]>" in name]
+        if unsendable:
+            logger.debug(f"Not querying descriptions of {len(unsendable)} tag(s) with ']]>'")
+            names = [name for name in names if "]]>" not in name]
         builder = SqlDescriptionQueryBuilder()
         sql_url = f"{self.base_url}/SQL"
         invalid_rows: list[object] = []
@@ -1526,8 +1539,10 @@ class AspenClient:
             include: Field inclusion options (default: NONE).
                     In search-only mode, DESCRIPTION or ALL returns descriptions with
                     the tag names (a tag name search fetches them with one extra SQL
-                    request per 500 tags). In hybrid mode, the fields added to the data
-                    (see read()).
+                    request per 500 tags; if that request fails, e.g. without SQL
+                    rights, the tags are returned with empty descriptions, a warning is
+                    logged and the result is not cached). In hybrid mode, the fields
+                    added to the data (see read()).
             output: Output format in hybrid mode (default: JSON).
                    - JSON: Return as list of dictionaries
                    - DATAFRAME: Return as pandas DataFrame
@@ -1775,12 +1790,21 @@ class AspenClient:
         search_results = search_results[:tag_limit]
 
         # Browse returns no descriptions: fetch them for the returned tags. Not in hybrid
-        # mode, where only the names are used and read() fetches the descriptions
+        # mode, where only the names are used and read() fetches the descriptions. The
+        # search itself worked, so a failed description query (no SQL rights, an HTTP
+        # error status, an IP.21 error) leaves the descriptions empty and is not cached;
+        # connection errors still propagate
+        descriptions_failed = False
         if not description and need_descriptions and start is None:
             entries: list[dict[str, str]] = search_results  # type: ignore[assignment]
             missing = [entry["name"] for entry in entries if not entry["description"]]
             if missing:
-                found = self._fetch_descriptions(missing, call_auth[0])
+                try:
+                    found = self._fetch_descriptions(missing, call_auth[0])
+                except (AspenError, httpx.HTTPStatusError) as e:
+                    logger.warning(f"Tag descriptions unavailable: {type(e).__name__}: {e}")
+                    found = {}
+                    descriptions_failed = True
                 for entry in entries:
                     if not entry["description"]:
                         entry["description"] = found.get(tag_key(entry["name"]), "")
@@ -1790,7 +1814,9 @@ class AspenClient:
             # Cache search results (metadata doesn't change often). Empty results are not
             # cached: the tags may be created shortly
             if self._cache and cache_key_params is not None and search_results:
-                if build_cache_key_params() != cache_key_params:
+                if descriptions_failed:
+                    logger.debug("Not caching search results: tag descriptions unavailable")
+                elif build_cache_key_params() != cache_key_params:
                     logger.debug(
                         "Not caching search results: base_url or datasource changed "
                         "during the search"
