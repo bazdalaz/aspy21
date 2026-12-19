@@ -1608,9 +1608,10 @@ def main(argv: list[str] | None = None) -> int:
         f"  Server timezone: {settings.server_timezone or 'not set'}, "
         f"verify_ssl={settings.verify_ssl}"
     )
+    now = server_now(settings.server_timezone).floor("s").tz_localize(None)
     r.emit(
-        f"  Range: {start} to {end} (server local; ends 1 h before the server's now, "
-        f"{server_now(settings.server_timezone).floor('s').tz_localize(None)}), sections: {', '.join(sections)}"
+        f"  Range: {start} to {end} (server local; ends 1 h before the server's now, {now}), "
+        f"sections: {', '.join(sections)}"
     )
     for name, present in features.items():
         r.emit(f"  Feature {name}: {'yes' if present else 'no'}")
