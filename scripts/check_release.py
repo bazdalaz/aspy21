@@ -898,7 +898,13 @@ def section_rowlimits(ctx: Context) -> None:
 
     with r.guard(f"AVG limit={limit}"):
         agg_read = {"read_type": ReaderType.AVG, "interval": 60}
-        agg_tags = [t for t in tags if counts(ctx.read([t], **agg_read), [t])[t] > limit]
+        agg_counts: dict[str, int] = {}
+        for t in tags:
+            try:
+                agg_counts[t] = counts(ctx.read([t], **agg_read), [t])[t]
+            except AspenError as e:  # e.g. a text tag has no aggregates
+                r.info(f"AVG of {t}", f"{type(e).__name__}: {e}")
+        agg_tags = [t for t, n in agg_counts.items() if n > limit]
         if len(agg_tags) < 2:
             r.skip(
                 f"AVG limit={limit} over several tags",
