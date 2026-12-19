@@ -365,6 +365,60 @@ class TestChangingSettings:
         assert all(reader.base_url == before for reader in client._readers)
 
     @pytest.mark.parametrize(
+        "new_url",
+        [
+            "https://hostb.local/ProcessData/AtProcessDataREST.dll",
+            "http://aspen.local/ProcessData/AtProcessDataREST.dll",
+            "https://aspen.local:8443/ProcessData/AtProcessDataREST.dll",
+        ],
+    )
+    @pytest.mark.parametrize("provided_client", [False, True])
+    def test_url_credentials_do_not_move_to_another_origin(self, new_url, provided_client):
+        url = "https://user:s3cret@aspen.local/ProcessData/AtProcessDataREST.dll"
+        with httpx.Client() as http:
+            aspen = AspenClient(
+                url, datasource="IP21", http_client=http if provided_client else None
+            )
+            before = aspen.base_url
+            identity = aspen._client_cache_identity()
+
+            with pytest.raises(ValueError, match="create a new client") as excinfo:
+                aspen.base_url = new_url
+
+            assert "s3cret" not in str(excinfo.value)
+            assert aspen.base_url == before
+            assert all(reader.base_url == before for reader in aspen._readers)
+            assert aspen._client_cache_identity() == identity
+            aspen.close()
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "new_url",
+        [
+            "https://aspen.local/Other/AtProcessDataREST.dll",
+            "https://ASPEN.local:443/Other/AtProcessDataREST.dll",
+        ],
+    )
+    def test_url_credentials_allow_same_origin_path_change(self, new_url):
+        route = respx.post(url__regex=r"/Other/AtProcessDataREST\.dll/SQL$").mock(
+            return_value=httpx.Response(200, json=history_rows("T1"))
+        )
+        url = "https://user:s3cret@aspen.local/ProcessData/AtProcessDataREST.dll"
+        with AspenClient(url, datasource="IP21") as aspen:
+            aspen.base_url = new_url
+            aspen.read(["T1"], start=START, end=END, read_type=ReaderType.RAW)
+
+        assert route.called
+        assert route.calls.last.request.headers["Authorization"].startswith("Basic ")
+
+    def test_explicit_auth_may_move_to_another_origin(self):
+        """auth= given by the caller is their choice; the URL change is allowed."""
+        with AspenClient(BASE_URL, datasource="IP21", auth=("user", "pass")) as aspen:
+            aspen.base_url = "https://hostb.local/x.dll"
+
+            assert aspen.base_url == "https://hostb.local/x.dll"
+
+    @pytest.mark.parametrize(
         ("name", "value"), [("server_timezone", "Not/AZone"), ("retries", -1), ("retries", True)]
     )
     def test_invalid_value_raises_and_keeps_old_one(self, client, name, value):
