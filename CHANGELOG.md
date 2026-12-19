@@ -34,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/check_release.py` checks the whole library against the server in `.env`, read
   only: client settings, every read type, time zones, row limits, search, the cache, errors
   and retries, and a timed large read, with one line per check and a summary. Credentials
-  are left out of the output
+  are left out of the output. It picks the aggregate tag by a short probe,
+  skips the aggregate checks when no test tag returns values, and prints the git commit
+  and branch of the checkout
 
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the

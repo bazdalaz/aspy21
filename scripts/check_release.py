@@ -15,8 +15,8 @@ shown, so the output can be shared.
 Reads connection settings from .env in the project root (see .env.example): ASPEN_BASE_URL,
 ASPEN_USERNAME, ASPEN_PASSWORD, ASPEN_DATASOURCE, ASPEN_TEST_TAGS, and optionally
 ASPEN_SERVER_TIMEZONE, ASPEN_VERIFY_SSL, ASPEN_TIMEOUT. The first test tag is used for
-single-tag reads, the last one for aggregates (use a numeric tag), all of them for
-multi-tag reads.
+single-tag reads, the first one that returns AVG values for aggregates (found by a short
+probe), all of them for multi-tag reads.
 
 Usage:
     python scripts/check_release.py [--quick] [--section NAME ...] [--run-existing]
@@ -41,7 +41,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -325,14 +325,11 @@ class Context:
     start: str  # naive server-local times
     end: str
     construction_warnings: list[str] = field(default_factory=list)
+    agg_tag: str | None = None  # first test tag that returns AVG values
 
     @property
     def tag(self) -> str:
         return self.s.tags[0]
-
-    @property
-    def agg_tag(self) -> str:
-        return self.s.tags[-1]
 
     def make_client(self, **kwargs: Any) -> AspenClient:
         """A new client with the .env settings; keyword arguments override them."""
@@ -357,6 +354,19 @@ class Context:
         }
         params.update(kwargs)
         return (client or self.client).read(tags, **params)
+
+
+def pick_agg_tag(ctx: Context) -> str | None:
+    """The first test tag whose short AVG read returns values, or None."""
+    for candidate in ctx.s.tags:
+        try:
+            df = ctx.read([candidate], read_type=ReaderType.AVG, interval=600)
+        except Exception as e:  # a bad tag or a network error must not end the run
+            ctx.r.info(f"aggregate probe of {candidate} failed", f"{type(e).__name__}: {e}")
+            continue
+        if candidate in df.columns and df[candidate].notna().any():
+            return candidate
+    return None
 
 
 def counts(df: pd.DataFrame, tags: list[str]) -> dict[str, int]:
@@ -532,9 +542,48 @@ def section_client(ctx: Context) -> None:
 # --- 2. Reads ----------------------------------------------------------------------------
 
 
+def check_aggregates(ctx: Context, agg: str, hours: float) -> None:
+    r = ctx.r
+    with r.guard("aggregates"):
+        values: dict[ReaderType, float] = {}
+        end = pd.Timestamp(ctx.end)
+        for read_type in AGGREGATES:
+            with r.guard(f"{read_type} without interval"):
+                df = ctx.read([agg], read_type=read_type)
+                ok = len(df) == 1 and agg in df.columns
+                r.check(f"{read_type} without interval: one value", ok, f"{len(df)} rows")
+                if ok:
+                    values[read_type] = float(df[agg].iloc[0])
+                    stamp = wall_clock(df.index)[0]
+                    r.check(f"{read_type} stamped at end", stamp == end, stamp)
+            with r.guard(f"{read_type} interval=600"):
+                df = ctx.read([agg], read_type=read_type, interval=600)
+                expected = int(hours * 6)
+                r.check(
+                    f"{read_type} interval=600: {expected} values",
+                    len(df) == expected,
+                    f"{len(df)} rows",
+                )
+                if len(df):
+                    last = wall_clock(df.index)[-1]
+                    r.check(
+                        f"{read_type} interval=600: last value stamped at end", last == end, last
+                    )
+        if len(values) == 4:
+            lo, avg, hi = values[ReaderType.MIN], values[ReaderType.AVG], values[ReaderType.MAX]
+            rng = values[ReaderType.RNG]
+            r.info("aggregates", {str(k): v for k, v in values.items()})
+            r.check("MIN <= AVG <= MAX", lo <= avg <= hi)
+            r.check(
+                "RNG == MAX - MIN",
+                abs(rng - (hi - lo)) <= 1e-6 * max(1.0, abs(hi)),
+                f"{rng} vs {hi - lo}",
+            )
+
+
 def section_reads(ctx: Context) -> None:
     r, c, tag, agg = ctx.r, ctx.client, ctx.tag, ctx.agg_tag
-    r.info("tags", f"read tag {tag}, aggregate tag {agg}, range {ctx.start} to {ctx.end}")
+    r.info("tags", f"read tag {tag}, aggregate tag {agg or 'none'}, range {ctx.start} to {ctx.end}")
     hours = (pd.Timestamp(ctx.end) - pd.Timestamp(ctx.start)).total_seconds() / 3600
 
     with r.guard("SNAPSHOT"):
@@ -575,41 +624,10 @@ def section_reads(ctx: Context) -> None:
         steps = {b - a for a, b in itertools.pairwise(stamps)}
         r.check("INT values 600 s apart", steps <= {pd.Timedelta(seconds=600)}, steps)
 
-    with r.guard("aggregates"):
-        values: dict[ReaderType, float] = {}
-        end = pd.Timestamp(ctx.end)
-        for read_type in AGGREGATES:
-            with r.guard(f"{read_type} without interval"):
-                df = ctx.read([agg], read_type=read_type)
-                ok = len(df) == 1 and agg in df.columns
-                r.check(f"{read_type} without interval: one value", ok, f"{len(df)} rows")
-                if ok:
-                    values[read_type] = float(df[agg].iloc[0])
-                    stamp = wall_clock(df.index)[0]
-                    r.check(f"{read_type} stamped at end", stamp == end, stamp)
-            with r.guard(f"{read_type} interval=600"):
-                df = ctx.read([agg], read_type=read_type, interval=600)
-                expected = int(hours * 6)
-                r.check(
-                    f"{read_type} interval=600: {expected} values",
-                    len(df) == expected,
-                    f"{len(df)} rows",
-                )
-                if len(df):
-                    last = wall_clock(df.index)[-1]
-                    r.check(
-                        f"{read_type} interval=600: last value stamped at end", last == end, last
-                    )
-        if len(values) == 4:
-            lo, avg, hi = values[ReaderType.MIN], values[ReaderType.AVG], values[ReaderType.MAX]
-            rng = values[ReaderType.RNG]
-            r.info("aggregates", {str(k): v for k, v in values.items()})
-            r.check("MIN <= AVG <= MAX", lo <= avg <= hi)
-            r.check(
-                "RNG == MAX - MIN",
-                abs(rng - (hi - lo)) <= 1e-6 * max(1.0, abs(hi)),
-                f"{rng} vs {hi - lo}",
-            )
+    if agg is None:
+        r.skip("aggregates", "no test tag returned AVG values")
+    else:
+        check_aggregates(ctx, agg, hours)
 
     with r.guard("include fields"):
         df = ctx.read([tag], include=IncludeFields.STATUS, limit=5)
@@ -684,8 +702,11 @@ def section_reads(ctx: Context) -> None:
             r.info("empty-body handling", "not in this build; an empty body may raise")
         df = ctx.read([tag], **span)
         r.check("RAW of a tag without data in 1990 is empty", df.empty, f"{len(df)} rows")
-        records = ctx.read([agg], read_type=ReaderType.AVG, output=OutputFormat.JSON, **span)
-        r.info("AVG over 1990", records[:3])
+        if agg is None:
+            r.skip("AVG over 1990", "no test tag returned AVG values")
+        else:
+            records = ctx.read([agg], read_type=ReaderType.AVG, output=OutputFormat.JSON, **span)
+            r.info("AVG over 1990", records[:3])
 
     with r.guard("validation"):
         cases: list[tuple[str, dict[str, Any]]] = [
@@ -742,7 +763,7 @@ def section_timezones(ctx: Context) -> None:
                 f"{len(aware)} vs {len(naive)}",
             )
         else:
-            local_tz = pd.Timestamp.now().astimezone().tzinfo
+            local_tz = datetime.now().astimezone().tzinfo
             start = pd.Timestamp(ctx.start).tz_localize(local_tz).isoformat()
             end = pd.Timestamp(ctx.end).tz_localize(local_tz).isoformat()
             aware = ctx.read([tag], start=start, end=end, **int_read)
@@ -782,6 +803,9 @@ def section_timezones(ctx: Context) -> None:
             r.skip("timezone-aware index", "needs ASPEN_SERVER_TIMEZONE")
 
     with r.guard("aggregate over the last DST change"):
+        if ctx.agg_tag is None:
+            r.skip("aggregate over a DST change", "no test tag returned AVG values")
+            return
         if not tz:
             r.skip("aggregate over a DST change", "needs ASPEN_SERVER_TIMEZONE")
             return
@@ -802,6 +826,9 @@ def section_timezones(ctx: Context) -> None:
             r.skip(f"one value stamped at {end}", f"no {DST} in this build")
 
     with r.guard("aggregate ending in the repeated hour"):
+        if ctx.agg_tag is None:
+            r.skip("aggregate ending in the repeated hour", "no test tag returned AVG values")
+            return
         fall_back = last_fall_back(tz)
         if fall_back is None:
             r.skip(
@@ -952,22 +979,51 @@ def section_rowlimits(ctx: Context) -> None:
             ROUNDS,
             "in this build" if ctx.features[ROUNDS] else "not in this build (one re-read per tag)",
         )
-        found = ctx.client.search("*", limit=n)
-        many = names_of(found)
+        pattern = ctx.tag[:3] + "*"
+        candidates = [
+            t
+            for t in names_of(ctx.client.search(pattern, limit=max(50, n * 5)))
+            if not t.startswith("#") and " " not in t
+        ]
+        many = tags_with_values(ctx, candidates[: min(n * 3, 60)], n)
+        r.info("tags for the re-reads", f"{len(many)} with values in the range, from {pattern!r}")
         if len(many) < 2:
-            r.skip("re-reads over many tags", f"search('*') returned {len(many)} tag(s)")
+            r.skip(
+                "re-reads over many tags",
+                f"search({pattern!r}) gave {len(many)} tag(s) with values in the range",
+            )
             return
         raw = read_many(ctx, many, ReaderType.RAW, {})
         if raw is None:
             return
-        # search('*') can return text tags and records without history: only tags with
-        # numeric values have averages
+        # the search can return text tags: only tags with numeric values have averages
         numeric = [t for t in many if t in raw.columns and pd.api.types.is_numeric_dtype(raw[t])]
         r.info("tags with numeric values in the range", f"{len(numeric)} of {len(many)}")
         if len(numeric) < 2:
             r.skip("AVG re-reads over many tags", "fewer than 2 tags with numeric values")
             return
         read_many(ctx, numeric, ReaderType.AVG, {"interval": 60})
+
+
+def tags_with_values(ctx: Context, tags: list[str], wanted: int) -> list[str]:
+    """Up to `wanted` tags with a value in the last 30 minutes of the default range.
+
+    One plain read per tag without a limit, so the choice does not depend on the
+    multi-tag and row-limit logic the section tests. A failing tag is reported and dropped.
+    """
+    start = str(max(pd.Timestamp(ctx.start), pd.Timestamp(ctx.end) - pd.Timedelta(minutes=30)))
+    found: list[str] = []
+    for t in tags:
+        if len(found) >= wanted:
+            break
+        try:
+            df = ctx.read([t], start=start)
+        except Exception as e:
+            ctx.r.info(f"read of {t} failed, tag dropped", f"{type(e).__name__}: {e}")
+            continue
+        if t in df.columns and df[t].notna().any():
+            found.append(t)
+    return found
 
 
 def read_many(
@@ -1503,7 +1559,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--many-tags",
         type=int,
         default=20,
-        help="tags from search('*') for the re-read path (default 20, 0 skips)",
+        help="tags with values for the re-read path (default 20, 0 skips)",
     )
     parser.add_argument(
         "--env-file",
@@ -1517,6 +1573,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="aspy21 log level (default ERROR, keeps the output short)",
     )
     return parser.parse_args(argv)
+
+
+def git_revision() -> str:
+    """Short commit hash and branch of the checkout, or "" without git."""
+
+    def git(*args: str) -> str:
+        try:
+            out = subprocess.run(
+                ["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=10, check=True
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return out.stdout.strip()
+
+    commit = git("rev-parse", "--short", "HEAD")
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    return f"{commit} on {branch}" if commit else ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1536,7 +1609,10 @@ def main(argv: list[str] | None = None) -> int:
         sections = [s for s in sections if s not in SLOW_SECTIONS]
 
     r.emit("aspy21 release check")
-    r.emit(f"  aspy21 {aspy21.__version__} from {aspy21.__file__}")
+    r.emit(f"  aspy21 {aspy21.__version__} (installed metadata) from {aspy21.__file__}")
+    revision = git_revision()
+    if revision:
+        r.emit(f"  Checkout: {revision}")
     r.emit(
         f"  Python {platform.python_version()}, httpx {httpx.__version__}, pandas {pd.__version__}"
     )
@@ -1545,7 +1621,11 @@ def main(argv: list[str] | None = None) -> int:
         f"  Server timezone: {settings.server_timezone or 'not set'}, "
         f"verify_ssl={settings.verify_ssl}"
     )
-    r.emit(f"  Range: {start} to {end} (server local), sections: {', '.join(sections)}")
+    now = server_now(settings.server_timezone).floor("s").tz_localize(None)
+    r.emit(
+        f"  Range: {start} to {end} (server local; ends 1 h before the server's now, {now}), "
+        f"sections: {', '.join(sections)}"
+    )
     for name, present in features.items():
         r.emit(f"  Feature {name}: {'yes' if present else 'no'}")
 
@@ -1570,6 +1650,11 @@ def main(argv: list[str] | None = None) -> int:
             end=str(end),
             construction_warnings=construction.messages,
         )
+        ctx.agg_tag = pick_agg_tag(ctx) if set(sections) & {"reads", "timezones"} else None
+        if ctx.agg_tag:
+            r.emit(f"  INFO aggregate tag: {ctx.agg_tag}")
+        else:
+            r.emit("  INFO aggregate tag: none (no test tag returned AVG values)")
         for number, name in enumerate(SECTIONS, 1):
             if name in sections:
                 title, function = SECTION_FUNCTIONS[name]
