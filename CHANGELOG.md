@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `auth` when none is given (an explicit `auth` takes precedence, with a warning), and
   by a provided `http_client` that has no auth of its own
 - `AspenClient` logs a warning when `verify_ssl=False`, and when credentials (`auth`, or
-  credentials in `base_url`) are sent over a plain `http://` base URL, in clear text
+  credentials in `base_url`, or the auth of a provided `http_client`) are sent over a
+  plain `http://` base URL, in clear text, at creation or when `base_url` is changed
 - README: `DEBUG` logs contain full SQL queries and returned values
 
 ### Changed
@@ -59,14 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AttributeError`
 - `search()` returns an empty description for a tag without one; it returned the tag's map
   type
-- Messages are no longer printed twice after `configure_logging()` when the application
-  has a handler on the root logger: the handler it adds stops aspy21 messages from also
-  reaching the root logger
+- Messages are no longer printed twice when `configure_logging()` is called after the
+  application configured root logging (e.g. `logging.basicConfig()`): it then sets the
+  level only and adds no handler of its own
 - Snapshot DataFrame columns follow the order of the requested tags, not the order of the
   server's response
 - Assigning `base_url`, `datasource`, `server_timezone` or `retries` on a client after
   creation applies to reads too; before, only `search()` and the cache keys used the new
-  value, while reads kept the old one. The new value is checked as at creation
+  value, while reads kept the old one. The new value is checked as at creation; a
+  `base_url` with credentials, or one on another server when the credentials came from
+  `base_url`, raises `ValueError` so they are not sent elsewhere
 
 ## [0.1.0] - 2026-10-26
 

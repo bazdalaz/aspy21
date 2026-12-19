@@ -399,8 +399,9 @@ with AspenClient(
 ```
 
 Basic authentication sends the password with every request. Over a plain `http://`
-base URL it travels in clear text, and the client logs a warning; use `https://` where the
-server offers it. `verify_ssl=False` also logs a warning.
+base URL it travels in clear text, and the client logs a warning (also for credentials in
+`base_url` and for the auth of a provided `http_client`); use `https://` where the server
+offers it. `verify_ssl=False` also logs a warning.
 
 ### No Authentication
 
@@ -619,7 +620,9 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 
 `base_url`, `datasource`, `server_timezone` and `retries` can be changed after creation
 (`client.datasource = "IP21B"`); the new value applies to reads, searches and cache keys.
-A new `base_url` must not contain credentials (`ValueError`).
+A new `base_url` must not contain credentials, and when the credentials came from
+`base_url` it must stay on the same server (scheme, host and port); otherwise
+`ValueError`.
 `timeout`, `verify_ssl` and `auth` are applied when the HTTP client is created, so
 changing them later has no effect; create a new client instead.
 
@@ -912,10 +915,13 @@ At `DEBUG`, every request is logged with its full SQL query, the tag names and t
 of each response, including returned values. Don't leave `DEBUG` on where logs are shared
 or kept for long.
 
-`configure_logging()` adds a handler for the `aspy21` logger (unless it already has one)
-and stops its messages from also reaching the root logger, so they are not printed twice.
-Applications that configure logging themselves (log files, error trackers) should not call
-it, but set the level of the `aspy21` logger instead:
+`configure_logging()` adds a handler for the `aspy21` logger, unless that logger already
+has one or the root logger has one (the application has configured logging, for example
+with `logging.basicConfig()`): then messages go to the root handlers and only the level is
+set. Messages always reach the root logger, so log files and error trackers keep receiving
+them. If the application configures root logging after calling `configure_logging()`,
+messages are printed twice; applications that configure logging themselves can set the
+level of the `aspy21` logger instead:
 
 ```python
 import logging

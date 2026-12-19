@@ -137,6 +137,12 @@ def _split_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
     return stripped, (url.username, url.password)
 
 
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    """Return the scheme, host and port of a URL, with the default port filled in."""
+    default_ports = {"http": 80, "https": 443}
+    return (url.scheme, url.host, url.port or default_ports.get(url.scheme))
+
+
 def _reject_str_tags(tags: object) -> None:
     """Raise ValueError for a single string, which would be read as one tag per character."""
     if isinstance(tags, str):
@@ -168,11 +174,15 @@ def configure_logging(level: str | None = None) -> None:
 
     Applies to every aspy21 module (client, readers, retries, cache), not only the client.
 
-    Unless the aspy21 logger already has a handler, adds one that prints to stderr and
-    stops aspy21 records from also reaching the root logger's handlers, so a message is
-    not printed twice when the application has configured logging. Applications that
-    route log records themselves (files, error trackers) should not call this function
-    but set the level directly: ``logging.getLogger("aspy21").setLevel(logging.INFO)``.
+    Adds a handler that prints aspy21 messages to stderr in a timestamped format, unless
+    the aspy21 logger already has a handler or the root logger has one (the application
+    has configured logging, e.g. with ``logging.basicConfig()``): then messages reach the
+    root handlers as before and only the level is set. Records always propagate to the
+    root logger, so log files and error trackers keep receiving them.
+
+    If the application configures root logging after this call, messages are printed
+    twice. Applications that configure logging themselves can set the level directly
+    instead: ``logging.getLogger("aspy21").setLevel(logging.INFO)``.
 
     Args:
         level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).
@@ -186,16 +196,14 @@ def configure_logging(level: str | None = None) -> None:
     package_logger = logging.getLogger("aspy21")
     package_logger.setLevel(numeric_level)
 
-    # Only add handler if logger doesn't have one already
-    if not package_logger.handlers:
+    # The application's root handlers already print records, which propagate to them
+    if not package_logger.handlers and not logging.getLogger().handlers:
         handler = logging.StreamHandler()
         formatter = logging.Formatter(
             "%(asctime)s - %(name)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
         )
         handler.setFormatter(formatter)
         package_logger.addHandler(handler)
-        # Our handler prints each record; root handlers would print it again
-        package_logger.propagate = False
 
 
 class AspenClient:
@@ -259,12 +267,14 @@ class AspenClient:
 
         base_url, datasource, server_timezone and retries can be changed later by
         assigning the attribute; the new value applies to reads, searches and cache keys
-        (a new base_url must not contain credentials).
+        (a new base_url must not contain credentials, and when the credentials came
+        from base_url it must stay on the same scheme, host and port).
         timeout, verify_ssl and auth are applied when the HTTP client is created:
         assigning them later has no effect on requests. Create a new client instead.
 
-        A warning is logged when verify_ssl is False, and when auth is sent over a
-        plain http:// base_url (credentials in clear text).
+        A warning is logged when verify_ssl is False, and when credentials (auth,
+        credentials from base_url, or a provided http_client's own auth) are sent over a
+        plain http:// base_url, in clear text; also when base_url is changed to one.
 
         Raises:
             ValueError: If retries is negative or server_timezone is not a known zone
@@ -299,13 +309,18 @@ class AspenClient:
         base_url, url_credentials = _split_url_credentials(base_url)
         # Sent by a provided http_client that has no auth of its own, as httpx would
         self._url_credentials: tuple[str, str] | None = None
+        # True when the credentials sent may come from base_url: the setter must then
+        # not move them to another server
+        self._credentials_from_url = False
         if url_credentials is not None:
             if http_client is not None:
                 self._url_credentials = url_credentials
+                self._credentials_from_url = True
             elif auth is not None:
                 logger.warning("base_url contains credentials; ignored because auth is given")
             else:
                 auth = url_credentials
+                self._credentials_from_url = True
         # Readers are created below; the setters push later changes to them
         self._readers: list[BaseReader] = []
         self.base_url = base_url
@@ -332,14 +347,8 @@ class AspenClient:
             self._client = httpx.Client(timeout=timeout, verify=verify, auth=auth)
             if not verify_ssl:
                 logger.warning("SSL certificate verification is disabled (verify_ssl=False)")
-            # auth includes credentials taken from base_url
-            if auth is not None:
-                self._warn_if_clear_text()
         else:
             self._client = http_client
-            if self._url_credentials is not None and http_client.auth is None:
-                # Sent by the readers and searches as fallback auth
-                self._warn_if_clear_text()
             ignored = [
                 name
                 for name, passed in (
@@ -354,6 +363,7 @@ class AspenClient:
                     f"{', '.join(ignored)} not applied to the provided http_client; "
                     "set them on the httpx.Client instead"
                 )
+        self._warn_if_clear_text()
 
         # Initialize cache
         if cache is None:
@@ -408,13 +418,27 @@ class AspenClient:
     def base_url(self, value: str) -> None:
         # Credentials in the URL are only taken apart at init, where they become auth;
         # the message leaves out the URL, which would show the password
-        if httpx.URL(value).userinfo:
+        url = httpx.URL(value)
+        if url.userinfo:
             raise ValueError(
                 "base_url must not contain credentials when changed after creation; "
                 "create a new client, or pass auth when creating it"
             )
+        initialized = bool(self._readers)
+        if (
+            initialized
+            and self._credentials_from_url
+            and _origin(url) != _origin(httpx.URL(self._base_url))
+        ):
+            # The credentials from the original URL would be sent to the other server
+            raise ValueError(
+                "base_url cannot move to another server (scheme, host or port) when the "
+                "credentials came from base_url; create a new client for that server"
+            )
         self._base_url = value.rstrip("/")
         self._update_readers(base_url=self._base_url)
+        if initialized:
+            self._warn_if_clear_text()
 
     @property
     def datasource(self) -> str:
@@ -449,9 +473,17 @@ class AspenClient:
         self._retries = value
         self._update_readers(retries=value)
 
+    def _sends_credentials(self) -> bool:
+        """Return True if requests carry credentials (auth or credentials from base_url)."""
+        if self._owns_client:
+            # auth includes credentials taken from base_url; fixed at creation
+            return self._auth_identity is not None
+        # A provided client sends its own auth, or else the base_url credentials
+        return self._client.auth is not None or self._url_credentials is not None
+
     def _warn_if_clear_text(self) -> None:
         """Warn that credentials are sent unencrypted when base_url uses http://."""
-        if httpx.URL(self.base_url).scheme == "http":
+        if self._sends_credentials() and httpx.URL(self.base_url).scheme == "http":
             logger.warning(
                 "Credentials are sent in clear text: base_url uses http://, not https://"
             )
