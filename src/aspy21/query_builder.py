@@ -363,6 +363,34 @@ class SqlSearchQueryBuilder(QueryBuilder):
         return xml
 
 
+class SqlDescriptionQueryBuilder(QueryBuilder):
+    """Query builder for the descriptions of named tags (ip_description)."""
+
+    def build(self, tags: list[str], datasource: str) -> str:
+        """Generate XML query for the descriptions of the given tags.
+
+        Args:
+            tags: Tag names (at least one)
+            datasource: Aspen datasource name
+
+        Returns:
+            XML query string for SQL endpoint; rows are name, description
+        """
+        if not tags:
+            raise ValueError("At least one tag is required for a description query")
+        tag_list_str = ", ".join(sql_literal(tag) for tag in tags)
+        sql_query = (
+            f"Select name, name->ip_description d from all_records where name in ({tag_list_str})"
+        )
+        return (
+            f'<SQL g="aspy21_descriptions" t="SQLplus" ds={xml_attr(datasource)} '
+            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
+            f'm="{len(tags)}" to="30" response="Original" s="1">'
+            f"{cdata(sql_query)}"
+            f"</SQL>"
+        )
+
+
 class SqlAggregatesQueryBuilder(QueryBuilder):
     """Query builder for SQL aggregates table queries."""
 

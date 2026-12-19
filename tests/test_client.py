@@ -1511,6 +1511,8 @@ def test_search_browse_handles_non_string_entries(mock_api, caplog):
             },
         )
     )
+    # FIC101 has no text description from Browse, so it is fetched through SQL; none found
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, content=b""))
 
     with _search_client() as c:
         assert c.search("*", include=IncludeFields.DESCRIPTION) == [
@@ -1522,6 +1524,8 @@ def test_search_browse_handles_non_string_entries(mock_api, caplog):
         "Unexpected Browse tags: skipped 2 without a text name, "
         "read 1 non-text description(s) as empty"
     ) in caplog.text
+    assert sql.call_count == 1
+    assert b"'FIC101')" in sql.calls[0].request.content
 
 
 def test_search_sql_handles_non_string_rows(mock_api, caplog):
