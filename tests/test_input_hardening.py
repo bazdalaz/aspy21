@@ -207,6 +207,8 @@ class TestBrowseResponses:
         respx.get(BROWSE_URL).mock(
             return_value=httpx.Response(200, json={"data": {"tags": [entry]}})
         )
+        # Browse sends no description: it is fetched through SQL, which has none here
+        respx.post(SQL_URL).mock(return_value=httpx.Response(200, content=b""))
 
         result = client.search("T*", include=IncludeFields.DESCRIPTION)
 
