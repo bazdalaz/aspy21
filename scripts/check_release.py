@@ -379,6 +379,13 @@ def wall_clock(index: pd.Index) -> list[pd.Timestamp]:
     return list(times.tz_localize(None) if times.tz is not None else times)
 
 
+def numeric_values(values: pd.Series) -> pd.Series:
+    """The numeric values of a column; the server may return padded text like "    52.8"."""
+    if not pd.api.types.is_numeric_dtype(values):
+        values = values.astype("string").str.strip()
+    return pd.to_numeric(values, errors="coerce").dropna().astype(float)
+
+
 def series(df: pd.DataFrame, tag: str) -> list[tuple[pd.Timestamp, Any]]:
     if tag not in df.columns:
         return []
@@ -553,7 +560,12 @@ def check_aggregates(ctx: Context, agg: str, hours: float) -> None:
                 ok = len(df) == 1 and agg in df.columns
                 r.check(f"{read_type} without interval: one value", ok, f"{len(df)} rows")
                 if ok:
-                    values[read_type] = float(df[agg].iloc[0])
+                    numeric = numeric_values(df[agg])
+                    r.check(
+                        f"{read_type} without interval: numeric", len(numeric) == 1, df[agg].iloc[0]
+                    )
+                    if len(numeric) == 1:
+                        values[read_type] = float(numeric.iloc[0])
                     stamp = wall_clock(df.index)[0]
                     r.check(f"{read_type} stamped at end", stamp == end, stamp)
             with r.guard(f"{read_type} interval=600"):
