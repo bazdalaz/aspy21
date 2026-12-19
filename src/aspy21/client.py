@@ -237,6 +237,13 @@ class AspenClient:
     and pandas DataFrame output.
 
     Supports context manager protocol for automatic resource cleanup.
+
+    Thread safety: one client can serve several threads, and each read() or search()
+    call sends all its requests with the auth it started with, even if another thread
+    replaces the auth of a shared http_client meanwhile. Changing base_url, datasource
+    or server_timezone while other threads use the client is not supported. As a
+    best-effort guard, a call skips caching its result when it sees such a change, but
+    it misses a change that is reverted before the call ends.
     """
 
     def __init__(
@@ -430,7 +437,8 @@ class AspenClient:
 
     # base_url, datasource, server_timezone and retries are used by the readers as well
     # as by search() and the cache keys: the setters check the value like __init__ and
-    # pass it on to every reader, so all of them use the same value.
+    # pass it on to every reader, so all of them use the same value. Changing them while
+    # other threads use the client is not supported (see the class docstring).
 
     @property
     def base_url(self) -> str:
