@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other threads use the client is not supported; as a best-effort guard, a call that sees
   such a change during its run does not cache its result
 
+### Added
+- `scripts/check_release.py` checks the whole library against the server in `.env`, read
+  only: client settings, every read type, time zones, row limits, search, the cache, errors
+  and retries, and a timed large read, with one line per check and a summary. Credentials
+  are left out of the output
+
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
   cache or sending a request: `end` without `start`; `start` or `end` with
