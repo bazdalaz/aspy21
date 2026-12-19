@@ -91,6 +91,10 @@ def _default_ssl_context() -> ssl.SSLContext:
     return httpx.create_ssl_context()
 
 
+# Sent by a call when the client has no auth: an explicit "no credentials", so auth
+# that another thread sets on a shared http_client during the call is not used
+_NO_AUTH = httpx.Auth()
+
 # Key for the credential digests in cache keys. Random per process: the cache lives in
 # memory, and a keyed digest stored in entry params cannot be cracked offline
 _CREDENTIALS_KEY = secrets.token_bytes(32)
@@ -586,7 +590,9 @@ class AspenClient:
 
         return "read_historical"
 
-    def _client_cache_identity(self) -> dict[str, str | None]:
+    def _client_cache_identity(
+        self, call_auth: tuple[Auth, str | None] | None = None
+    ) -> dict[str, str | None]:
         """Return the server, datasource and credentials that cached results come from.
 
         A cache can be shared across clients, so keys must tell servers, datasources
@@ -598,26 +604,35 @@ class AspenClient:
         return {
             "base_url": self.base_url,
             "datasource": self.datasource,
-            "credentials": self._credentials_identity(),
+            "credentials": (call_auth or self._call_auth())[1],
         }
 
     def _credentials_identity(self) -> str | None:
-        """Return the identity of the credentials requests are sent with now.
+        """Return the identity of the credentials requests are sent with now."""
+        return self._call_auth()[1]
+
+    def _call_auth(self) -> tuple[Auth, str | None]:
+        """Return the auth to send with every request of one call, and its identity.
+
+        The client's auth is read once, so the auth and the identity always match. A
+        call passes this auth to each of its requests and builds its cache key from the
+        identity: another thread replacing ``http_client.auth`` during the call changes
+        neither what the call sends nor where its result is cached.
 
         A provided http_client is identified by its object and its current auth, so
         replacing ``http_client.auth`` (a new tuple becomes a new Auth object) changes
         the identity. Without auth of its own, credentials from base_url are sent.
         """
-        if self._owns_client:
-            return self._auth_identity
         client_auth = self._client.auth
+        if self._owns_client:
+            return (client_auth if client_auth is not None else _NO_AUTH), self._auth_identity
         if client_auth is not None:
-            sent = _object_token(client_auth)
-        elif self._url_credentials is not None:
-            sent = _basic_identity(*self._url_credentials)
+            auth, sent = client_auth, _object_token(client_auth)
+        elif self._fallback_auth is not None and self._url_credentials is not None:
+            auth, sent = self._fallback_auth, _basic_identity(*self._url_credentials)
         else:
-            sent = None
-        return f"{_object_token(self._client)}|{sent}"
+            auth, sent = _NO_AUTH, None
+        return auth, f"{_object_token(self._client)}|{sent}"
 
     def _read_cache_key_params(
         self,
@@ -631,6 +646,7 @@ class AspenClient:
         with_description: bool,
         limit: int,
         as_df: bool,
+        call_auth: tuple[Auth, str | None] | None = None,
     ) -> dict:
         """Build the cache key parameters for a read() call.
 
@@ -649,7 +665,7 @@ class AspenClient:
             "as_df": as_df,
             # Read results are localized to the server time zone
             "server_timezone": str(self.server_timezone) if self.server_timezone else None,
-            **self._client_cache_identity(),
+            **self._client_cache_identity(call_auth),
         }
 
     def get_cache_stats(self) -> dict | None:
@@ -947,10 +963,14 @@ class AspenClient:
         logger.debug(f"Tags: {tags}")
         logger.debug(f"Reader type: {effective_read_type.value}, Interval: {interval}")
 
+        # The auth is read once: every request of this read sends it and the cache key
+        # carries its identity, whatever other threads do to a shared http_client
+        call_auth = self._call_auth()
+
         # Check cache before making API call (only for historical data). The key params
-        # are built once, here, and used for the lookup and the store: the identity
-        # (auth, base_url, datasource, server_timezone) can change from another thread
-        # while the read runs.
+        # are built once, here, and used for the lookup and the store. base_url,
+        # datasource and server_timezone can still change from another thread while the
+        # read runs; the store checks them again.
         def build_cache_key_params() -> dict:
             return self._read_cache_key_params(
                 tags=tags,
@@ -962,6 +982,7 @@ class AspenClient:
                 with_description=with_description,
                 limit=limit,
                 as_df=as_df,
+                call_auth=call_auth,
             )
 
         cache_key_params: dict | None = None
@@ -993,6 +1014,7 @@ class AspenClient:
                     include_status=include_status,
                     max_rows=limit,
                     with_description=with_description,
+                    auth=call_auth[0],
                 )
                 break
         else:
@@ -1014,12 +1036,12 @@ class AspenClient:
         # Only cache historical data with long TTL to avoid caching current values.
         # Empty results are not cached: they may be transient (e.g. data not yet archived).
         if self._cache and cache_key_params is not None and len(result) > 0:
-            # Not cached if the identity changed during the read: the request may have
-            # been sent with either one
+            # Not cached if a setting changed during the read: the requests may have
+            # been sent with either value
             if build_cache_key_params() != cache_key_params:
                 logger.debug(
-                    f"Not caching {cache_operation} result: client identity or settings "
-                    "changed during the read"
+                    f"Not caching {cache_operation} result: base_url, datasource or "
+                    "server_timezone changed during the read"
                 )
             else:
                 self._cache.set(cache_operation, result, **cache_key_params)
@@ -1033,6 +1055,7 @@ class AspenClient:
         tag_pattern: str = "*",
         max_results: int = 10000,
         return_desc: bool = True,
+        auth: Auth | None = None,
     ) -> list[dict[str, str]] | list[str]:
         """Search for tags by description using SQL endpoint.
 
@@ -1046,6 +1069,7 @@ class AspenClient:
             tag_pattern: Tag name pattern to filter by (supports * and ? wildcards,
                         converted to SQL % and _ wildcards). Use "*" for all tags.
             max_results: Maximum number of results to return (default: 10000)
+            auth: Auth to send (see _call_auth); the client's current auth if None
 
         Returns:
             List of dictionaries with 'name' and 'description' keys
@@ -1058,6 +1082,8 @@ class AspenClient:
             message += "Please set datasource when creating AspenClient: "
             message += "AspenClient(base_url=..., datasource='your_datasource')"
             raise ValueError(message)
+        if auth is None:
+            auth = self._call_auth()[0]
 
         # Build XML query for SQL endpoint
         builder = SqlSearchQueryBuilder()
@@ -1079,7 +1105,7 @@ class AspenClient:
                 "POST",
                 sql_url,
                 retries=self.retries,
-                fallback_auth=self._fallback_auth,
+                auth=auth,
                 content=xml,
                 headers={"Content-Type": "text/xml"},
             )
@@ -1356,6 +1382,9 @@ class AspenClient:
             f"hybrid_mode={start is not None}"
         )
 
+        # The auth is read once for the search requests and the cache key (see read())
+        call_auth = self._call_auth()
+
         # Try cache for search-only mode (hybrid mode caching is handled by read()). The
         # key params are built once and used for the lookup and the store (see read())
         def build_cache_key_params() -> dict:
@@ -1365,7 +1394,7 @@ class AspenClient:
                 "need_descriptions": need_descriptions,
                 "case_sensitive": case_sensitive,
                 "limit": limit,
-                **self._client_cache_identity(),
+                **self._client_cache_identity(call_auth),
             }
 
         cache_key_params: dict | None = None
@@ -1384,6 +1413,7 @@ class AspenClient:
                 tag_pattern=tag,
                 max_results=limit,
                 return_desc=need_descriptions,
+                auth=call_auth[0],
             )
         else:
             # Use Browse endpoint for tag name search
@@ -1412,7 +1442,7 @@ class AspenClient:
                     "GET",
                     browse_url,
                     retries=self.retries,
-                    fallback_auth=self._fallback_auth,
+                    auth=call_auth[0],
                 )
                 logger.debug(f"Response status: {response.status_code}")
 
@@ -1485,7 +1515,7 @@ class AspenClient:
             if self._cache and cache_key_params is not None and search_results:
                 if build_cache_key_params() != cache_key_params:
                     logger.debug(
-                        "Not caching search results: client identity or settings changed "
+                        "Not caching search results: base_url or datasource changed "
                         "during the search"
                     )
                 else:

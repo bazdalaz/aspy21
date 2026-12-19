@@ -21,11 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials in `base_url`, or the auth of a provided `http_client`) are sent over a
   plain `http://` base URL, in clear text, at creation or when `base_url` is changed
 - README: `DEBUG` logs contain full SQL queries and returned values
-- A read or search result is cached under the identity (credentials, `base_url`,
-  `datasource`, `server_timezone`) it was looked up with, and is not cached if that
-  identity changes while the call runs. Changing the auth of a provided `http_client` from
-  another thread during a read could store one user's result under the other user's
-  identity and serve it to them
+- All requests of one `read()` or `search()` call, retries included, use the credentials
+  the call started with, and its result is cached under those credentials. Changing the
+  auth of a shared `http_client` from another thread during a read could send it with the
+  other user's credentials, or store one user's result under the other user's identity
+  and serve it to them. A change of `base_url`, `datasource` or `server_timezone` during
+  a call skips caching its result
 
 ### Changed
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the

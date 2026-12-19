@@ -82,6 +82,7 @@ class AggregatesReader(BaseReader):
         include_status: bool,
         max_rows: int,
         with_description: bool,
+        auth: httpx.Auth | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read aggregate data for all tags using SQL aggregates table.
 
@@ -94,6 +95,7 @@ class AggregatesReader(BaseReader):
             include_status: Not supported for aggregates (ignored)
             max_rows: Maximum rows (not typically applicable for aggregates)
             with_description: Include tag descriptions
+            auth: Auth to send in place of the client's (see BaseReader.read())
 
         Returns:
             Tuple of (list of DataFrames for each tag, dict of tag descriptions)
@@ -125,7 +127,7 @@ class AggregatesReader(BaseReader):
         logger.debug(f"POST {sql_url}")
         logger.debug(f"SQL query XML: {xml_query}")
 
-        response = self._post_sql(xml_query)
+        response = self._post_sql(xml_query, auth)
         logger.debug(f"Response status: {response.status_code}")
         if logger.isEnabledFor(logging.DEBUG):
             # Only decode the body for the log when it is written
