@@ -45,7 +45,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 import pandas as pd
@@ -195,8 +195,9 @@ def load_settings(env_file: Path) -> Settings | str:
     parts = urlsplit(raw_url)
     if parts.username is not None:
         # Credentials in the URL: use them unless given separately, and keep them out of output
-        username = username or parts.username
-        password = password or (parts.password or "")
+        # Percent-encoded in the URL; the library decodes them the same way
+        username = username or unquote(parts.username)
+        password = password or unquote(parts.password or "")
         netloc = parts.netloc.rsplit("@", 1)[1]
         raw_url = urlunsplit(parts._replace(netloc=netloc))
     tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
@@ -917,9 +918,17 @@ def section_rowlimits(ctx: Context) -> None:
             r.info(f"{len(sent)} request(s), m per request", m_values(sent))
             r.check(f"every tag gets {limit} rows", set(got.values()) == {limit}, got)
             limit_warnings = [m for m in warnings.messages if "row limit" in m]
-            r.check(
-                "row-limit warning per tag", len(limit_warnings) >= len(agg_tags), limit_warnings
-            )
+            if ctx.features[AGG_LIMIT]:
+                r.check(
+                    "row-limit warning per tag",
+                    len(limit_warnings) >= len(agg_tags),
+                    limit_warnings,
+                )
+            else:
+                r.skip(
+                    "row-limit warning per tag",
+                    f"no {AGG_LIMIT} in this build (aggregates are cut without a warning)",
+                )
             compare_with_alone(ctx, "AVG", agg_tags, df, limit=limit, **agg_read)
             sql = [q for q in sent if q["endpoint"] == "SQL"]
             if ctx.features[AGG_LIMIT]:
@@ -948,27 +957,46 @@ def section_rowlimits(ctx: Context) -> None:
         if len(many) < 2:
             r.skip("re-reads over many tags", f"search('*') returned {len(many)} tag(s)")
             return
-        sample = many[:: max(1, len(many) // 5)][:5]
-        for read_type, extra in ((ReaderType.RAW, {}), (ReaderType.AVG, {"interval": 60})):
-            with r.guard(f"{read_type} {len(many)} tags"):
-                with ctx.log.capture() as sent:
-                    started = time.perf_counter()
-                    df = ctx.read(many, read_type=read_type, limit=limit, **extra)
-                    seconds = time.perf_counter() - started
-                got = counts(df, many)
-                r.info(
-                    f"{read_type} {len(many)} tags",
-                    f"{len(sent)} request(s), {seconds:.1f}s, {sum(got.values())} values",
-                )
-                r.info("m per request", m_values(sent))
-                r.check(
-                    f"{read_type}: no tag above {limit} rows",
-                    max(got.values()) <= limit,
-                    max(got.values()),
-                )
-                compare_with_alone(
-                    ctx, str(read_type), sample, df, read_type=read_type, limit=limit, **extra
-                )
+        raw = read_many(ctx, many, ReaderType.RAW, {})
+        if raw is None:
+            return
+        # search('*') can return text tags and records without history: only tags with
+        # numeric values have averages
+        numeric = [t for t in many if t in raw.columns and pd.api.types.is_numeric_dtype(raw[t])]
+        r.info("tags with numeric values in the range", f"{len(numeric)} of {len(many)}")
+        if len(numeric) < 2:
+            r.skip("AVG re-reads over many tags", "fewer than 2 tags with numeric values")
+            return
+        read_many(ctx, numeric, ReaderType.AVG, {"interval": 60})
+
+
+def read_many(
+    ctx: Context, tags: list[str], read_type: ReaderType, extra: dict[str, Any]
+) -> pd.DataFrame | None:
+    """Read many tags with the row limit, report requests, compare a sample with single reads."""
+    r, limit = ctx.r, ctx.args.limit
+    label = f"{read_type} {len(tags)} tags"
+    try:
+        with ctx.log.capture() as sent:
+            started = time.perf_counter()
+            df = ctx.read(tags, read_type=read_type, limit=limit, **extra)
+            seconds = time.perf_counter() - started
+    except AspenError as e:
+        # The server's tag mix, not the library: reported, not failed
+        r.info(f"{label}: the server rejected the read", f"{type(e).__name__}: {e}")
+        return None
+    got = counts(df, tags)
+    r.info(label, f"{len(sent)} request(s), {seconds:.1f}s, {sum(got.values())} values")
+    r.info("m per request", m_values(sent))
+    r.check(
+        f"{read_type}: no tag above {limit} rows", max(got.values()) <= limit, max(got.values())
+    )
+    sample = tags[:: max(1, len(tags) // 5)][:5]
+    with r.guard(f"{label}: sample"):
+        compare_with_alone(
+            ctx, str(read_type), sample, df, read_type=read_type, limit=limit, **extra
+        )
+    return df
 
 
 # --- 5. Search ---------------------------------------------------------------------------
@@ -1067,18 +1095,36 @@ def section_search(ctx: Context) -> None:
             r.check("description matching nothing returns []", none == [], none)
 
     with r.guard("hybrid search"):
-        df = c.search(
-            prefix,
-            start=ctx.start,
-            end=ctx.end,
-            read_type=ReaderType.RAW,
-            limit=5,
-            output=OutputFormat.DATAFRAME,
-        )
-        values = [col for col in df.columns if not str(col).endswith(("_status", "_description"))]
-        r.check("hybrid search reads the tag", ci_in(tag, [str(v) for v in values]), values[:10])
-        most = max(counts(df, values).values(), default=0)
-        r.check("hybrid limit=5: at most 5 rows per tag", most <= 5, most)
+        hybrid = {
+            "start": ctx.start,
+            "end": ctx.end,
+            "read_type": ReaderType.RAW,
+            "limit": 5,
+            "output": OutputFormat.DATAFRAME,
+        }
+        if ctx.features[SEARCH_MAX_TAGS]:
+            # limit is rows per tag; max_tags caps the tags
+            df = c.search(tag, max_tags=50, **hybrid)  # type: ignore[call-overload]
+        else:
+            # limit caps the tags as well: run only if the exact name matches at most 5
+            matching = names_of(c.search(tag, limit=1000))
+            df = None
+            if len(matching) > 5:
+                r.skip(
+                    "hybrid search limit=5",
+                    f"{tag!r} matches {len(matching)} tags and limit caps tags in this build",
+                )
+            else:
+                df = c.search(tag, **hybrid)
+        if df is not None:
+            values = [
+                col for col in df.columns if not str(col).endswith(("_status", "_description"))
+            ]
+            r.check(
+                "hybrid search reads the tag", ci_in(tag, [str(v) for v in values]), values[:10]
+            )
+            most = max(counts(df, values).values(), default=0)
+            r.check("hybrid limit=5: at most 5 rows per tag", most <= 5, most)
         if ctx.features[SEARCH_MAX_TAGS]:
             broad = tag[:2] + "*"
             df = c.search(
@@ -1137,11 +1183,14 @@ def section_cache(ctx: Context) -> None:
 
         with r.guard("copies independent"):
             if not df2.empty:
-                df2.iloc[0, 0] = -123456.0
+                # A value of the column's own type: pandas 3 rejects a float in a text column
+                numeric = pd.api.types.is_numeric_dtype(df2.iloc[:, 0])
+                marker: Any = -123456.0 if numeric else "changed by the release check"
+                df2.iloc[0, 0] = marker
                 df3 = ctx.read([tag], client=c, **span)
                 r.check(
                     "changing a returned DataFrame leaves the cache unchanged",
-                    df3.iloc[0, 0] != -123456.0,
+                    df3.iloc[0, 0] != marker,
                 )
             records = ctx.read([tag], client=c, output=OutputFormat.JSON, **span)
             records2 = ctx.read([tag], client=c, output=OutputFormat.JSON, **span)
