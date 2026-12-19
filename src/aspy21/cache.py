@@ -7,9 +7,9 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -32,8 +32,8 @@ def _copy_value(value: Any) -> Any:
 class CacheConfig:
     """Configuration for caching behavior.
 
-    Only reads whose end time is more than a minute in the past are cached, and empty
-    results are never cached.
+    Only reads whose end time is more than ``historical_after`` seconds in the past are
+    cached, and empty read and search results are never cached.
 
     Attributes:
         enabled: Enable/disable caching (default: True)
@@ -43,6 +43,15 @@ class CacheConfig:
         ttl_historical: TTL for RAW and INT reads in seconds (default: 86400 = 24h)
         ttl_snapshot: Not used: snapshot reads are not cached; kept for compatibility
         ttl_aggregates: TTL for AVG, MIN, MAX and RNG reads in seconds (default: 86400 = 24h)
+        historical_after: How long ago, in seconds, a read must end to be cached
+            (default: 3600 = 1h). IP.21 can archive values late: store-and-forward
+            replays values buffered during an interface outage, and compression holds
+            the latest value back until the next one arrives or its maximum time
+            passes. A read ending within this margin may still change, so it is not
+            cached. With ``server_timezone=None`` on the client, the end time (server
+            local time) is compared with this machine's local clock: if the two are in
+            different zones, the margin is shifted by the difference. Set
+            ``server_timezone`` on the client to compare correctly.
     """
 
     enabled: bool = True
@@ -52,6 +61,14 @@ class CacheConfig:
     ttl_historical: int = 86400  # 24 hours
     ttl_snapshot: int = 60  # 1 minute
     ttl_aggregates: int = 86400  # 24 hours
+    # Last, so positional arguments keep their meaning
+    historical_after: int = 3600  # 1 hour
+
+    def __post_init__(self) -> None:
+        """Validate the settle margin."""
+        value = self.historical_after
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"historical_after must be a non-negative integer, got {value!r}")
 
 
 class CacheEntry:
@@ -75,17 +92,19 @@ class CacheEntry:
         self.value = value
         self.operation = operation
         self.params = params or {}
-        self.created_at = datetime.now()
-        self.expires_at = self.created_at + timedelta(seconds=ttl_seconds)
+        # Monotonic: unaffected by changes of the system clock
+        self.created_at = time.monotonic()
+        self.expires_at = self.created_at + ttl_seconds
 
     def is_expired(self) -> bool:
         """Check if entry has expired."""
-        return datetime.now() > self.expires_at
+        return time.monotonic() > self.expires_at
 
     def __repr__(self) -> str:
         """String representation."""
-        age = (datetime.now() - self.created_at).total_seconds()
-        ttl_remaining = (self.expires_at - datetime.now()).total_seconds()
+        now = time.monotonic()
+        age = now - self.created_at
+        ttl_remaining = self.expires_at - now
         return f"CacheEntry(age={age:.1f}s, ttl_remaining={ttl_remaining:.1f}s)"
 
 
@@ -117,7 +136,7 @@ class AspenCache:
             **params: Parameters to include in key
 
         Returns:
-            Hash-based cache key
+            SHA-256 hex digest of the operation and parameters
         """
         # Sort parameters for consistent keys
         sorted_params = sorted(params.items())
@@ -138,7 +157,7 @@ class AspenCache:
 
         # Generate hash
         key_str = json.dumps(key_data, sort_keys=True, default=str)
-        return hashlib.sha256(key_str.encode()).hexdigest()[:16]
+        return hashlib.sha256(key_str.encode()).hexdigest()
 
     def _evict_if_needed(self) -> None:
         """Evict the least recently used entry if cache is full (LRU policy)."""
@@ -189,7 +208,9 @@ class AspenCache:
             # Move to the end: most recently used
             self._cache[key] = self._cache.pop(key)
             logger.debug(f"Cache hit: {operation} (key={key}, {entry})")
-            return _copy_value(entry.value)
+            value = entry.value
+        # Copied outside the lock: stored values are never modified in place
+        return _copy_value(value)
 
     def set(
         self, operation: str, value: Any, ttl_seconds: int | None = None, **params: Any
@@ -217,13 +238,14 @@ class AspenCache:
             ttl_seconds = ttl_map.get(operation, 3600)  # Default 1 hour
 
         key = self._generate_key(operation, **params)
+        # Copied before taking the lock, so other threads are not held up by large results
+        entry = CacheEntry(_copy_value(value), ttl_seconds, operation, dict(params))
 
         with self._lock:
             self._cleanup_expired()
             # Replacing an entry moves it to the end and must not evict another one
             self._cache.pop(key, None)
             self._evict_if_needed()
-            entry = CacheEntry(_copy_value(value), ttl_seconds, operation, dict(params))
             self._cache[key] = entry
             logger.debug(f"Cache set: {operation} (key={key}, ttl={ttl_seconds}s)")
 

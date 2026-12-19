@@ -423,12 +423,19 @@ thread-safe. It is off by default.
 
 ### What Is Cached
 
-- **Historical reads** (RAW, INT) whose end time is more than a minute in the past:
-  24 hours (`ttl_historical`) - this data doesn't change
+- **Historical reads** (RAW, INT) whose end time is more than an hour in the past
+  (`historical_after`): 24 hours (`ttl_historical`) - this data doesn't change
 - **Aggregate reads** (AVG, MIN, MAX, RNG) of past periods: 24 hours (`ttl_aggregates`)
 - **Search results**: 1 hour (`ttl_search`) - tag lists change infrequently
-- **Not cached**: snapshot reads, reads ending in the last minute or in the future, empty
-  results, and failed requests
+- **Not cached**: snapshot reads, reads ending in the last hour or in the future, empty
+  reads and searches, and failed requests
+
+IP.21 can archive values late: store-and-forward replays values buffered during an
+interface outage, and compression holds the latest value back until the next one arrives.
+A read ending within `historical_after` seconds (default 3600) may still change, so it is
+not cached. Without `server_timezone`, the end time (server local time) is compared with
+this machine's clock, so a different time zone shifts this margin; set `server_timezone`
+when the server is in another zone.
 
 ### Enabling Cache
 
@@ -464,6 +471,7 @@ from aspy21 import AspenClient, CacheConfig
 config = CacheConfig(
     enabled=True,
     max_size=500,           # Limit to 500 cached entries
+    historical_after=600,   # Cache reads that ended more than 10 minutes ago
     ttl_historical=7200,    # 2 hours for RAW and INT reads
     ttl_search=1800,        # 30 minutes for search results
     ttl_aggregates=7200,    # 2 hours for aggregates
@@ -490,14 +498,21 @@ shared_cache = AspenCache()
 # Use same cache for multiple clients
 with AspenClient(base_url=url1, datasource="IP21", cache=shared_cache) as client1:
     with AspenClient(base_url=url2, datasource="IP21", cache=shared_cache) as client2:
-        # Both clients share the same cache; their entries are kept apart by server and
-        # datasource
+        # Both clients share the same cache; their entries are kept apart by server,
+        # datasource and credentials
         client1.read([...])
         client2.read([...])
 
         # Combined statistics
         stats = shared_cache.get_stats()
 ```
+
+Clients only share cached results when they use the same server, datasource and
+credentials: the same `(user, password)` tuple, or the same `httpx.Auth` object or
+`http_client` object (with the same auth: replacing `http_client.auth` starts separate
+entries). Two separate Auth objects or HTTP clients never share entries, even
+with equal settings, because their credentials cannot be compared. Passwords are not
+stored in the cache: keys hold a keyed digest of the tuple.
 
 ### Cache Management
 
@@ -533,8 +548,8 @@ count = client.invalidate_cache(tags=["TAG1"])
 ```
 
 A cached read is removed when it includes any of the given tags (in any letter case, as in
-`read()`) and its start and end match. Only reads from this client's server and datasource are affected; search results
-are kept.
+`read()`) and its start and end match. Only reads from this client's server, datasource and
+credentials are affected; search results are kept.
 
 ### Performance
 
@@ -564,7 +579,8 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 **Cache Keys:**
 - A cached result is only returned for a request with the same tags (in the same order),
   time range, interval, read type, fields, limit and output format, from the same server,
-  datasource and `server_timezone`
+  datasource, credentials (see [Share Cache Across Clients](#share-cache-across-clients))
+  and `server_timezone`
 - Results are copied in and out of the cache, so changing a returned DataFrame or list
   does not change later cache hits
 
@@ -588,7 +604,7 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `base_url` | str | required | URL of the ProcessData REST API, ending in `AtProcessDataREST.dll` |
-| `auth` | Auth\|tuple\|None | None | Authentication as (username, password) tuple or httpx Auth object |
+| `auth` | Auth\|tuple\|None | None | Authentication as (username, password) tuple or httpx Auth object. Credentials in `base_url` (`https://user:password@server/...`) are removed from the URL (so they are not logged) and used when `auth` is not given, or by an `http_client` without auth of its own |
 | `timeout` | float | 30.0 | Request timeout in seconds |
 | `verify_ssl` | bool | True | Whether to verify SSL certificates |
 | `datasource` | str\|None | None | IP.21 datasource name. Required: reads and searches raise `ValueError` without it |
