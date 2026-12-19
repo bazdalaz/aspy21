@@ -1526,7 +1526,8 @@ class AspenClient:
             include: Field inclusion options (default: NONE).
                     In search-only mode, DESCRIPTION or ALL returns descriptions with
                     the tag names (a tag name search fetches them with one extra SQL
-                    request per 500 tags). In hybrid mode, the fields added to the data (see read()).
+                    request per 500 tags). In hybrid mode, the fields added to the data
+                    (see read()).
             output: Output format in hybrid mode (default: JSON).
                    - JSON: Return as list of dictionaries
                    - DATAFRAME: Return as pandas DataFrame
