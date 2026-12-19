@@ -38,8 +38,20 @@ SQL_SEARCH_RESPONSE = {
 }
 
 
+# A description search uses response="Original": columns and rows of fields
+SEARCH_RESPONSE = {
+    "data": [{"rows": [{"fld": [{"i": 0, "v": "TEMP_101"}, {"i": 1, "v": "Temperature 101"}]}]}]
+}
+
+
+def _sql_response(request: httpx.Request) -> httpx.Response:
+    if b'g="aspy21_search"' in request.content:
+        return httpx.Response(200, json=SEARCH_RESPONSE)
+    return httpx.Response(200, json=SQL_ROWS)
+
+
 def _mock_sql(mock_api):
-    return mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=SQL_ROWS))
+    return mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=_sql_response)
 
 
 def _mock_browse(mock_api, response: dict | None = None):

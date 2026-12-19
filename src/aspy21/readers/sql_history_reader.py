@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from ..errors import AspenSqlError, raise_for_sql_error
+from ..errors import AspenSqlError, is_no_data_result, sql_response_json
 from ..query_builder import SqlHistoryQueryBuilder
-from .base_reader import BaseReader
+from ..utils import tag_key
+from .base_reader import BaseReader, ParsedRead
 from .response_parser import SqlHistoryResponseParser
 
 if TYPE_CHECKING:
@@ -109,52 +111,23 @@ class SqlHistoryReader(BaseReader):
                 auth,
             )
 
-        batch_limit = max_rows * len(tags)
-        if len(tags) > 1:
-            logger.debug(f"Row limit for {len(tags)} tags: {batch_limit} ({max_rows} per tag)")
-        records = query(tags, batch_limit)
-        capped = len(tags) > 1 and max_rows > 0 and len(records) >= batch_limit
+        def parse(records: object, parse_tags: list[str], warn_missing: bool) -> ParsedRead:
+            frames, descriptions = self.parser.parse(
+                records,
+                parse_tags,
+                include_status=include_status,
+                max_rows=max_rows,
+                warn_missing=warn_missing,
+            )
+            # Records per requested tag, before the parser cuts each tag to max_rows
+            returned = Counter(
+                tag_key(record.get("name"))
+                for record in (records if isinstance(records, list) else [])
+                if isinstance(record, dict) and record.get("name")
+            )
+            return frames, descriptions, {tag: returned[tag_key(tag)] for tag in parse_tags}
 
-        frames, tag_descriptions = self.parser.parse(
-            records,
-            tags,
-            include_status=include_status,
-            max_rows=max_rows,
-            warn_missing=not capped,
-        )
-
-        if capped:
-            by_tag = {frame.columns[0]: frame for frame in frames}
-            short = [tag for tag in tags if len(by_tag.get(tag, ())) < max_rows]
-            if short:
-                logger.debug(
-                    f"Query returned its row limit ({batch_limit}); "
-                    f"reading {len(short)} tag(s) separately: {short}"
-                )
-            for tag in short:
-                tag_frames, descriptions = self.parser.parse(
-                    query([tag], max_rows),
-                    [tag],
-                    include_status=include_status,
-                    max_rows=max_rows,
-                )
-                by_tag.pop(tag, None)
-                if tag_frames:
-                    by_tag[tag] = tag_frames[0]
-                tag_descriptions.update(descriptions)
-            frames = [by_tag[tag] for tag in tags if tag in by_tag]
-
-        if max_rows > 0:
-            for frame in frames:
-                if len(frame) >= max_rows:
-                    last = pd.DatetimeIndex(frame.index[-1:])
-                    # Server local time: drop the "Z" (UTC) label the server attaches
-                    if last.tz is not None:
-                        last = last.tz_localize(None)
-                    logger.warning(
-                        f"{frame.columns[0]}: returned {max_rows} rows, the row limit; values "
-                        f"after {last[0]} may be missing (raise limit to read them)"
-                    )
+        frames, tag_descriptions = self._read_capped(tags, max_rows, query, parse)
 
         logger.debug(f"Parsed data for {len(frames)} tag(s)")
         return frames, tag_descriptions
@@ -196,25 +169,21 @@ class SqlHistoryReader(BaseReader):
             # Only decode the body for the log when it is written
             logger.debug(f"Response content (first 500 chars): {response.text[:500]}")
 
+        sql_response = sql_response_json(response)
         # Handle empty response (no data available)
-        if not response.content or response.headers.get("content-length") == "0":
+        if sql_response is None:
             logger.warning(
                 "SQL endpoint returned empty response "
                 "(possibly unsupported tag type or no data in range)"
             )
             return []
 
-        try:
-            sql_response = response.json()
-        except ValueError as e:
-            message = f"SQL endpoint returned non-JSON response: {response.text[:200]!r}"
-            raise AspenSqlError(message) from e
-
-        raise_for_sql_error(sql_response)
-
-        if not isinstance(sql_response, list):
-            # response="Record" returns a list; anything else has no history records
-            logger.warning("No data in SQL response")
+        if is_no_data_result(sql_response):
+            logger.warning("No data in SQL response (result reported no rows)")
             return []
+        if not isinstance(sql_response, list):
+            # response="Record" returns a list; anything else is not a history result
+            kind = type(sql_response).__name__
+            raise AspenSqlError(f"Unexpected history SQL response: expected a list, got {kind}")
         logger.debug(f"SQL response length: {len(sql_response)}")
         return sql_response

@@ -20,9 +20,9 @@ import httpx
 import pandas as pd
 
 from .cache import AspenCache, CacheConfig
-from .errors import AspenBrowseError, raise_for_sql_error
+from .errors import AspenBrowseError, AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
-from .query_builder import SqlSearchQueryBuilder
+from .query_builder import SqlSearchQueryBuilder, elapsed_time
 from .retry import send
 from .utils import check_timezone, localize_server_index, server_now, tag_key, to_server_time
 
@@ -227,6 +227,34 @@ def configure_logging(level: str | None = None) -> None:
         )
         handler.setFormatter(formatter)
         package_logger.addHandler(handler)
+
+
+def _elapsed_between(
+    start: str,
+    end: str | None,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    server_tz: str | tzinfo | None,
+) -> pd.Timedelta:
+    """Return the time from start to end, keeping the offsets of timezone-aware inputs.
+
+    Aware inputs give the real time between them, also in the hour repeated when clocks
+    go back. Naive inputs (start_ts/end_ts are their server times) are localized to
+    server_tz as elapsed_time() does, or compared as wall-clock times without it.
+    """
+
+    def aware(value: str | None, server_ts: pd.Timestamp) -> pd.Timestamp | None:
+        ts = pd.Timestamp(value) if value is not None else None
+        if isinstance(ts, pd.Timestamp) and ts.tzinfo is not None:
+            return ts
+        if server_tz is None:
+            return None
+        return server_ts.tz_localize(server_tz, ambiguous=False, nonexistent="shift_forward")
+
+    start_aware, end_aware = aware(start, start_ts), aware(end, end_ts)
+    if start_aware is None or end_aware is None:
+        return elapsed_time(start_ts.isoformat(), end_ts.isoformat(), server_tz)
+    return end_aware - start_aware
 
 
 class AspenClient:
@@ -756,14 +784,18 @@ class AspenClient:
         limit: float,
         read_type: ReaderType,
     ) -> tuple[ReaderType, str | None, str | None, int | None, int]:
-        """Check read arguments and resolve the read type and server-time range.
+        """Check read arguments and resolve the read type, server-time range and interval.
 
         Runs before the cache lookup and any request, so invalid calls never reach the
         cache or IP.21.
 
         Returns:
             The effective read type, start/end as ISO server-local times (end is the
-            current time when only start is given), and interval and limit as ints
+            current time when only start is given), and interval and limit as ints. An
+            aggregate read without interval gets the elapsed seconds from start to end as
+            its interval: one period covering the range, the same query, but worked out
+            from the timezone-aware inputs before they become naive server times (an aware
+            time in the hour repeated when clocks go back keeps its offset)
 
         Raises:
             ValueError: If an argument is invalid (see read())
@@ -781,24 +813,28 @@ class AspenClient:
                 logger.info("No start/end provided; defaulting to SNAPSHOT read")
             return ReaderType.SNAPSHOT, None, None, interval, limit
 
-        # IP.21 interprets query times as server local time
-        start_ts = to_server_time(start, self.server_timezone)
+        tz = self.server_timezone
+        end_given = end is not None
         if end is None:
-            end_ts = server_now(self.server_timezone)
+            # The current time, aware when the server's zone is known
+            end = pd.Timestamp.now(tz=tz).isoformat() if tz is not None else None
+        # IP.21 interprets query times as server local time
+        start_ts = to_server_time(start, tz)
+        end_ts = to_server_time(end, tz) if end is not None else server_now(tz)
+        if not end_given:
             logger.debug(f"End time not provided, using current time: {end_ts}")
-        else:
-            end_ts = to_server_time(end, self.server_timezone)
 
         if end_ts < start_ts:
             raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
-        if (
-            read_type in _AGGREGATE_TYPES
-            and interval is None
-            and end_ts - start_ts < pd.Timedelta(seconds=1)
-        ):
-            raise ValueError(
-                "Aggregate reads without interval need end at least 1 second after start"
-            )
+        if read_type in _AGGREGATE_TYPES and interval is None:
+            # The period is the elapsed time, which differs from the wall-clock difference
+            # when clocks change (02:00-02:15 in a skipped hour is no time at all)
+            elapsed = _elapsed_between(start, end, start_ts, end_ts, tz)
+            if elapsed < pd.Timedelta(seconds=1):
+                raise ValueError(
+                    "Aggregate reads without interval need end at least 1 second after start"
+                )
+            interval = int(elapsed.total_seconds())
 
         return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 
@@ -886,8 +922,9 @@ class AspenClient:
                 - ALL: Include both status and description
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
-                read. For several tags, tags cut short by the shared query are read again
-                one at a time. At least 1; a float must be a whole number (100.0).
+                read. For several tags, the tags cut short by the shared query are read
+                again together in further queries. At least 1; a float must be a whole
+                number (100.0).
             output: Output format (default: JSON)
                 - JSON: Return as list of dictionaries
                 - DATAFRAME: Return as pandas DataFrame
@@ -918,7 +955,8 @@ class AspenClient:
                 read_type=SNAPSHOT; if end is before start, or an aggregate read without
                 interval covers less than 1 second; if interval is not a positive whole
                 number or limit is not a whole number of at least 1
-            AspenSqlError: If IP.21 rejects the query (an AspenError, which is a ValueError)
+            AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
+                AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
 
@@ -1110,6 +1148,8 @@ class AspenClient:
 
         Raises:
             ValueError: If datasource is not configured
+            AspenSqlError: If IP.21 reports an error, or the response is not JSON or does
+                not have the expected structure
         """
         if not self.datasource:
             message: str = "Datasource is required for SQL search. "
@@ -1145,30 +1185,36 @@ class AspenClient:
             )
             logger.debug(f"Response status: {response.status_code}")
 
-            data = response.json()
-            raise_for_sql_error(data)
+            data = sql_response_json(response)
+            if data is None:
+                logger.warning("SQL search returned an empty response")
+                return []
             logger.debug(f"SQL response type: {type(data).__name__}")
+            if is_no_data_result(data):
+                logger.info("SQL search returned 0 results")
+                return []
 
             # Parse SQL response format
             # Expected: {"data": [{"g": "...", "r": "D", "cols": [...], "rows": [{"fld": [...]}]}]}
-            if "data" not in data or not isinstance(data["data"], list):
-                logger.warning("Unexpected SQL response structure")
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
                 logger.debug(f"Full response: {data}")
-                return []
+                raise AspenSqlError(
+                    f"Unexpected SQL search response: no 'data' list in {type(data).__name__}"
+                )
 
             data_array = data["data"]
-            if not data_array or len(data_array) == 0:
+            if not data_array:
                 logger.info("SQL search returned 0 results")
                 return []
 
             # Get first result set
             result_set = data_array[0]
             if not isinstance(result_set, dict):
-                logger.warning("Unexpected result set structure")
-                return []
+                kind = type(result_set).__name__
+                raise AspenSqlError(f"Unexpected SQL search response: result set is {kind}")
 
             # Get rows array
-            rows = result_set.get("rows", [])
+            rows = result_set.get("rows") or []
             if not rows:
                 logger.info("SQL search returned 0 results")
                 return []
@@ -1176,13 +1222,16 @@ class AspenClient:
             logger.debug(f"Found {len(rows)} rows in SQL response")
 
             results = []
+            invalid_rows = []
             for row in rows:
-                if not isinstance(row, dict) or "fld" not in row:
-                    continue
-
-                # Extract field values: fld is array of {"i": index, "v": value}
-                fields = row["fld"]
-                if len(fields) < 2:
+                # fld is an array of {"i": index, "v": value}: name, then description
+                fields = row.get("fld") if isinstance(row, dict) else None
+                if (
+                    not isinstance(fields, list)
+                    or len(fields) < 2
+                    or not all(isinstance(field, dict) for field in fields[:2])
+                ):
+                    invalid_rows.append(row)
                     continue
 
                 tag_name = fields[0].get("v", "")
@@ -1193,6 +1242,12 @@ class AspenClient:
                     results.append({"name": tag_name, "description": tag_desc})
                 else:
                     results.append(tag_name)
+
+            if invalid_rows:
+                logger.warning(
+                    f"Skipped {len(invalid_rows)} SQL search row(s) with invalid structure, "
+                    f"e.g. {invalid_rows[0]}"
+                )
 
             logger.info(f"Found {len(results)} matching tags via SQL")
             return results[:max_results]
@@ -1355,7 +1410,8 @@ class AspenClient:
                 any request
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
-            AspenSqlError: If IP.21 reports an error for a description search or the read
+            AspenSqlError: If IP.21 reports an error for a description search or the read,
+                or returns an unexpected response
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
 

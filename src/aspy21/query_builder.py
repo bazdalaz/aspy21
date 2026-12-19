@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import logging
 from abc import ABC
+from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
 import pandas as pd
 
 from .models import ReaderType
+
+if TYPE_CHECKING:
+    from datetime import tzinfo
 
 logger = logging.getLogger(__name__)
 
@@ -291,6 +295,10 @@ class SqlSearchQueryBuilder(QueryBuilder):
 class SqlAggregatesQueryBuilder(QueryBuilder):
     """Query builder for SQL aggregates table queries."""
 
+    # Response format of aggregate queries. The parser reads both "Record" (a list of
+    # records) and "Original" (column definitions and rows)
+    RESPONSE_FORMAT = "Record"
+
     def build(
         self,
         tags: list[str] | str,
@@ -301,40 +309,44 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
         interval: int | None = None,
         with_description: bool = False,
         include_status: bool = False,
+        max_rows: int = 100000,
+        server_timezone: str | tzinfo | None = None,
     ) -> str:
         """Generate SQL query for aggregates table.
 
         Args:
             tags: Tag name(s) - single tag string or list of tags
-            start: Start timestamp (ISO format)
-            end: End timestamp (ISO format)
+            start: Start timestamp, server local time (ISO format)
+            end: End timestamp, server local time (ISO format)
             datasource: Aspen datasource name
             read_type: Type of aggregation (MIN, MAX, AVG, RNG)
+            interval: Aggregation period in seconds; if None, one period from start to end
             with_description: Include ip_description field in response
             include_status: Include status field in response (not supported for aggregates)
+            max_rows: Maximum number of rows in the whole result (0 = no limit, m left out)
+            server_timezone: Server time zone; with it, a period without interval is the
+                elapsed time from start to end, also across a DST change
 
         Returns:
             XML query string for SQL endpoint
         """
-        import xml.etree.ElementTree as ET
-
-        # Convert tags to list if string
         tags_list = [tags] if isinstance(tags, str) else tags
 
-        # Calculate period in tenths of seconds
-        # - If interval provided: period = interval * 10 (returns multiple values)
-        # - If no interval: period = (end - start) * 10 (returns single value)
+        # Period in tenths of seconds: the interval (several values), or start to end
+        # (one value)
         if interval:
             period_tenths = int(interval) * 10
             logger.debug(f"Using interval={interval}s, period={period_tenths} tenths of seconds")
         else:
-            start_dt = pd.to_datetime(start)
-            end_dt = pd.to_datetime(end)
-            period_seconds = int((end_dt - start_dt).total_seconds())
+            period_seconds = int(elapsed_time(start, end, server_timezone).total_seconds())
+            if period_seconds < 1:
+                # read() checks this first; a period of 0 must never reach IP.21
+                raise ValueError(
+                    "Aggregate reads without interval need end at least 1 second after start"
+                )
             period_tenths = period_seconds * 10
             logger.debug(f"Period from time range: {period_seconds}s = {period_tenths} tenths")
 
-        # Map ReaderType to SQL column name
         agg_column_map = {
             ReaderType.MIN: "min",
             ReaderType.MAX: "max",
@@ -346,33 +358,57 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
         if column_name is None:
             raise ValueError(f"Unsupported read_type for aggregates: {read_type}")
 
-        # Build SELECT clause
         select_fields = ["ts", "name", column_name]
         if with_description:
             select_fields.append("name->ip_description")
 
         select_clause = ", ".join(select_fields)
+        start_sql = sql_literal(sql_timestamp(start))
+        end_sql = sql_literal(sql_timestamp(end))
 
-        # Build SQL query for multiple tags using UNION ALL
-        sql_queries = []
-        for tag in tags_list:
-            sql = (
-                f"SELECT {select_clause} FROM aggregates "
-                f"WHERE name = {sql_literal(tag)} "
-                f"AND ts BETWEEN {sql_literal(sql_timestamp(start))} "
-                f"AND {sql_literal(sql_timestamp(end))} "
-                f"AND period = {period_tenths}"
-            )
-            sql_queries.append(sql)
-
-        # Combine with UNION ALL for multiple tags
+        # One SELECT per tag, combined with UNION ALL
+        sql_queries = [
+            f"SELECT {select_clause} FROM aggregates "
+            f"WHERE name = {sql_literal(tag)} "
+            f"AND ts BETWEEN {start_sql} AND {end_sql} "
+            f"AND period = {period_tenths}"
+            for tag in tags_list
+        ]
         full_sql = " UNION ALL ".join(sql_queries)
         logger.debug(f"Generated SQL query: {full_sql}")
 
-        # Wrap in XML format
-        root = ET.Element("Sql")
-        root.text = full_sql
+        # The row limit (m) applies to the whole result, not per tag. Without a limit, m
+        # is left out, as aggregate queries were sent before (m="0" is not verified)
+        row_limit = f'm="{int(max_rows)}" ' if max_rows > 0 else ""
+        return (
+            f'<SQL g="aspy21_aggregates" t="SQLplus" ds={xml_attr(datasource)} '
+            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
+            f'{row_limit}to="30" response="{self.RESPONSE_FORMAT}" s="1">'
+            f"{cdata(full_sql)}"
+            f"</SQL>"
+        )
 
-        ET.SubElement(root, "Datasource").text = datasource
 
-        return ET.tostring(root, encoding="unicode")
+def elapsed_time(start: str, end: str, server_timezone: str | tzinfo | None) -> pd.Timedelta:
+    """Return the time from start to end, given as server local wall-clock times.
+
+    With server_timezone, both are localized first, so a day on which clocks change has
+    23 or 25 hours. Times repeated when clocks go back are taken as standard time, and
+    skipped times are shifted forward, as for returned timestamps.
+    """
+    start_ts = _timestamp(start, server_timezone)
+    end_ts = _timestamp(end, server_timezone)
+    return end_ts - start_ts
+
+
+def _timestamp(value: str, server_timezone: str | tzinfo | None) -> pd.Timestamp:
+    """Parse a server local time, localized to server_timezone when given."""
+    ts = pd.Timestamp(value)
+    if not isinstance(ts, pd.Timestamp):
+        # NaT: an invalid value rather than a wrong type, so ValueError
+        raise ValueError(f"Invalid timestamp: {value!r}")  # noqa: TRY004
+    if server_timezone is None:
+        return ts
+    if ts.tzinfo is not None:
+        return ts.tz_convert(server_timezone)
+    return ts.tz_localize(server_timezone, ambiguous=False, nonexistent="shift_forward")

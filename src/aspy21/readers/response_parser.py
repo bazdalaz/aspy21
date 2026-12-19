@@ -39,6 +39,18 @@ def _to_datetimes(values: list) -> pd.DatetimeIndex | list:
         return [pd.to_datetime(value) for value in values]
 
 
+def _record_list(response: object, kind: str) -> list:
+    """Return response as a list of records (response="Record"), else raise AspenSqlError.
+
+    An empty list is a well-formed "no data" response; any other shape is unexpected and
+    must not be mistaken for one.
+    """
+    if not isinstance(response, list):
+        kind_name = type(response).__name__
+        raise AspenSqlError(f"Unexpected {kind} SQL response: expected a list, got {kind_name}")
+    return response
+
+
 class ResponseParser(ABC):  # noqa: B024
     """Abstract base class for response parsing strategies.
 
@@ -60,7 +72,7 @@ class SqlSnapshotResponseParser(ResponseParser):
 
     def parse(
         self,
-        response: list[dict],
+        response: object,
         tag_names: list[str],
         include_status: bool,
         snapshot_time: pd.Timestamp,
@@ -68,7 +80,7 @@ class SqlSnapshotResponseParser(ResponseParser):
         """Parse SQL snapshot response into DataFrame with descriptions/status.
 
         Args:
-            response: SQL query response as list of records
+            response: SQL query response, a list of records
             tag_names: List of tag names to extract
             include_status: Whether to include status column
             snapshot_time: Timestamp to use for the snapshot
@@ -76,7 +88,8 @@ class SqlSnapshotResponseParser(ResponseParser):
         Returns:
             Tuple of (DataFrame with single row, tag descriptions dict)
         """
-        if not response or not isinstance(response, list):
+        response = _record_list(response, "snapshot")
+        if not response:
             logger.warning("No data in snapshot SQL response")
             return pd.DataFrame(), {}
 
@@ -85,7 +98,11 @@ class SqlSnapshotResponseParser(ResponseParser):
         status_map: dict[str, object] = {}
 
         requested = {tag_key(name): name for name in tag_names}
+        not_records = 0
         for record in response:
+            if not isinstance(record, dict):
+                not_records += 1
+                continue
             tag_name = requested.get(tag_key(record.get("name")))
             if not tag_name:
                 continue
@@ -101,6 +118,9 @@ class SqlSnapshotResponseParser(ResponseParser):
             # Extract status if requested
             if include_status and "name->ip_input_quality" in record:
                 status_map[tag_name] = record.get("name->ip_input_quality")
+
+        if not_records:
+            logger.warning(f"Skipped {not_records} non-record item(s) in snapshot SQL response")
 
         if not values:
             logger.warning("Snapshot SQL response contained no values")
@@ -133,7 +153,7 @@ class SqlHistoryResponseParser(ResponseParser):
 
     def parse(
         self,
-        response: list[dict],
+        response: object,
         tag_names: list[str],
         include_status: bool,
         max_rows: int,
@@ -142,7 +162,7 @@ class SqlHistoryResponseParser(ResponseParser):
         """Parse SQL history response for multiple tags into separate DataFrames.
 
         Args:
-            response: SQL query response as list of records
+            response: SQL query response, a list of records
             tag_names: List of tag names to extract
             include_status: Whether to include status column
             max_rows: Maximum rows per tag (0 = unlimited)
@@ -151,7 +171,8 @@ class SqlHistoryResponseParser(ResponseParser):
         Returns:
             Tuple of (list of DataFrames, tag descriptions dict)
         """
-        if not response or not isinstance(response, list):
+        response = _record_list(response, "history")
+        if not response:
             logger.warning("No data in SQL response")
             return [], {}
 
@@ -159,9 +180,11 @@ class SqlHistoryResponseParser(ResponseParser):
         tag_records = defaultdict(list)
         tag_descriptions = {}
 
+        unnamed = 0
         for record in response:
-            tag_name = record.get("name")
+            tag_name = record.get("name") if isinstance(record, dict) else None
             if not tag_name:
+                unnamed += 1
                 continue
             key = tag_key(tag_name)
 
@@ -170,6 +193,9 @@ class SqlHistoryResponseParser(ResponseParser):
             # Extract description from first record of each tag
             if key not in tag_descriptions and "name->ip_description" in record:
                 tag_descriptions[key] = record["name->ip_description"] or ""
+
+        if unnamed:
+            logger.warning(f"Skipped {unnamed} record(s) without a tag name in SQL response")
 
         # Build DataFrame for each tag
         frames = []
@@ -185,6 +211,14 @@ class SqlHistoryResponseParser(ResponseParser):
                 if warn_missing:
                     logger.warning(f"No data in SQL response for tag {tag_name}")
                 continue
+
+            incomplete = next((r for r in records if "ts" not in r or "value" not in r), None)
+            if incomplete is not None:
+                # A record without a timestamp or value is not a history record
+                raise AspenSqlError(
+                    f"Unexpected history SQL response: record without 'ts' or 'value' for "
+                    f"{tag_name}, fields {list(incomplete.keys())}"
+                )
 
             # Build DataFrame from records
             columns = {
@@ -214,31 +248,56 @@ class SqlAggregatesResponseParser(ResponseParser):
 
     def parse(
         self,
-        response: dict | list,
+        response: object,
         tag_names: list[str],
         value_column: str,  # "min", "max", "avg", or "rng"
         max_rows: int,
+        warn_missing: bool = True,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
-        """Parse SQL aggregates response.
+        """Parse SQL aggregates response (see parse_counted).
+
+        Returns:
+            Tuple of (list of DataFrames, dict of tag descriptions)
+        """
+        frames, descriptions, _ = self.parse_counted(
+            response, tag_names, value_column, max_rows, warn_missing
+        )
+        return frames, descriptions
+
+    def parse_counted(
+        self,
+        response: object,
+        tag_names: list[str],
+        value_column: str,  # "min", "max", "avg", or "rng"
+        max_rows: int,
+        warn_missing: bool = True,
+    ) -> tuple[list[pd.DataFrame], dict[str, str], dict[str, int]]:
+        """Parse SQL aggregates response, counting the records returned per tag.
 
         Args:
             response: SQL query response (can be dict with "data" wrapper or list of records)
             tag_names: List of tag names to extract
             value_column: Name of the value column (min, max, avg, or rng)
             max_rows: Maximum rows per tag (0 = unlimited)
+            warn_missing: Log a warning for each tag without data
 
         Returns:
-            Tuple of (list of DataFrames, dict of tag descriptions)
+            Tuple of (list of DataFrames, dict of tag descriptions, records per tag). The
+            counts include records without a value, which get no row: a tag can reach
+            the row limit with fewer rows
+
+        Raises:
+            AspenSqlError: If the response does not have the expected structure
         """
-        from collections import defaultdict
 
         logger.debug(
             f"Parsing aggregates response for {len(tag_names)} tag(s), column {value_column}"
         )
 
-        if not response:
+        if isinstance(response, list) and not response:
+            # An empty dict is not a "no data" response: it is checked below and raised
             logger.warning("Empty SQL aggregates response")
-            return [], {}
+            return [], {}, {}
 
         # Handle SQL response format: {"data": [{"cols": [...], "rows": [...]}]}
         records = []
@@ -255,7 +314,7 @@ class SqlAggregatesResponseParser(ResponseParser):
                 raise AspenSqlError(f"Unexpected aggregates response: 'data' is {kind}")
             if not data_array:
                 logger.warning("Empty 'data' array in SQL aggregates response")
-                return [], {}
+                return [], {}, {}
 
             # Get first result set
             result_set = data_array[0]
@@ -272,7 +331,7 @@ class SqlAggregatesResponseParser(ResponseParser):
 
             if not cols or not rows:
                 logger.warning("No columns or rows in SQL aggregates response")
-                return [], {}
+                return [], {}, {}
 
             # Build column name mapping from index to name
             col_map = {}
@@ -309,13 +368,18 @@ class SqlAggregatesResponseParser(ResponseParser):
 
         elif isinstance(response, list):
             records = [record for record in response if isinstance(record, dict)]
+            if len(records) < len(response):
+                logger.warning(
+                    f"Skipped {len(response) - len(records)} non-record item(s) "
+                    "in SQL aggregates response"
+                )
         else:
             kind = type(response).__name__
             raise AspenSqlError(f"Unexpected aggregates response type: {kind}")
 
         if not records:
             logger.warning("No records extracted from SQL aggregates response")
-            return [], {}
+            return [], {}, {}
 
         # Group records by tag name
         tag_records: dict[str, list[dict]] = defaultdict(list)
@@ -351,11 +415,17 @@ class SqlAggregatesResponseParser(ResponseParser):
             for name in tag_names
             if tag_key(name) in tag_descriptions
         }
+        counts: dict[str, int] = {}
         for tag_name in tag_names:
             records_for_tag = tag_records.get(tag_key(tag_name), [])
+            counts[tag_name] = len(records_for_tag)
+            if max_rows > 0:
+                # The first max_rows records, as a query for this tag alone returns them
+                records_for_tag = records_for_tag[:max_rows]
 
             if not records_for_tag:
-                logger.warning(f"No data in SQL aggregates response for tag {tag_name}")
+                if warn_missing:
+                    logger.warning(f"No data in SQL aggregates response for tag {tag_name}")
                 continue
 
             # Build DataFrame from records
@@ -392,12 +462,10 @@ class SqlAggregatesResponseParser(ResponseParser):
             if values:
                 df = pd.DataFrame({"time": _to_datetimes(timestamps), tag_name: values})
                 df = df.set_index("time")
-                if max_rows > 0:
-                    df = df.iloc[:max_rows]
                 frames.append(df)
                 logger.debug(f"Parsed {len(df)} aggregate records for tag {tag_name}")
             else:
                 logger.warning(f"No valid rows extracted for tag {tag_name}")
 
         logger.debug(f"Parsed {len(frames)} DataFrame(s) from aggregates response")
-        return frames, descriptions
+        return frames, descriptions, counts

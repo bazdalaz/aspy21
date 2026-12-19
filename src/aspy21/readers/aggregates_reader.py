@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from ..errors import AspenSqlError, raise_for_sql_error
+from ..errors import is_no_data_result, sql_response_json
 from ..query_builder import SqlAggregatesQueryBuilder
-from .base_reader import BaseReader
+from .base_reader import BaseReader, ParsedRead
 from .response_parser import SqlAggregatesResponseParser
 
 if TYPE_CHECKING:
@@ -86,6 +86,9 @@ class AggregatesReader(BaseReader):
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read aggregate data for all tags using SQL aggregates table.
 
+        All tags are read in one query; as for history reads, tags that the query's
+        shared row limit cut short are read again (see BaseReader._read_capped).
+
         Args:
             tags: List of tag names
             start: Start timestamp
@@ -93,7 +96,8 @@ class AggregatesReader(BaseReader):
             interval: Aggregation period in seconds; if None, one value for the whole range
             read_type: Type of aggregation (MIN, MAX, AVG, RNG)
             include_status: Not supported for aggregates (ignored)
-            max_rows: Maximum rows (not typically applicable for aggregates)
+            max_rows: Maximum rows per tag (0 = no limit); a tag that reaches it logs a
+                warning
             with_description: Include tag descriptions
             auth: Auth to send in place of the client's (see BaseReader.read())
 
@@ -111,37 +115,6 @@ class AggregatesReader(BaseReader):
         assert start is not None
         assert end is not None
 
-        builder = SqlAggregatesQueryBuilder()
-        xml_query = builder.build(
-            tags=tags,
-            start=start,
-            end=end,
-            datasource=self.datasource,
-            read_type=read_type,
-            interval=interval,
-            with_description=with_description,
-            include_status=False,  # Not supported for aggregates
-        )
-
-        sql_url = f"{self.base_url}/SQL"
-        logger.debug(f"POST {sql_url}")
-        logger.debug(f"SQL query XML: {xml_query}")
-
-        response = self._post_sql(xml_query, auth)
-        logger.debug(f"Response status: {response.status_code}")
-        if logger.isEnabledFor(logging.DEBUG):
-            # Only decode the body for the log when it is written
-            logger.debug(f"Response content (first 500 chars): {response.text[:500]}")
-
-        try:
-            response_data = response.json()
-        except ValueError as e:
-            message = f"SQL endpoint returned non-JSON response: {response.text[:200]!r}"
-            raise AspenSqlError(message) from e
-
-        raise_for_sql_error(response_data)
-
-        # Determine which value column to extract
         from ..models import ReaderType as RT
 
         value_column_map = {
@@ -152,12 +125,65 @@ class AggregatesReader(BaseReader):
         }
         value_column = value_column_map[read_type]
 
-        # Parse SQL response using aggregates parser
-        frames, tag_descriptions = self.parser.parse(
-            response=response_data,
-            tag_names=tags,
-            value_column=value_column,
-            max_rows=max_rows,
+        def query(query_tags: list[str], row_limit: int) -> object:
+            # Every query of this read, re-reads included, uses the same auth
+            return self._query(
+                query_tags, start, end, interval, read_type, row_limit, with_description, auth
+            )
+
+        def parse(response: object, parse_tags: list[str], warn_missing: bool) -> ParsedRead:
+            return self.parser.parse_counted(
+                response=response,
+                tag_names=parse_tags,
+                value_column=value_column,
+                max_rows=max_rows,
+                warn_missing=warn_missing,
+            )
+
+        return self._read_capped(tags, max_rows, query, parse)
+
+    def _query(
+        self,
+        tags: list[str],
+        start: str,
+        end: str,
+        interval: int | None,
+        read_type: ReaderType,
+        row_limit: int,
+        with_description: bool,
+        auth: httpx.Auth | None = None,
+    ) -> object:
+        """Send one aggregates query and return its response ([] for an empty body)."""
+        xml_query = SqlAggregatesQueryBuilder().build(
+            tags=tags,
+            start=start,
+            end=end,
+            datasource=self.datasource,
+            read_type=read_type,
+            interval=interval,
+            with_description=with_description,
+            include_status=False,  # Not supported for aggregates
+            max_rows=row_limit,
+            server_timezone=self.server_timezone,
         )
 
-        return frames, tag_descriptions
+        logger.debug(f"POST {self.base_url}/SQL")
+        logger.debug(f"SQL query XML: {xml_query}")
+
+        response = self._post_sql(xml_query, auth)
+        logger.debug(f"Response status: {response.status_code}")
+        if logger.isEnabledFor(logging.DEBUG):
+            # Only decode the body for the log when it is written
+            logger.debug(f"Response content (first 500 chars): {response.text[:500]}")
+
+        response_data = sql_response_json(response)
+        if response_data is None:
+            logger.warning(
+                "SQL endpoint returned empty response for aggregates "
+                "(possibly unsupported tag type or no data in range)"
+            )
+            return []
+        if is_no_data_result(response_data):
+            logger.warning("No data in SQL aggregates response (result reported no rows)")
+            return []
+        return response_data

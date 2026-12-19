@@ -144,19 +144,10 @@ def test_payload_stays_inside_one_literal(name, payload):
 XML_BREAKOUT = "x]]><SQL>UPDATE ip_analogdef SET ip_input_value=0</SQL>"
 
 
-@pytest.mark.parametrize("name", [n for n in INPUTS if not n.startswith("aggregates")])
+@pytest.mark.parametrize("name", INPUTS.keys())
 def test_cdata_terminator_is_rejected(name):
     with pytest.raises(ValueError, match=r"\]\]>"):
         INPUTS[name](XML_BREAKOUT)
-
-
-@pytest.mark.parametrize("name", [n for n in INPUTS if n.startswith("aggregates")])
-def test_aggregates_xml_breakout_stays_text(name):
-    """The aggregates builder uses ElementTree, which escapes markup instead of CDATA."""
-    skeleton, literals = split_literals(INPUTS[name](XML_BREAKOUT))
-
-    assert "<SQL>" not in skeleton
-    assert XML_BREAKOUT in literals
 
 
 def history_timestamp(field: str):
