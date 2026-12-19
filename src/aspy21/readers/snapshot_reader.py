@@ -78,6 +78,7 @@ class SnapshotReader(BaseReader):
         include_status: bool,
         max_rows: int,
         with_description: bool,
+        auth: httpx.Auth | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read snapshot values for all tags."""
         if not self.datasource:
@@ -98,7 +99,7 @@ class SnapshotReader(BaseReader):
         logger.debug(f"POST {sql_url}")
         logger.debug(f"Snapshot SQL query XML: {xml_query}")
 
-        response = self._post_sql(xml_query)
+        response = self._post_sql(xml_query, auth)
 
         # Server local time, matching the timestamps of history reads
         snapshot_time = server_now(self.server_timezone)
