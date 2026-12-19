@@ -1684,3 +1684,31 @@ def test_search_browse_question_mark_is_one_character(mock_api, pattern, sent):
     url = str(route.calls.last.request.url)
     assert f"tag={sent}&" in url
     assert "%3F" not in url
+
+
+def test_search_question_mark_asks_browse_for_full_cap(mock_api):
+    """? is sent as *, so the server returns longer names too; ask for the full cap."""
+    names = ["FIC10", "FIC100.PV", "FIC1000"] + [f"FIC10{i}" for i in range(1, 10)]
+    route = mock_api.get(f"{BASE_URL}/Browse").mock(return_value=_browse_response(*names))
+
+    with _search_client() as c:
+        assert c.search("FIC10?", limit=5) == ["FIC101", "FIC102", "FIC103", "FIC104", "FIC105"]
+
+    assert "tag=FIC10*&max=10000&" in str(route.calls.last.request.url)
+
+
+@pytest.mark.parametrize(
+    ("tag", "description", "m"),
+    [
+        ("FIC*", "flow", 5),  # exact LIKE: the server limit is the limit
+        ("FIC_1*", "flow", 10000),  # literal _ in the tag: LIKE matches a superset
+        ("FIC*", "50%", 10000),  # literal % in the description
+    ],
+)
+def test_search_sql_asks_for_full_cap_when_like_is_a_superset(mock_api, tag, description, m):
+    route = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=_sql_search_response())
+
+    with _search_client() as c:
+        c.search(tag, description=description, limit=5)
+
+    assert f'm="{m}"' in route.calls.last.request.content.decode()
