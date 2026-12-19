@@ -2,19 +2,108 @@
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from ..retry import send
+from ..utils import tag_key
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import tzinfo
 
     import httpx
 
     from ..models import ReaderType
+
+# What a reader's parse step returns: frames, tag descriptions, and the number of records
+# the server returned per requested tag (before rows without a value are skipped)
+ParsedRead = tuple[list[pd.DataFrame], dict[str, str], dict[str, int]]
+
+
+def _row_count(response: object) -> int:
+    """Count the rows of a SQL response in the "Record" or "Original" format."""
+    if isinstance(response, list):
+        return len(response)
+    if isinstance(response, dict):
+        data = response.get("data")
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            rows = data[0].get("rows")
+            if isinstance(rows, list):
+                return len(rows)
+    return 0
+
+
+def _record_names(response: object) -> list[object]:
+    """Return the tag name of each record of a "Record" or "Original" format response."""
+    if isinstance(response, list):
+        return [record.get("name") if isinstance(record, dict) else None for record in response]
+    if isinstance(response, dict):
+        data = response.get("data")
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            cols = data[0].get("cols") or []
+            index = next(
+                (
+                    col.get("i")
+                    for col in cols
+                    if isinstance(col, dict) and col.get("n") in ("name", "ip_tag_name")
+                ),
+                None,
+            )
+            names: list[object] = []
+            for row in data[0].get("rows") or []:
+                fields = row.get("fld") if isinstance(row, dict) else None
+                name = None
+                for field in fields if isinstance(fields, list) else []:
+                    if isinstance(field, dict) and field.get("i") == index:
+                        name = field.get("v")
+                        break
+                names.append(name)
+            return names
+    return []
+
+
+def _tags_in_result_order(names: list[object], tags: list[str]) -> list[int] | None:
+    """Return the positions in tags of the tags in a result, in the order they appear.
+
+    None unless every record names a requested tag, each tag's records are contiguous and
+    the tags appear in request order (as IP.21 returns them).
+    """
+    position = {tag_key(tag): i for i, tag in enumerate(tags)}
+    order: list[int] = []
+    for name in names:
+        i = position.get(tag_key(name)) if name else None
+        if i is None:
+            return None
+        if order and order[-1] == i:
+            continue
+        if order and i < order[-1]:
+            return None  # out of order, or a tag seen again after another one
+        order.append(i)
+    return order
+
+
+# Re-read rounds only pay off for tags with at most this many times max_rows records: a
+# round returns whole tags, so it transfers that multiple of the rows asked for. Denser
+# tags are read one per query with the row limit, which their grouping makes optimal
+_ROUND_DENSITY = 4
+# Upper bound of the row limit of a re-read round
+_MAX_ROUND_ROWS = 100_000
+
+
+def _round_row_limit(per_tag: float, n_tags: int, max_rows: int) -> int:
+    """Row limit of a re-read round of n_tags tags.
+
+    Room for the records per complete tag seen so far (plus 20%), at least max_rows per
+    tag, at most _ROUND_DENSITY times that, and at most _MAX_ROUND_ROWS unless max_rows
+    per tag needs more.
+    """
+    floor = max_rows * n_tags
+    estimate = max(int(per_tag * n_tags * 1.2), floor)
+    return min(estimate, _ROUND_DENSITY * floor, max(floor, _MAX_ROUND_ROWS))
 
 
 class BaseReader(ABC):
@@ -72,6 +161,145 @@ class BaseReader(ABC):
             content=xml_query,
             headers={"Content-Type": "text/xml"},
         )
+
+    def _read_capped(
+        self,
+        tags: list[str],
+        max_rows: int,
+        query: Callable[[list[str], int], object],
+        parse: Callable[[object, list[str], bool], ParsedRead],
+    ) -> tuple[list[pd.DataFrame], dict[str, str]]:
+        """Read all tags in one query, re-reading the tags a shared row limit cut short.
+
+        The server's row limit applies to the whole result, which it returns grouped by
+        tag in query order, so the query asks for max_rows rows per tag. A result that
+        reaches the limit is the start of the full result: tags before the last one in it
+        are complete, and only that last tag (if it has fewer than max_rows records) and
+        the tags after it are read again.
+
+        While the tags returned whole have at most _ROUND_DENSITY times max_rows records
+        on average, the rest are read together in rounds, with a row limit estimated from
+        those records (each tag is cut to max_rows here). Denser tags (also a cut tag
+        that returned more than that), a round that returns no tag whole, a single tag
+        left, and a result not grouped in query order read the remaining (short) tags one
+        per query with max_rows.
+
+        Tags that reach max_rows log a warning. Both decisions use the records the server
+        returned per tag, which can be more than the rows parsed (e.g. aggregates without
+        a value are skipped).
+
+        Args:
+            tags: Tag names
+            max_rows: Maximum rows per tag (0 = no limit)
+            query: Sends one query for (tags, row_limit) and returns its records
+            parse: Parses (records, tags, warn_missing) into (frames, descriptions,
+                records per tag)
+
+        Returns:
+            Tuple of (list of DataFrames in tag order, tag descriptions)
+        """
+        # Log as the concrete reader, whose module names the read type
+        logger = logging.getLogger(type(self).__module__)
+        by_tag: dict[str, pd.DataFrame] = {}
+        tag_descriptions: dict[str, str] = {}
+        counts: dict[str, int] = {}
+        full_counts: list[int] = []  # record counts of tags returned whole
+
+        def take(records: object, round_tags: list[str], warn_missing: bool) -> None:
+            frames, descriptions, round_counts = parse(records, round_tags, warn_missing)
+            for tag in round_tags:
+                by_tag.pop(tag, None)
+            for frame in frames:
+                by_tag[str(frame.columns[0])] = frame
+            tag_descriptions.update(descriptions)
+            counts.update({tag: round_counts.get(tag, 0) for tag in round_tags})
+
+        remaining = tags
+        row_limit = max_rows * len(tags)
+        if len(tags) > 1:
+            logger.debug(f"Row limit for {len(tags)} tags: {row_limit} ({max_rows} per tag)")
+        while remaining:
+            records = query(remaining, row_limit)
+            names = _record_names(records)
+            capped = (
+                len(remaining) > 1
+                and max_rows > 0
+                and max(_row_count(records), len(names)) >= row_limit
+            )
+            if not capped:
+                take(records, remaining, True)
+                break
+
+            order = _tags_in_result_order(names, remaining)
+            if not order:
+                logger.debug(
+                    f"Re-read: query returned its row limit ({row_limit}) but not grouped "
+                    "by tag in query order; reading the tags short of the limit one per query"
+                )
+                take(records, remaining, False)
+                for tag in [tag for tag in remaining if counts[tag] < max_rows]:
+                    take(query([tag], max_rows), [tag], True)
+                break
+
+            take(records, remaining, False)
+            last = order[-1]
+            # Tags before the last one in the result are complete, with their full record
+            # counts; the last one's count was cut by m. Parsing those without records
+            # again reports them as having no data
+            full = [remaining[i] for i in order[:-1]]
+            full_counts.extend(counts[tag] for tag in full)
+            present = {remaining[i] for i in order}
+            empty = [tag for tag in remaining[:last] if tag not in present]
+            if empty:
+                take(records, empty, True)
+            last_tag = remaining[last]
+            next_tags = remaining[last + 1 :]
+            if counts[last_tag] < max_rows:
+                next_tags = [last_tag, *next_tags]
+
+            per_tag = sum(full_counts) / len(full_counts) if full_counts else 0.0
+            if len(next_tags) == 1:
+                reason = "one tag left"
+            elif len(next_tags) >= len(remaining) or not full:
+                reason = "no tag in the last query was returned whole"
+            elif counts[last_tag] > _ROUND_DENSITY * max_rows:
+                # Even cut, the tag returned more records than rounds are worth: the tags
+                # hold dense ones, which would each fill a round
+                reason = f"{last_tag} returned more than {_ROUND_DENSITY}x the limit"
+            elif per_tag > _ROUND_DENSITY * max_rows:
+                reason = f"{per_tag:.0f} records per tag, more than {_ROUND_DENSITY}x the limit"
+            else:
+                reason = ""
+            if reason:
+                logger.debug(f"Re-read: {len(next_tags)} tag(s) one per query ({reason})")
+                for tag in next_tags:
+                    take(query([tag], max_rows), [tag], True)
+                break
+
+            row_limit = _round_row_limit(per_tag, len(next_tags), max_rows)
+            logger.debug(
+                f"Re-read: {len(next_tags)} tag(s) together with row limit {row_limit} "
+                f"({per_tag:.0f} records per complete tag)"
+            )
+            remaining = next_tags
+
+        if max_rows > 0:
+            for tag in tags:
+                if counts.get(tag, 0) < max_rows:
+                    continue
+                after = ""
+                if tag in by_tag and len(by_tag[tag]):
+                    last_time = pd.DatetimeIndex(by_tag[tag].index[-1:])
+                    # Server local time: drop the "Z" (UTC) label the server attaches
+                    if last_time.tz is not None:
+                        last_time = last_time.tz_localize(None)
+                    after = f" after {last_time[0]}"
+                logger.warning(
+                    f"{tag}: returned {max_rows} rows, the row limit; values{after} "
+                    "may be missing (raise limit to read them)"
+                )
+
+        return [by_tag[tag] for tag in tags if tag in by_tag], tag_descriptions
 
     @abstractmethod
     def read(

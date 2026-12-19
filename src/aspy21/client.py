@@ -20,9 +20,9 @@ import httpx
 import pandas as pd
 
 from .cache import AspenCache, CacheConfig
-from .errors import AspenBrowseError, raise_for_sql_error
+from .errors import AspenBrowseError, AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
-from .query_builder import SqlSearchQueryBuilder
+from .query_builder import SqlSearchQueryBuilder, checked_aggregate_period
 from .retry import send
 from .utils import check_timezone, localize_server_index, server_now, tag_key, to_server_time
 
@@ -781,24 +781,20 @@ class AspenClient:
                 logger.info("No start/end provided; defaulting to SNAPSHOT read")
             return ReaderType.SNAPSHOT, None, None, interval, limit
 
+        tz = self.server_timezone
         # IP.21 interprets query times as server local time
-        start_ts = to_server_time(start, self.server_timezone)
+        start_ts = to_server_time(start, tz)
         if end is None:
-            end_ts = server_now(self.server_timezone)
+            end_ts = server_now(tz)
             logger.debug(f"End time not provided, using current time: {end_ts}")
         else:
-            end_ts = to_server_time(end, self.server_timezone)
+            end_ts = to_server_time(end, tz)
 
         if end_ts < start_ts:
             raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
-        if (
-            read_type in _AGGREGATE_TYPES
-            and interval is None
-            and end_ts - start_ts < pd.Timedelta(seconds=1)
-        ):
-            raise ValueError(
-                "Aggregate reads without interval need end at least 1 second after start"
-            )
+        if read_type in _AGGREGATE_TYPES and interval is None:
+            # Raises before any request if the period sent would be under 1 second
+            checked_aggregate_period(start_ts.isoformat(), end_ts.isoformat(), tz)
 
         return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 
@@ -886,8 +882,9 @@ class AspenClient:
                 - ALL: Include both status and description
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
-                read. For several tags, tags cut short by the shared query are read again
-                one at a time. At least 1; a float must be a whole number (100.0).
+                read. For several tags, the tags cut short by the shared query are read
+                again together in further queries. At least 1; a float must be a whole
+                number (100.0).
             output: Output format (default: JSON)
                 - JSON: Return as list of dictionaries
                 - DATAFRAME: Return as pandas DataFrame
@@ -918,7 +915,8 @@ class AspenClient:
                 read_type=SNAPSHOT; if end is before start, or an aggregate read without
                 interval covers less than 1 second; if interval is not a positive whole
                 number or limit is not a whole number of at least 1
-            AspenSqlError: If IP.21 rejects the query (an AspenError, which is a ValueError)
+            AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
+                AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
 
@@ -1110,6 +1108,8 @@ class AspenClient:
 
         Raises:
             ValueError: If datasource is not configured
+            AspenSqlError: If IP.21 reports an error, or the response is not JSON or does
+                not have the expected structure
         """
         if not self.datasource:
             message: str = "Datasource is required for SQL search. "
@@ -1145,30 +1145,36 @@ class AspenClient:
             )
             logger.debug(f"Response status: {response.status_code}")
 
-            data = response.json()
-            raise_for_sql_error(data)
+            data = sql_response_json(response)
+            if data is None:
+                logger.warning("SQL search returned an empty response")
+                return []
             logger.debug(f"SQL response type: {type(data).__name__}")
+            if is_no_data_result(data):
+                logger.info("SQL search returned 0 results")
+                return []
 
             # Parse SQL response format
             # Expected: {"data": [{"g": "...", "r": "D", "cols": [...], "rows": [{"fld": [...]}]}]}
-            if "data" not in data or not isinstance(data["data"], list):
-                logger.warning("Unexpected SQL response structure")
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
                 logger.debug(f"Full response: {data}")
-                return []
+                raise AspenSqlError(
+                    f"Unexpected SQL search response: no 'data' list in {type(data).__name__}"
+                )
 
             data_array = data["data"]
-            if not data_array or len(data_array) == 0:
+            if not data_array:
                 logger.info("SQL search returned 0 results")
                 return []
 
             # Get first result set
             result_set = data_array[0]
             if not isinstance(result_set, dict):
-                logger.warning("Unexpected result set structure")
-                return []
+                kind = type(result_set).__name__
+                raise AspenSqlError(f"Unexpected SQL search response: result set is {kind}")
 
             # Get rows array
-            rows = result_set.get("rows", [])
+            rows = result_set.get("rows") or []
             if not rows:
                 logger.info("SQL search returned 0 results")
                 return []
@@ -1176,13 +1182,16 @@ class AspenClient:
             logger.debug(f"Found {len(rows)} rows in SQL response")
 
             results = []
+            invalid_rows = []
             for row in rows:
-                if not isinstance(row, dict) or "fld" not in row:
-                    continue
-
-                # Extract field values: fld is array of {"i": index, "v": value}
-                fields = row["fld"]
-                if len(fields) < 2:
+                # fld is an array of {"i": index, "v": value}: name, then description
+                fields = row.get("fld") if isinstance(row, dict) else None
+                if (
+                    not isinstance(fields, list)
+                    or len(fields) < 2
+                    or not all(isinstance(field, dict) for field in fields[:2])
+                ):
+                    invalid_rows.append(row)
                     continue
 
                 tag_name = fields[0].get("v", "")
@@ -1193,6 +1202,12 @@ class AspenClient:
                     results.append({"name": tag_name, "description": tag_desc})
                 else:
                     results.append(tag_name)
+
+            if invalid_rows:
+                logger.warning(
+                    f"Skipped {len(invalid_rows)} SQL search row(s) with invalid structure, "
+                    f"e.g. {invalid_rows[0]}"
+                )
 
             logger.info(f"Found {len(results)} matching tags via SQL")
             return results[:max_results]
@@ -1355,7 +1370,8 @@ class AspenClient:
                 any request
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
-            AspenSqlError: If IP.21 reports an error for a description search or the read
+            AspenSqlError: If IP.21 reports an error for a description search or the read,
+                or returns an unexpected response
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
 
@@ -1403,8 +1419,10 @@ class AspenClient:
             if end is not None:
                 raise ValueError("end requires start; give start to read data for the tags")
         else:
-            # Hybrid mode: check the read arguments before searching
-            _, _, _, interval, limit = self._resolve_read_args(
+            # Hybrid mode: check the read arguments before searching. Only for checking:
+            # the read resolves them again (an omitted end becomes the time of the read,
+            # and an aggregate's period is worked out from that end, not this one)
+            self._resolve_read_args(
                 start=start, end=end, interval=interval, limit=limit, read_type=read_type
             )
 

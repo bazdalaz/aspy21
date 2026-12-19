@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import httpx
+
 
 class AspenError(ValueError):
     """Raised when IP.21 reports an error in a response body.
@@ -30,7 +35,8 @@ def raise_for_sql_error(payload: object) -> None:
         - [{"AtPD_ErrorCode": ..., "AtPD_ErrorString": "..."}]  (response="Record")
         - {"data": [{"r": "E", "ec": <code>, "es": "..."}]}  (response="Original")
         - {"data": [{"result": {"er": <non-zero>, "es": "..."}}]}
-        - Either error object at the top level or inside the "data" array
+        - {"data": {"result": {"er": <non-zero>, "es": "..."}}}
+        - Either error object at the top level or inside "data" (an object or an array)
 
     Args:
         payload: Parsed JSON response
@@ -40,12 +46,15 @@ def raise_for_sql_error(payload: object) -> None:
     """
     candidates: list[object] = []
     if isinstance(payload, list):
-        # Errors come back as a single record; avoid scanning large result sets
-        candidates = payload[:1]
+        # Errors come back as a single record, alone or after partial rows: check the
+        # first and the last record rather than scanning large result sets
+        candidates = payload[:1] + (payload[-1:] if len(payload) > 1 else [])
     elif isinstance(payload, dict):
         candidates = [payload]
         data = payload.get("data")
-        if isinstance(data, list):
+        if isinstance(data, dict):
+            candidates.append(data)
+        elif isinstance(data, list):
             candidates.extend(data)
 
     for item in candidates:
@@ -60,3 +69,54 @@ def raise_for_sql_error(payload: object) -> None:
         result = item.get("result")
         if isinstance(result, dict) and result.get("er", 0) != 0:
             raise AspenSqlError(f"SQL API error: {result.get('es') or 'Unknown error'}")
+
+
+def is_no_data_result(payload: object) -> bool:
+    """Return True for a response that reports success and no rows.
+
+    That is {"data": []}, or a result object reporting no error without rows, e.g.
+    {"data": {"result": {"er": 0}}}, the shape the Browse endpoint uses for "no results":
+    {"result": {"er": 0}} at the top level or in "data" (a dict, or a list of them). Call
+    it after raise_for_sql_error.
+    """
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data")
+    if isinstance(data, list) and not data:
+        return True
+    candidates: list[object] = [payload]
+    if isinstance(data, dict):
+        candidates.append(data)
+    elif isinstance(data, list):
+        candidates.extend(data)
+    items = [item for item in candidates if isinstance(item, dict)]
+    success = any(
+        isinstance(item.get("result"), dict) and item["result"].get("er", 0) == 0 for item in items
+    )
+    return success and not any(item.get("rows") for item in items)
+
+
+def sql_response_json(response: httpx.Response) -> object | None:
+    """Decode a SQL endpoint response and raise any error it reports.
+
+    IP.21 returns an empty HTTP 200 body when a query has no data (e.g. a tag without
+    values in the range); that is returned as None for the caller to treat as no data.
+
+    Args:
+        response: Successful HTTP response from the SQL endpoint
+
+    Returns:
+        Parsed JSON, or None for an empty body
+
+    Raises:
+        AspenSqlError: If the body is not JSON or reports an error
+    """
+    if not response.content or response.headers.get("content-length") == "0":
+        return None
+    try:
+        payload = response.json()
+    except ValueError as e:
+        message = f"SQL endpoint returned non-JSON response: {response.text[:200]!r}"
+        raise AspenSqlError(message) from e
+    raise_for_sql_error(payload)
+    return payload
