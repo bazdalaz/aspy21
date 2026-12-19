@@ -23,7 +23,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from aspy21 import AspenClient, IncludeFields, configure_logging, query_builder
+from aspy21 import AspenClient, configure_logging, query_builder
 from aspy21.retry import send
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -82,6 +82,20 @@ def raw_sql(client: AspenClient, datasource: str, sql: str) -> str:
         headers={"Content-Type": "text/xml"},
     )
     return response.text
+
+
+def sql_description(client: AspenClient, datasource: str, tag: str) -> str:
+    """Return the tag's ip_description from a raw SQL query ("" if there is none)."""
+    sql = (
+        "Select name, name->ip_description d from all_records "
+        f"where name = {query_builder.sql_literal(tag)}"
+    )
+    text = raw_sql(client, datasource, sql)
+    records = json.loads(text) if text.startswith("[") else []
+    for record in records:
+        if isinstance(record, dict) and str(record.get("name", "")).upper() == tag.upper():
+            return str(record.get("d") or "")
+    return ""
 
 
 def main() -> None:
@@ -161,14 +175,13 @@ def main() -> None:
         entry = next((e for e in entries if str(e.get("t", "")).upper() == upper), None)
         info(f"raw Browse entry for {tag}: {entry!r}")
         info(f"Browse 'n' field: {entry.get('n') if entry else None!r}")
-        sql = (
-            "Select name, name->ip_description d from all_records "
-            f"where name = {query_builder.sql_literal(tag)}"
-        )
         try:
-            info(f"ip_description via SQL: {raw_sql(client, datasource, sql)[:200]}")
+            description = sql_description(client, datasource, tag)
         except Exception as e:
+            description = ""
             info(f"ip_description request failed: {type(e).__name__}: {e}")
+        else:
+            info(f"ip_description via SQL: {description!r}")
 
         print("\n=== 1b. Browse through search() (tag name only)")
         found = names(client.search(tag))
@@ -190,15 +203,7 @@ def main() -> None:
             check(f"? matches one character ({pattern!r})", upper in found, f"{len(found)} results")
 
         print("\n=== 2. Description search (SQL LIKE)")
-        described = client.search(tag, include=IncludeFields.DESCRIPTION)
-        description = next(
-            (
-                r["description"]
-                for r in described
-                if isinstance(r, dict) and r["name"].upper() == upper
-            ),
-            "",
-        )
+        # Browse returns no descriptions: the word to search for comes from ip_description
         words = [w for w in description.split() if len(w) >= 3 and "*" not in w and "?" not in w]
         if not words:
             info(f"{tag} has no usable description ({description!r}); section skipped")
