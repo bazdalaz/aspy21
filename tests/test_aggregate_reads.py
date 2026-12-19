@@ -388,7 +388,11 @@ class TestPeriodAcrossSpringGap:
 
 
 class TestPeriodAcrossFallBack:
-    """2025-10-26 in Europe/Berlin: 02:00-03:00 happens twice (+02:00, then +01:00)."""
+    """2025-10-26 in Europe/Berlin: 02:00-03:00 happens twice (+02:00, then +01:00).
+
+    The query sends naive local times, and how IP.21 reads a time in the repeated hour is
+    not known, so a range ending there gets the wall-clock difference as its period.
+    """
 
     START = "2025-10-26T00:00:00+02:00"
 
@@ -401,28 +405,30 @@ class TestPeriodAcrossFallBack:
         sql = ET.fromstring(route.calls[-1].request.content.decode()).text or ""
         return int(re.search(r"period = (\d+)", sql).group(1))  # type: ignore[union-attr]
 
-    def test_aware_end_in_first_repeated_hour(self, mock_api):
-        """Previously 3.5 h: the offset was dropped and 02:30 taken as standard time."""
-        assert self.period_sent(mock_api, "2025-10-26T02:30:00+02:00") == 25 * 3600
+    @pytest.mark.parametrize(
+        "end",
+        [
+            pytest.param("2025-10-26T02:30:00+02:00", id="aware-first"),
+            pytest.param("2025-10-26T02:30:00+01:00", id="aware-second"),
+            pytest.param("2025-10-26T00:30:00+00:00", id="aware-utc"),
+            pytest.param("2025-10-26T02:30:00", id="naive"),
+        ],
+    )
+    def test_end_in_repeated_hour_uses_wall_clock(self, mock_api, end):
+        """All four send the naive range 00:00-02:30: the period is 2.5 h for each."""
+        assert self.period_sent(mock_api, end) == 25 * 3600
 
-    def test_aware_end_in_second_repeated_hour(self, mock_api):
-        assert self.period_sent(mock_api, "2025-10-26T02:30:00+01:00") == 35 * 3600
-
-    def test_aware_end_in_another_zone(self, mock_api):
-        # 00:30 UTC is 02:30 +02:00
-        assert self.period_sent(mock_api, "2025-10-26T00:30:00+00:00") == 25 * 3600
-
-    def test_naive_end_in_repeated_hour_is_standard_time(self, mock_api):
-        """A naive time there is ambiguous; it is taken as standard time, as before."""
-        assert self.period_sent(mock_api, "2025-10-26T02:30:00") == 35 * 3600
+    def test_end_after_the_change_uses_elapsed_time(self, mock_api):
+        """00:00 +02:00 to 04:00 +01:00 is 5 h, not the 4 h on the clock."""
+        assert self.period_sent(mock_api, "2025-10-26T04:00:00+01:00") == 50 * 3600
 
     def test_without_server_timezone_wall_clock(self, mock_api):
         assert self.period_sent(mock_api, "2025-10-26T02:30:00", server_timezone=None) == (
             25 * 3600
         )
 
-    def test_both_repeated_hours_cached_apart(self, mock_api):
-        """Both ends are 02:30 server time, but the periods differ."""
+    def test_both_repeated_hours_share_one_query(self, mock_api):
+        """Both ends are 02:30 server time: the same query, so one cache entry."""
         rows = [{"ts": "2025-10-26T02:30:00Z", "name": "T1", "avg": 1.0}]
         route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=rows))
 
@@ -432,4 +438,38 @@ class TestPeriodAcrossFallBack:
             for end in ("2025-10-26T02:30:00+02:00", "2025-10-26T02:30:00+01:00"):
                 client.read(["T1"], start=self.START, end=end, read_type=ReaderType.AVG)
 
-        assert route.call_count == 2
+        assert route.call_count == 1
+
+
+class TestPeriodAroundSkippedHour:
+    """2026-03-29 in Europe/Berlin: 02:00-03:00 does not exist."""
+
+    def period(self, start: str, end: str) -> int:
+        sql = build_xml(start=start, end=end, server_timezone="Europe/Berlin").text or ""
+        return int(re.search(r"period = (\d+)", sql).group(1))  # type: ignore[union-attr]
+
+    def test_clear_ends_use_elapsed_time(self):
+        assert self.period("2026-03-29 00:00:00", "2026-03-29 05:00:00") == 40 * 3600
+
+    def test_start_in_skipped_hour_uses_wall_clock(self):
+        assert self.period("2026-03-29 02:30:00", "2026-03-29 05:00:00") == 25 * 3600
+
+    def test_range_inside_skipped_hour_still_raises(self):
+        with pytest.raises(ValueError, match="at least 1 second"):
+            self.period("2026-03-29 02:00:00", "2026-03-29 02:15:00")
+
+
+def test_hybrid_search_period_matches_the_range_read(mock_api, monkeypatch):
+    """An omitted end is the time of the read, not of the check before the search."""
+    times = iter([pd.Timestamp("2025-01-01 01:00:00"), pd.Timestamp("2025-01-01 01:01:00")])
+    monkeypatch.setattr("aspy21.client.server_now", lambda tz: next(times))
+    mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=httpx.Response(200, json={"data": {"tags": [{"t": "T1", "n": "d"}]}})
+    )
+    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+
+    with AspenClient(BASE_URL, datasource="IP21") as client:
+        client.search("T*", start="2025-01-01 00:00:00", read_type=ReaderType.AVG)
+
+    sql = ET.fromstring(route.calls[-1].request.content.decode()).text or ""
+    assert "AND '01-Jan-25 01:01:00' AND period = 36600" in sql  # 61 minutes

@@ -197,12 +197,17 @@ def check_row_limit(client, tags, start, end, limit) -> None:
     check("row-limit warning per tag", len(limit_warnings) == 2, limit_warnings)
 
 
-def last_dst_change(tz: str) -> pd.Timestamp | None:
-    """Return the local midnight starting the most recent day with a UTC offset change."""
+def last_dst_change(tz: str, fall_back: bool = False) -> pd.Timestamp | None:
+    """Return the local midnight starting the most recent day with a UTC offset change.
+
+    With fall_back, only a day on which clocks went back (the offset decreased).
+    """
     day = pd.Timestamp.now(tz=tz).normalize()
     for _ in range(400):
         next_day = (day.tz_localize(None) + pd.Timedelta(days=1)).tz_localize(tz)
-        if day.utcoffset() != next_day.utcoffset() and next_day < pd.Timestamp.now(tz=tz):
+        before, after = day.utcoffset(), next_day.utcoffset()
+        changed = before != after if not fall_back else before > after  # type: ignore[operator]
+        if changed and next_day < pd.Timestamp.now(tz=tz):
             return day
         day = (day.tz_localize(None) - pd.Timedelta(days=1)).tz_localize(tz)
     return None
@@ -235,6 +240,56 @@ def check_dst_period(client, tags, tz) -> None:
         naive = frames_by_tag(post(client, naive_xml), [tag]).get(tag)
         naive_stamps = [] if naive is None else [str(t) for t in naive.index]
         print(f"  [INFO] {tag} with a 24 h period: {naive_stamps}")
+
+    probe_repeated_hour(client, tags[0], tz)
+
+
+def probe_repeated_hour(client, tag: str, tz: str) -> None:
+    """Show how IP.21 reads a query end time in the hour repeated when clocks go back.
+
+    Information only: reads AVG from local midnight to the middle of the repeated hour
+    with a period matching the first occurrence and one matching the second, and compares
+    the values with plain means of RAW values up to each occurrence (IP.21 weights
+    averages by time, so they are close rather than equal).
+    """
+    day = last_dst_change(tz, fall_back=True)
+    if day is None:
+        print(f"  [SKIP] no fall-back change in the last 400 days in {tz}")
+        return
+    # The first instant with the later (smaller) offset: wall times from there repeat
+    instant = day
+    while instant.utcoffset() == day.utcoffset():
+        instant += pd.Timedelta(minutes=15)
+    repeat = day.utcoffset() - instant.utcoffset()  # type: ignore[operator]
+    end_wall = instant.tz_localize(None) + repeat / 2  # middle of the repeated hour
+    start_wall = day.tz_localize(None)
+    first = end_wall.tz_localize(tz, ambiguous=True)
+    second = end_wall.tz_localize(tz, ambiguous=False)
+    print(f"  [INFO] Repeated-hour probe ({tag}): range {start_wall} to {end_wall}")
+    for label, end_aware in (("first", first), ("second", second)):
+        period = int((end_aware - day).total_seconds())
+        df = avg(client, [tag], start_wall.isoformat(), end_wall.isoformat(), interval=period)
+        rows = [f"{t} = {v}" for t, v in df[tag].items()] if tag in df.columns else []
+        print(f"  [INFO]   AVG with the {label} occurrence's period ({period} s): {rows}")
+
+    raw = client.read(
+        [tag],
+        start=start_wall.isoformat(),
+        end=(end_wall + repeat).isoformat(),
+        read_type=ReaderType.RAW,
+        output=OutputFormat.DATAFRAME,
+    )
+    if tag in raw.columns and isinstance(raw.index, pd.DatetimeIndex) and raw.index.tz:
+        for label, end_aware in (("first", first), ("second", second)):
+            values = raw[tag][raw.index <= end_aware].dropna()
+            mean = float(values.mean()) if len(values) else None
+            print(
+                f"  [INFO]   RAW mean up to the {label} occurrence: {mean} ({len(values)} values)"
+            )
+    print(
+        "  [INFO]   The AVG that returns one value close to a RAW mean shows which "
+        "occurrence IP.21 used for the end time"
+    )
 
 
 def timed(fn) -> tuple[float, object, str]:

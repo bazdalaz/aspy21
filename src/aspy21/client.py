@@ -229,34 +229,6 @@ def configure_logging(level: str | None = None) -> None:
         package_logger.addHandler(handler)
 
 
-def _elapsed_between(
-    start: str,
-    end: str | None,
-    start_ts: pd.Timestamp,
-    end_ts: pd.Timestamp,
-    server_tz: str | tzinfo | None,
-) -> pd.Timedelta:
-    """Return the time from start to end, keeping the offsets of timezone-aware inputs.
-
-    Aware inputs give the real time between them, also in the hour repeated when clocks
-    go back. Naive inputs (start_ts/end_ts are their server times) are localized to
-    server_tz as elapsed_time() does, or compared as wall-clock times without it.
-    """
-
-    def aware(value: str | None, server_ts: pd.Timestamp) -> pd.Timestamp | None:
-        ts = pd.Timestamp(value) if value is not None else None
-        if isinstance(ts, pd.Timestamp) and ts.tzinfo is not None:
-            return ts
-        if server_tz is None:
-            return None
-        return server_ts.tz_localize(server_tz, ambiguous=False, nonexistent="shift_forward")
-
-    start_aware, end_aware = aware(start, start_ts), aware(end, end_ts)
-    if start_aware is None or end_aware is None:
-        return elapsed_time(start_ts.isoformat(), end_ts.isoformat(), server_tz)
-    return end_aware - start_aware
-
-
 class AspenClient:
     """Client for Aspen InfoPlus.21 REST API.
 
@@ -784,18 +756,14 @@ class AspenClient:
         limit: float,
         read_type: ReaderType,
     ) -> tuple[ReaderType, str | None, str | None, int | None, int]:
-        """Check read arguments and resolve the read type, server-time range and interval.
+        """Check read arguments and resolve the read type and server-time range.
 
         Runs before the cache lookup and any request, so invalid calls never reach the
         cache or IP.21.
 
         Returns:
             The effective read type, start/end as ISO server-local times (end is the
-            current time when only start is given), and interval and limit as ints. An
-            aggregate read without interval gets the elapsed seconds from start to end as
-            its interval: one period covering the range, the same query, but worked out
-            from the timezone-aware inputs before they become naive server times (an aware
-            time in the hour repeated when clocks go back keeps its offset)
+            current time when only start is given), and interval and limit as ints
 
         Raises:
             ValueError: If an argument is invalid (see read())
@@ -814,27 +782,26 @@ class AspenClient:
             return ReaderType.SNAPSHOT, None, None, interval, limit
 
         tz = self.server_timezone
-        end_given = end is not None
-        if end is None:
-            # The current time, aware when the server's zone is known
-            end = pd.Timestamp.now(tz=tz).isoformat() if tz is not None else None
         # IP.21 interprets query times as server local time
         start_ts = to_server_time(start, tz)
-        end_ts = to_server_time(end, tz) if end is not None else server_now(tz)
-        if not end_given:
+        if end is None:
+            end_ts = server_now(tz)
             logger.debug(f"End time not provided, using current time: {end_ts}")
+        else:
+            end_ts = to_server_time(end, tz)
 
         if end_ts < start_ts:
             raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
-        if read_type in _AGGREGATE_TYPES and interval is None:
-            # The period is the elapsed time, which differs from the wall-clock difference
-            # when clocks change (02:00-02:15 in a skipped hour is no time at all)
-            elapsed = _elapsed_between(start, end, start_ts, end_ts, tz)
-            if elapsed < pd.Timedelta(seconds=1):
-                raise ValueError(
-                    "Aggregate reads without interval need end at least 1 second after start"
-                )
-            interval = int(elapsed.total_seconds())
+        # Checked on the elapsed time: 02:00-02:15 in the hour skipped when clocks go
+        # forward is no time at all (see aggregate_period() for the period sent)
+        if (
+            read_type in _AGGREGATE_TYPES
+            and interval is None
+            and elapsed_time(start_ts.isoformat(), end_ts.isoformat(), tz) < pd.Timedelta(seconds=1)
+        ):
+            raise ValueError(
+                "Aggregate reads without interval need end at least 1 second after start"
+            )
 
         return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 
@@ -1459,8 +1426,10 @@ class AspenClient:
             if end is not None:
                 raise ValueError("end requires start; give start to read data for the tags")
         else:
-            # Hybrid mode: check the read arguments before searching
-            _, _, _, interval, limit = self._resolve_read_args(
+            # Hybrid mode: check the read arguments before searching. Only for checking:
+            # the read resolves them again (an omitted end becomes the time of the read,
+            # and an aggregate's period is worked out from that end, not this one)
+            self._resolve_read_args(
                 start=start, end=end, interval=interval, limit=limit, read_type=read_type
             )
 
