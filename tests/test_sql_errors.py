@@ -310,9 +310,11 @@ class TestDescriptionSearchResponses:
             result = client.search(description="temp")
 
         assert result == ["T1", "T3"]
-        warnings = [r for r in caplog.records if "invalid structure" in r.getMessage()]
+        warnings = [r for r in caplog.records if "Unexpected search rows" in r.getMessage()]
         assert len(warnings) == 1
-        assert "Skipped 4 SQL search row(s)" in warnings[0].getMessage()
+        message = warnings[0].getMessage()
+        assert "skipped 4 without a text name" in message
+        assert "e.g. text" in message
 
 
 NO_DATA_RESULTS = [
