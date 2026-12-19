@@ -1579,9 +1579,10 @@ class AspenClient:
             # Build query parameters
             params = {
                 "dataSource": self.datasource,
-                # Wrapped in *...* when it has no wildcards, so the server returns
-                # substring matches; the client filter below keeps the result exact
-                "tag": effective_pattern(tag),
+                # Browse matches neither substrings nor ?: send the pattern wrapped in
+                # *...* when it has no wildcards, with ? widened to *. The server then
+                # returns a superset, and the client filter below keeps the result exact
+                "tag": effective_pattern(tag).replace("?", "*"),
                 "max": server_limit,
                 "getTrendable": 0,
             }

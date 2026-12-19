@@ -48,8 +48,8 @@ def names(results: object) -> list[str]:
     return [(r["name"] if isinstance(r, dict) else r).upper() for r in results]
 
 
-def raw_browse(client: AspenClient, datasource: str, pattern: str) -> list[str]:
-    """Send a pattern to Browse exactly as given and return the tag names, upper case."""
+def raw_browse_entries(client: AspenClient, datasource: str, pattern: str) -> list[dict]:
+    """Send a pattern to Browse exactly as given and return its tag entries unchanged."""
     params = {"dataSource": datasource, "tag": pattern, "max": 1000, "getTrendable": 0}
     query = urllib.parse.urlencode(params, safe="*", quote_via=urllib.parse.quote)
     response = send(
@@ -57,7 +57,12 @@ def raw_browse(client: AspenClient, datasource: str, pattern: str) -> list[str]:
     )
     data = response.json()
     tags = data.get("data", {}).get("tags", []) if isinstance(data, dict) else []
-    return [str(t.get("t", "")).upper() for t in tags if isinstance(t, dict)]
+    return [t for t in tags if isinstance(t, dict)] if isinstance(tags, list) else []
+
+
+def raw_browse(client: AspenClient, datasource: str, pattern: str) -> list[str]:
+    """Send a pattern to Browse exactly as given and return the tag names, upper case."""
+    return [str(t.get("t", "")).upper() for t in raw_browse_entries(client, datasource, pattern)]
 
 
 def raw_sql(client: AspenClient, datasource: str, sql: str) -> str:
@@ -108,6 +113,8 @@ def main() -> None:
             ("substring without wildcards", middle),
             ("lower case", tag.lower()),
             ("*-wrapped substring", f"*{middle}*"),
+            ("? for the last character", f"{tag[:-1]}?"),
+            ("? for the second character", f"{tag[0]}?{tag[2:]}"),
         ):
             found = raw_browse(client, datasource, pattern)
             info(
@@ -115,6 +122,19 @@ def main() -> None:
                 f"tag {'found' if upper in found else 'NOT found'}"
                 + (f", e.g. {found[:3]}" if found else "")
             )
+
+        entries = raw_browse_entries(client, datasource, tag)
+        entry = next((e for e in entries if str(e.get("t", "")).upper() == upper), None)
+        info(f"raw Browse entry for {tag}: {entry!r}")
+        info(f"Browse 'n' field: {entry.get('n') if entry else None!r}")
+        sql = (
+            "Select name, name->ip_description d from all_records "
+            f"where name = {query_builder.sql_literal(tag)}"
+        )
+        try:
+            info(f"ip_description via SQL: {raw_sql(client, datasource, sql)[:200]}")
+        except Exception as e:
+            info(f"ip_description request failed: {type(e).__name__}: {e}")
 
         print("\n=== 1b. Browse through search() (tag name only)")
         found = names(client.search(tag))
@@ -131,6 +151,9 @@ def main() -> None:
         info(f"lower-case pattern with case_sensitive=True: {len(found)} results")
         found = names(client.search(f"{tag[:2]}*"))
         check(f"wildcard pattern {tag[:2]!r}* finds the tag", upper in found)
+        for pattern in (f"{tag[:-1]}?", f"{tag[0]}?{tag[2:]}"):
+            found = names(client.search(pattern))
+            check(f"? matches one character ({pattern!r})", upper in found, f"{len(found)} results")
 
         print("\n=== 2. Description search (SQL LIKE)")
         described = client.search(tag, include=IncludeFields.DESCRIPTION)
