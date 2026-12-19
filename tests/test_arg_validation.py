@@ -203,7 +203,7 @@ class TestReadIntervalAndLimit:
     def test_float_and_int_share_cache_entry(self, routes):
         with _client(cache=True) as client:
             first = client.read(["TAG1"], start=START, end=END, interval=600, limit=100)
-            second = client.read(["TAG1"], start=START, end=END, interval=600.0, limit=100.0)  # pyright: ignore[reportArgumentType]
+            second = client.read(["TAG1"], start=START, end=END, interval=600.0, limit=100.0)
         assert routes[0].call_count == 1
         assert second == first
 
@@ -250,14 +250,14 @@ class TestSearch:
 
     def test_whole_number_float_limit_search_only(self, routes):
         with _client(cache=True) as client:
-            client.search(tag="TAG*", limit=5.0)  # pyright: ignore[reportArgumentType]
+            client.search(tag="TAG*", limit=5.0)
             client.search(tag="TAG*", limit=5)
         assert routes[1].call_count == 1
         assert "max=5&" in str(routes[1].calls.last.request.url)
 
     def test_whole_number_float_hybrid(self, routes):
         with _client() as client:
-            client.search(tag="TAG*", start=START, end=END, interval=60.0, limit=1.0)  # pyright: ignore[reportArgumentType]
+            client.search(tag="TAG*", start=START, end=END, interval=60.0, limit=1.0)
         assert "max=1&" in str(routes[1].calls.last.request.url)
         content = routes[0].calls.last.request.content.decode()
         assert "period=600]" in content
