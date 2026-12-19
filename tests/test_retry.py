@@ -176,6 +176,9 @@ class TestWaits:
             ("-5", 0.0),
             ("Wed, 21 Oct 2026 07:28:00 GMT", 0.5),
             ("soon", 0.5),
+            ("nan", 0.5),
+            ("inf", 0.5),
+            ("-inf", 0.5),
         ],
     )
     @respx.mock
