@@ -193,3 +193,91 @@ def test_history_query_attributes(read_type, request_value):
 def test_history_query_rejects_other_read_types():
     with pytest.raises(ValueError, match="RAW and INT"):
         SqlHistoryQueryBuilder().build(["T1"], "2025-01-01", "2025-01-02", "IP21", ReaderType.AVG)
+
+
+def _search_sql(description: str, tag_pattern: str = "*") -> str:
+    from aspy21.query_builder import SqlSearchQueryBuilder
+
+    xml = SqlSearchQueryBuilder().build(
+        datasource="IP21", description=description, tag_pattern=tag_pattern
+    )
+    return _cdata_sql(xml)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("pump", "%pump%"),  # no wildcards: substring
+        ("*pump", "%pump"),  # wildcards: used as written (ends with)
+        ("pump*", "pump%"),  # starts with
+        ("?AI*", "_AI%"),
+        ("FIC_101", "%FIC_101%"),  # literal _ stays; LIKE matches a superset
+        ("50%", "%50%%"),
+    ],
+)
+def test_like_pattern(pattern, expected):
+    from aspy21.query_builder import like_pattern
+
+    assert like_pattern(pattern) == expected
+
+
+def test_search_query_uses_same_rule_for_tag_and_description():
+    sql = _search_sql("pump*", "FIC_101")
+
+    assert "d like 'pump%'" in sql
+    assert "name like '%FIC_101%'" in sql
+
+
+def test_search_query_omits_name_filter_for_star():
+    assert "name like" not in _search_sql("pump")
+
+
+@pytest.mark.parametrize(
+    ("pattern", "value", "matches"),
+    [
+        ("FIC_101", "XFIC_101.PV", True),  # substring
+        ("FIC_101", "FICX101", False),  # _ is literal
+        ("50%", "Valve 50% open", True),
+        ("50%", "Valve 500 open", False),  # % is literal
+        ("pump*", "Pump motor", True),
+        ("pump*", "Main pump", False),  # anchored when wildcards are given
+        ("*pump", "Main pump", True),
+        ("?AI_1*", "XAI_101", True),
+        ("?AI_1*", "AI_101", False),  # ? is exactly one character
+        ("A.B", "AXB", False),  # regex characters are literal
+        ("[AB]", "x[AB]y", True),
+        ("[AB]", "A", False),
+        ("*", "", True),
+        ("", "anything", True),
+    ],
+)
+def test_pattern_matcher(pattern, value, matches):
+    from aspy21.query_builder import pattern_matcher
+
+    assert pattern_matcher(pattern)(value) is matches
+
+
+def test_pattern_matcher_case():
+    from aspy21.query_builder import pattern_matcher
+
+    assert pattern_matcher("fic*")("FIC101")
+    assert not pattern_matcher("fic*", case_sensitive=True)("FIC101")
+    assert pattern_matcher("FIC*", case_sensitive=True)("FIC101")
+
+
+def test_pattern_matcher_is_fast_on_many_stars():
+    import time
+
+    from aspy21.query_builder import pattern_matcher
+
+    started = time.perf_counter()
+    assert not pattern_matcher("*a" * 14 + "b")("a" * 28)
+    assert time.perf_counter() - started < 0.1
+
+
+def test_pattern_matcher_treats_none_as_empty():
+    from aspy21.query_builder import pattern_matcher
+
+    assert pattern_matcher("*")(None)
+    assert not pattern_matcher("FIC*")(None)
+    assert not pattern_matcher("FIC*", case_sensitive=True)(None)

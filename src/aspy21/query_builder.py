@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
@@ -31,6 +32,86 @@ def sql_literal(value: str) -> str:
         Quoted literal safe to embed in a SQLplus query, e.g. 'O''BRIEN'
     """
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def effective_pattern(pattern: str) -> str:
+    """Apply the search rule for patterns without wildcards.
+
+    Only ``*`` (any run of characters) and ``?`` (exactly one character) are wildcards. A
+    pattern without either matches as a substring, so it is wrapped in ``*...*``; a pattern
+    with wildcards is used as written.
+
+    Args:
+        pattern: Search pattern as given by the caller
+
+    Returns:
+        The pattern that is matched against the whole value
+    """
+    if "*" in pattern or "?" in pattern:
+        return pattern
+    return f"*{pattern}*"
+
+
+def like_pattern(pattern: str) -> str:
+    """Translate a search pattern into a SQL LIKE pattern.
+
+    ``*`` becomes ``%`` and ``?`` becomes ``_``. Literal ``%`` and ``_`` are left as they
+    are: LIKE then treats them as wildcards and matches a superset of what the pattern
+    means, so callers filter the rows with ``pattern_matcher()``. This avoids ``ESCAPE``,
+    whose support in SQLplus is unverified. The result still has to be quoted with
+    ``sql_literal()``.
+
+    Args:
+        pattern: Search pattern as given by the caller
+
+    Returns:
+        LIKE pattern (unquoted)
+    """
+    return effective_pattern(pattern).replace("*", "%").replace("?", "_")
+
+
+def pattern_matcher(pattern: str, *, case_sensitive: bool = False) -> Callable[[str | None], bool]:
+    """Return a predicate telling whether a value matches a search pattern.
+
+    Follows the rule of ``effective_pattern()``: ``*`` and ``?`` are the only wildcards,
+    every other character is literal, and a pattern without wildcards matches as a substring.
+
+    Args:
+        pattern: Search pattern as given by the caller
+        case_sensitive: Compare case as well (default: case-insensitive)
+
+    Returns:
+        Function taking a value and returning True when it matches; None (a JSON null
+        from the server) is treated as an empty string
+    """
+    glob = effective_pattern(pattern)
+    if not case_sensitive:
+        glob = glob.lower()
+
+    def matches(value: str | None) -> bool:
+        # Greedy glob match with one backtrack point: linear in practice, unlike a regex
+        # built from nested .* groups, which backtracks exponentially on a non-match
+        text = value or ""
+        if not case_sensitive:
+            text = text.lower()
+        p = t = 0
+        star = -1
+        star_t = 0
+        while t < len(text):
+            if p < len(glob) and glob[p] == "*":
+                star, star_t = p, t
+                p += 1
+            elif p < len(glob) and (glob[p] == "?" or glob[p] == text[t]):
+                p += 1
+                t += 1
+            elif star >= 0:
+                star_t += 1
+                p, t = star + 1, star_t
+            else:
+                return False
+        return all(c == "*" for c in glob[p:])
+
+    return matches
 
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -249,29 +330,19 @@ class SqlSearchQueryBuilder(QueryBuilder):
 
         Args:
             datasource: Aspen datasource name
-            description: Description pattern to search for (supports * wildcards)
-            tag_pattern: Tag name pattern (supports * and ? wildcards)
+            description: Description pattern (``*`` and ``?`` wildcards; substring match
+                when it has neither)
+            tag_pattern: Tag name pattern, same rule; "*" adds no name filter
             max_results: Maximum number of results
 
         Returns:
             XML query string for SQL endpoint
         """
-        # Build SQL query - search for description pattern
-        # Note: SQL LIKE uses % as wildcard, not *
-        sql_pattern = description.replace("*", "%")
-        if not sql_pattern.startswith("%"):
-            sql_pattern = f"%{sql_pattern}%"
-
-        # Build WHERE clause - filter by both name and description in SQL
-        where_clauses = [f"d like {sql_literal(sql_pattern)}"]
-
-        # Add name pattern filter if not wildcard
+        # LIKE matches a superset when a pattern holds a literal % or _; the caller
+        # filters the rows with pattern_matcher() for the exact result
+        where_clauses = [f"d like {sql_literal(like_pattern(description))}"]
         if tag_pattern != "*":
-            name_pattern = tag_pattern.replace("*", "%").replace("?", "_")
-            # Add wildcards to name pattern if not already present
-            if "%" not in name_pattern and "_" not in name_pattern:
-                name_pattern = f"%{name_pattern}%"
-            where_clauses.append(f"name like {sql_literal(name_pattern)}")
+            where_clauses.append(f"name like {sql_literal(like_pattern(tag_pattern))}")
 
         where_clause = " and ".join(where_clauses)
 

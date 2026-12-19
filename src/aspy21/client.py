@@ -22,7 +22,12 @@ import pandas as pd
 from .cache import AspenCache, CacheConfig
 from .errors import AspenBrowseError, AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
-from .query_builder import SqlSearchQueryBuilder, checked_aggregate_period
+from .query_builder import (
+    SqlSearchQueryBuilder,
+    checked_aggregate_period,
+    effective_pattern,
+    pattern_matcher,
+)
 from .retry import send
 from .utils import check_timezone, localize_server_index, server_now, tag_key, to_server_time
 
@@ -69,6 +74,42 @@ def _coerce_interval(interval: object) -> int | None:
     number = _whole_number(interval)
     if number is None or number <= 0:
         raise ValueError(f"interval must be a positive whole number (seconds), got {interval!r}")
+    return number
+
+
+# Most tags one search asks the server for: Browse's default maximum
+SEARCH_TAG_CAP = 10_000
+
+
+def _exact_first(results: list, tag: str, *, case_sensitive: bool) -> list:
+    """Move results whose name equals tag to the front, keeping the order otherwise."""
+
+    def is_exact(result: object) -> bool:
+        name = result["name"] if isinstance(result, dict) else result
+        return name == tag if case_sensitive else tag_key(name) == tag_key(tag)
+
+    return sorted(results, key=lambda result: not is_exact(result))
+
+
+def _warn_unexpected(
+    kind: str, skipped: int, blank_descriptions: int, *, example: object = None
+) -> None:
+    """Log one warning for search results with a name or description that is not text."""
+    if skipped or blank_descriptions:
+        logger.warning(
+            f"Unexpected {kind}s: skipped {skipped} without a text name, "
+            f"read {blank_descriptions} non-text description(s) as empty"
+            + (f", e.g. {example}" if example is not None else "")
+        )
+
+
+def _coerce_max_tags(max_tags: object) -> int | None:
+    """Return max_tags as an int or None; raise ValueError unless None or a whole number >= 1."""
+    if max_tags is None:
+        return None
+    number = _whole_number(max_tags)
+    if number is None or number < 1:
+        raise ValueError(f"max_tags must be a whole number of at least 1, got {max_tags!r}")
     return number
 
 
@@ -1087,20 +1128,24 @@ class AspenClient:
         tag_pattern: str = "*",
         max_results: int = 10000,
         return_desc: bool = True,
+        case_sensitive: bool = False,
         auth: Auth | None = None,
     ) -> list[dict[str, str]] | list[str]:
         """Search for tags by description using SQL endpoint.
 
         This is an internal method that uses the Aspen SQL endpoint to search
         by tag description (ip_description field) and optionally by tag name.
-        Both filters are applied server-side in the SQL WHERE clause.
+        The SQL WHERE clause filters with LIKE, which matches a superset when a
+        pattern holds a literal % or _; the rows are then filtered client-side
+        with the exact pattern rule (see ``pattern_matcher()``).
 
         Args:
-            description: Description pattern to search for (supports * wildcards,
-                        converted to SQL % wildcards)
-            tag_pattern: Tag name pattern to filter by (supports * and ? wildcards,
-                        converted to SQL % and _ wildcards). Use "*" for all tags.
+            description: Description pattern (* and ? wildcards; substring match
+                        when it has neither). Matched case-insensitively client-side.
+            tag_pattern: Tag name pattern, same rule. Use "*" for all tags.
             max_results: Maximum number of results to return (default: 10000)
+            return_desc: Return dicts with name and description instead of names
+            case_sensitive: Match the tag name pattern case-sensitively
             auth: Auth to send (see _call_auth); the client's current auth if None
 
         Returns:
@@ -1181,8 +1226,11 @@ class AspenClient:
 
             logger.debug(f"Found {len(rows)} rows in SQL response")
 
+            name_matches = pattern_matcher(tag_pattern, case_sensitive=case_sensitive)
+            description_matches = pattern_matcher(description)
             results = []
             invalid_rows = []
+            blank_descriptions = 0
             for row in rows:
                 # fld is an array of {"i": index, "v": value}: name, then description
                 fields = row.get("fld") if isinstance(row, dict) else None
@@ -1194,20 +1242,31 @@ class AspenClient:
                     invalid_rows.append(row)
                     continue
 
-                tag_name = fields[0].get("v", "")
-                tag_desc = fields[1].get("v", "")
+                tag_name = fields[0].get("v")
+                if not isinstance(tag_name, str):
+                    invalid_rows.append(row)
+                    continue
+                tag_desc = fields[1].get("v")
+                if tag_desc is None:
+                    tag_desc = ""
+                elif not isinstance(tag_desc, str):
+                    blank_descriptions += 1
+                    tag_desc = ""
 
-                # No client-side filtering - SQL WHERE clause handles name and description
+                if not (name_matches(tag_name) and description_matches(tag_desc)):
+                    continue
+
                 if return_desc:
                     results.append({"name": tag_name, "description": tag_desc})
                 else:
                     results.append(tag_name)
 
-            if invalid_rows:
-                logger.warning(
-                    f"Skipped {len(invalid_rows)} SQL search row(s) with invalid structure, "
-                    f"e.g. {invalid_rows[0]}"
-                )
+            _warn_unexpected(
+                "search row",
+                len(invalid_rows),
+                blank_descriptions,
+                example=invalid_rows[0] if invalid_rows else None,
+            )
 
             logger.info(f"Found {len(results)} matching tags via SQL")
             return results[:max_results]
@@ -1224,6 +1283,7 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: float | None = None,
         start: str,
         end: str | None = None,
         interval: float | None = None,
@@ -1240,6 +1300,7 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: float | None = None,
         start: str,
         end: str | None = None,
         interval: float | None = None,
@@ -1256,6 +1317,7 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: float | None = None,
         start: None = None,
         end: str | None = None,
         interval: float | None = None,
@@ -1272,6 +1334,7 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: float | None = None,
         start: None = None,
         end: str | None = None,
         interval: float | None = None,
@@ -1288,6 +1351,7 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: float | None = None,
         start: str | None = None,
         end: str | None = None,
         interval: float | None = None,
@@ -1303,6 +1367,7 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: float | None = None,
         # Read parameters (optional, triggers hybrid mode when start is provided)
         start: str | None = None,
         end: str | None = None,
@@ -1321,24 +1386,53 @@ class AspenClient:
         2. **Hybrid mode** (start parameter provided):
            Searches for tags, then reads their data for the specified time range.
 
-        Supports wildcards:
+        Pattern rule (tag and description):
         - '*' matches any number of characters
         - '?' matches exactly one character
+        - Every other character is literal, including '%' and '_'
+        - A pattern without '*' or '?' matches as a substring ("FIC_101" finds
+          "XFIC_101.PV"); a pattern with wildcards is used as written ("pump*"
+          means starts with "pump", "*pump" ends with it)
 
-        When description parameter is provided, uses SQL endpoint with server-side
-        filtering for both tag name and description. Otherwise uses Browse endpoint
-        for tag name only.
+        When description parameter is provided, uses the SQL endpoint, filtering
+        both tag name and description server-side. Otherwise uses the Browse
+        endpoint for tag name only. On both, the results are then filtered
+        client-side with the rule above. Because the server's row limit also
+        counts rows the client filter drops, a search can return fewer than
+        `limit` tags even when more match. On description searches the server's
+        LIKE filters first, so if the server compares case, a pattern in another
+        case than the stored text finds nothing whatever `case_sensitive` says.
+        For a pattern without wildcards, tags whose name equals the pattern come
+        first, so `search("FIC101", limit=1)` returns FIC101 when it exists. To
+        make that possible, such a search asks the server for at least 10000 tags,
+        even when `limit` is small. The server cuts its answer at max(10000, limit)
+        (or max_tags) before the exact match is moved first, so with more matches
+        than that the exact tag can be missing. The same applies when the server
+        matches more than the pattern and the client filters: a tag-name pattern
+        with ? (sent to Browse as *), and a description search pattern with a
+        literal _ or %. The client keeps the right names, but only among the
+        first max(10000, limit) the server returned.
+        This holds in hybrid mode too: `search("FIC101", start=...)` reads every
+        tag containing FIC101. To read one known tag, use read(), or pass
+        max_tags=1 (the exact match comes first).
 
         Args:
             tag: Tag name pattern with wildcards (e.g., "TEMP*", "?AI_10?", "*" for all tags).
                  Defaults to "*" (all tags).
-            description: Description pattern to filter by (case-insensitive substring match).
+            description: Description pattern to filter by (pattern rule above; a
+                         substring match by default). Compared case-insensitively by the
+                         client; whether the server's LIKE ignores case is not guaranteed.
                          When provided, uses SQL endpoint for server-side search.
-            case_sensitive: Whether tag name matching should be case-sensitive (default: False).
-                           Only applies to Browse endpoint (tag-only search).
+            case_sensitive: Whether tag name matching is case-sensitive (default: False),
+                           on both endpoints. IP.21 stores tag names upper case, so with
+                           True a lower-case pattern finds nothing on such servers.
             limit: In search-only mode: max number of tags to return (default: 10000).
-                   In hybrid mode: max number of tags and max number of rows per tag
-                   (default: 10000). At least 1; a float must be a whole number.
+                   In hybrid mode: max number of rows read per tag (default: 10000, while
+                   read() defaults to 100000). It no longer caps the tags read: use
+                   max_tags. At least 1; a float must be a whole number.
+            max_tags: Hybrid mode only: max number of tags read (default: None, up to
+                   10000). At least 1, a float must be a whole number; raises ValueError
+                   without start.
             start: Start timestamp for data retrieval. When provided, triggers hybrid mode.
             end: End timestamp for data retrieval. If omitted, defaults to current time.
                 Requires start.
@@ -1415,9 +1509,14 @@ class AspenClient:
             )
 
         limit = _coerce_limit(limit)
+        max_tags = _coerce_max_tags(max_tags)
         if start is None:
             if end is not None:
                 raise ValueError("end requires start; give start to read data for the tags")
+            if max_tags is not None:
+                raise ValueError(
+                    "max_tags applies to hybrid mode (with start); use limit to cap a search"
+                )
         else:
             # Hybrid mode: check the read arguments before searching. Only for checking:
             # the read resolves them again (an omitted end becomes the time of the read,
@@ -1457,14 +1556,29 @@ class AspenClient:
                 logger.debug("Cache hit for search")
                 return cached_result
 
+        # In hybrid mode limit is rows per tag; max_tags caps the tags read
+        tag_limit = limit if start is None else (max_tags or SEARCH_TAG_CAP)
+        # A pattern without wildcards is a substring search: ask for the full cap so an
+        # exact match is not cut off by other matches, put exact matches first, then cut
+        substring = "*" not in tag and "?" not in tag
+        # When the server matches a superset of the pattern, the client filter can drop
+        # rows the server counted, so ask for the full cap and cut on the client. That is
+        # a substring search on both endpoints, a ? sent to Browse as *, and a literal _
+        # or % that SQL LIKE treats as a wildcard
+        wide = max(SEARCH_TAG_CAP, tag_limit)
+        sql_superset = substring or any(c in p for p in (tag, description or "") for c in "_%")
+        sql_limit = wide if sql_superset else tag_limit
+        browse_limit = wide if substring or "?" in tag else tag_limit
+
         # Step 1: Search for tags
         # If description is provided, use SQL endpoint for efficient server-side search
         if description:
             search_results = self._search_by_sql(
                 description=description,
                 tag_pattern=tag,
-                max_results=limit,
+                max_results=sql_limit,
                 return_desc=need_descriptions,
+                case_sensitive=case_sensitive,
                 auth=call_auth[0],
             )
         else:
@@ -1476,8 +1590,11 @@ class AspenClient:
             # Build query parameters
             params = {
                 "dataSource": self.datasource,
-                "tag": tag,
-                "max": limit,
+                # Browse matches neither substrings nor ?: send the pattern wrapped in
+                # *...* when it has no wildcards, with ? widened to *. The server then
+                # returns a superset, and the client filter below keeps the result exact
+                "tag": effective_pattern(tag).replace("?", "*"),
+                "max": browse_limit,
                 "getTrendable": 0,
             }
 
@@ -1529,23 +1646,27 @@ class AspenClient:
                     # Not an empty result: reporting "no tags" would hide a broken response
                     raise AspenBrowseError(f"Unexpected Browse response: {str(data)[:200]}")
 
+                name_matches = pattern_matcher(tag, case_sensitive=case_sensitive)
+                invalid = 0
+                blank_descriptions = 0
                 for tag_entry in tags_data:
                     if not isinstance(tag_entry, dict):
                         raise AspenBrowseError(
                             f"Unexpected Browse response: tag entry is {type(tag_entry).__name__}"
                         )
-                    tag_name = tag_entry.get("t", "")
+                    tag_name = tag_entry.get("t")
+                    if not isinstance(tag_name, str):
+                        invalid += 1
+                        continue
                     # "m" is the map type, not a description
-                    tag_desc = tag_entry.get("n") or ""
+                    tag_desc = tag_entry.get("n")
+                    if tag_desc is None:
+                        tag_desc = ""
+                    elif not isinstance(tag_desc, str):
+                        blank_descriptions += 1
+                        tag_desc = ""
 
-                    # Apply case-insensitive filtering if needed
-                    if (
-                        not case_sensitive
-                        and tag
-                        and "*" not in tag
-                        and "?" not in tag
-                        and tag.lower() not in tag_name.lower()
-                    ):
+                    if not name_matches(tag_name):
                         continue
 
                     if need_descriptions:
@@ -1553,12 +1674,17 @@ class AspenClient:
                     else:
                         results.append(tag_name)
 
+                _warn_unexpected("Browse tag", invalid, blank_descriptions)
                 logger.info(f"Found {len(results)} matching tags")
-                search_results = results[:limit]
+                search_results = results
 
             except Exception as e:
                 logger.debug(f"Browse search failed: {type(e).__name__}: {e}")
                 raise
+
+        if substring:
+            search_results = _exact_first(search_results, tag, case_sensitive=case_sensitive)
+        search_results = search_results[:tag_limit]
 
         # Step 2: If no start time, return search results (search-only mode)
         if start is None:
