@@ -119,3 +119,12 @@ def test_missing_settings(check_release, monkeypatch, tmp_path, capsys):
 def test_redact(check_release):
     report = check_release.Report(["pw1234", "user:pw1234"])
     assert report.redact("auth user:pw1234 and pw1234") == "auth *** and ***"
+
+
+def test_credentials_in_base_url_are_decoded(check_release, env, monkeypatch):
+    monkeypatch.setenv("ASPEN_BASE_URL", "https://us%40er:p%3Aw%25@aspen.local/ProcessData")
+    monkeypatch.delenv("ASPEN_USERNAME")
+    monkeypatch.delenv("ASPEN_PASSWORD")
+    settings = check_release.load_settings(env)
+    assert (settings.username, settings.password) == ("us@er", "p:w%")
+    assert settings.base_url == "https://aspen.local/ProcessData"
