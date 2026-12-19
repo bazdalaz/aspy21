@@ -82,7 +82,13 @@ def _log_retry(state: RetryCallState) -> None:
 
 
 def send(
-    client: httpx.Client, method: str, url: str, *, retries: int, **kwargs: Any
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    retries: int,
+    fallback_auth: httpx.Auth | None = None,
+    **kwargs: Any,
 ) -> httpx.Response:
     """Send a request, repeating it after transient failures.
 
@@ -91,6 +97,8 @@ def send(
         method: HTTP method, e.g. "GET" or "POST"
         url: Request URL
         retries: How many times to repeat a request that failed transiently (0 = never)
+        fallback_auth: Sent when the client has no auth of its own: credentials taken
+            from base_url for a provided http_client
         **kwargs: Passed to httpx.Client.request()
 
     Returns:
@@ -100,6 +108,9 @@ def send(
         httpx.HTTPStatusError: For an error response, after any retries
         httpx.RequestError: For a failed request, after any retries
     """
+
+    if fallback_auth is not None and client.auth is None:
+        kwargs["auth"] = fallback_auth
 
     def attempt() -> httpx.Response:
         response = client.request(method, url, **kwargs)

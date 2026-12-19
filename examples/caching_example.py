@@ -238,8 +238,6 @@ with AspenClient(
     datasource=datasource,
     cache=True,
 ) as client:
-    from datetime import datetime
-
     # Read historical data (will be cached with long TTL - 24h)
     print("Reading historical data (2025-01-01, cached for 24 hours)...")
     client.read(
@@ -256,8 +254,8 @@ with AspenClient(
     if client._cache:
         print(f"\nCache contains {len(client._cache._cache)} entries with different TTLs:")
         for idx, (_key, entry) in enumerate(client._cache._cache.items(), 1):
-            ttl_remaining = (entry.expires_at - datetime.now()).total_seconds()
-            print(f"  {idx}. {entry} | TTL remaining: {ttl_remaining:.0f}s")
+            # The entry's repr shows its age and remaining TTL
+            print(f"  {idx}. {entry.operation}: {entry}")
 
     print("\nNote: Historical data cached longer (24h) than search results (1h)")
     print("      This reduces API load while keeping current data fresh")

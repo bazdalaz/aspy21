@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import functools
+import hashlib
+import hmac
 import json
 import logging
 import numbers
 import os
+import secrets
+import threading
+import uuid
+import weakref
 from typing import TYPE_CHECKING, Literal, overload
 
 import httpx
@@ -62,6 +68,71 @@ def _default_ssl_context() -> ssl.SSLContext:
     first client is created.
     """
     return httpx.create_ssl_context()
+
+
+# Key for the credential digests in cache keys. Random per process: the cache lives in
+# memory, and a keyed digest stored in entry params cannot be cracked offline
+_CREDENTIALS_KEY = secrets.token_bytes(32)
+
+# One random token per Auth object or provided http_client, used in cache keys. Keyed by
+# id() and checked against a weak reference, so objects that compare equal still get
+# different tokens and a later object reusing a freed id does not inherit one
+_object_tokens: dict[int, tuple[weakref.ref[object], str]] = {}
+_object_tokens_lock = threading.Lock()
+
+
+def _forget_object_token(key: int, ref: weakref.ref[object]) -> None:
+    """Drop the token of a collected object (weakref callback, so no lock: see below)."""
+    # Called during garbage collection, possibly while this thread holds the lock;
+    # _object_token() checks the reference, so a stale entry is harmless anyway
+    entry = _object_tokens.get(key)
+    if entry is not None and entry[0] is ref:
+        _object_tokens.pop(key, None)
+
+
+def _object_token(obj: object) -> str:
+    """Return the cache identity token of an Auth object or http_client."""
+    key = id(obj)
+    with _object_tokens_lock:
+        entry = _object_tokens.get(key)
+        if entry is not None and entry[0]() is obj:
+            return entry[1]
+        token = f"object:{uuid.uuid4().hex}"
+        try:
+            ref = weakref.ref(obj, functools.partial(_forget_object_token, key))
+        except TypeError:
+            # Cannot be weakly referenced: entries are not shared with other clients
+            return token
+        _object_tokens[key] = (ref, token)
+        return token
+
+
+def _basic_identity(user: str, password: str) -> str:
+    """Return a keyed SHA-256 digest of basic auth credentials, never the password."""
+    data = json.dumps([str(user), str(password)]).encode()
+    return "basic:" + hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
+
+
+def _auth_identity(auth: Auth | tuple[str, str] | None) -> str | None:
+    """Return the cache identity of an auth argument: a digest or an object token."""
+    if auth is None:
+        return None
+    if isinstance(auth, tuple):
+        return _basic_identity(*auth)
+    return _object_token(auth)
+
+
+def _split_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
+    """Split credentials in base_url (http://user:pass@host/...) off the URL.
+
+    Returns the URL without them and the (user, password) tuple, or None if there are
+    none, so the password never reaches log messages or cache keys.
+    """
+    url = httpx.URL(base_url)
+    if not url.userinfo:
+        return base_url, None
+    stripped = str(url.copy_with(username=None, password=None))
+    return stripped, (url.username, url.password)
 
 
 def configure_logging(level: str | None = None) -> None:
@@ -120,7 +191,11 @@ class AspenClient:
             base_url: URL of the ProcessData REST API, ending in AtProcessDataREST.dll,
                 e.g. "http://server/ProcessData/AtProcessDataREST.dll"
             auth: Authentication as (username, password) tuple or httpx Auth object.
-                  If None, no authentication is used.
+                  If None, no authentication is used. Credentials in base_url
+                  (http://user:password@server/...) are removed from the URL, so they
+                  never appear in log messages or cache keys, and used as the tuple
+                  when auth is not given (auth takes precedence, as in httpx). With a
+                  provided http_client they are sent when it has no auth of its own.
             timeout: Request timeout in seconds (default: 30.0)
             verify_ssl: Whether to verify SSL certificates (default: True)
             datasource: IP.21 datasource name, e.g. "IP21". Required: read() and
@@ -176,6 +251,16 @@ class AspenClient:
                 ...     http_client=http,
                 ... )
         """
+        base_url, url_credentials = _split_url_credentials(base_url)
+        # Sent by a provided http_client that has no auth of its own, as httpx would
+        self._url_credentials: tuple[str, str] | None = None
+        if url_credentials is not None:
+            if http_client is not None:
+                self._url_credentials = url_credentials
+            elif auth is not None:
+                logger.warning("base_url contains credentials; ignored because auth is given")
+            else:
+                auth = url_credentials
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.verify_ssl = verify_ssl
@@ -186,6 +271,15 @@ class AspenClient:
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise ValueError(f"retries must be a non-negative integer, got {retries!r}")
         self.retries = retries
+
+        # Cached results are only shared with clients that send the same credentials.
+        # Fixed for an own client; a provided one is checked each time (see
+        # _credentials_identity), as its auth can be replaced
+        self._auth_identity = _auth_identity(auth)
+
+        self._fallback_auth = (
+            httpx.BasicAuth(*self._url_credentials) if self._url_credentials else None
+        )
 
         # Support dependency injection of HTTP client
         self._owns_client = http_client is None
@@ -231,10 +325,12 @@ class AspenClient:
         )
 
         reader_args = (self.base_url, self.datasource, self._client, server_timezone)
+        fallback_auth = self._fallback_auth
         self._readers = [
-            SnapshotReader(*reader_args, retries=retries),
-            AggregatesReader(*reader_args, retries=retries),  # Check aggregates before history
-            SqlHistoryReader(*reader_args, retries=retries),
+            SnapshotReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
+            # Check aggregates before history
+            AggregatesReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
+            SqlHistoryReader(*reader_args, retries=retries, fallback_auth=fallback_auth),
         ]
 
         logger.info(f"Initialized AspenClient for {self.base_url}")
@@ -277,8 +373,9 @@ class AspenClient:
     def _is_historical_data(self, end: str | None) -> bool:
         """Check if the requested data is historical (in the past).
 
-        Only historical data should be cached with long TTL, as it's immutable.
-        Current/future data should have short TTL or no caching.
+        Only historical data should be cached with long TTL, as it's immutable. Data
+        ending within CacheConfig.historical_after seconds may still change and is not
+        cached.
 
         Args:
             end: End timestamp string
@@ -291,8 +388,10 @@ class AspenClient:
 
         try:
             end_dt = to_server_time(end, self.server_timezone)
-            # Add 1 minute buffer to account for clock skew
-            return end_dt < (server_now(self.server_timezone) - pd.Timedelta(minutes=1))
+            # IP.21 archives values late (store-and-forward, compression), so only
+            # reads ending before the settle margin are final
+            margin = self._cache.config.historical_after if self._cache else 0
+            return end_dt < (server_now(self.server_timezone) - pd.Timedelta(seconds=margin))
         except (ValueError, TypeError):
             # If we can't parse, assume not historical to be safe
             return False
@@ -318,13 +417,38 @@ class AspenClient:
 
         return "read_historical"
 
-    def _client_cache_identity(self) -> dict[str, str]:
-        """Return the server and datasource that cached results come from.
+    def _client_cache_identity(self) -> dict[str, str | None]:
+        """Return the server, datasource and credentials that cached results come from.
 
-        A cache can be shared across clients, so keys must tell servers and
-        datasources apart.
+        A cache can be shared across clients, so keys must tell servers, datasources
+        and users apart: results may depend on the user's permissions. Credentials are
+        a keyed digest of a (user, password) tuple, or a token for an Auth object or
+        provided http_client (shared only by clients using the same object), never the
+        password itself.
         """
-        return {"base_url": self.base_url, "datasource": self.datasource}
+        return {
+            "base_url": self.base_url,
+            "datasource": self.datasource,
+            "credentials": self._credentials_identity(),
+        }
+
+    def _credentials_identity(self) -> str | None:
+        """Return the identity of the credentials requests are sent with now.
+
+        A provided http_client is identified by its object and its current auth, so
+        replacing ``http_client.auth`` (a new tuple becomes a new Auth object) changes
+        the identity. Without auth of its own, credentials from base_url are sent.
+        """
+        if self._owns_client:
+            return self._auth_identity
+        client_auth = self._client.auth
+        if client_auth is not None:
+            sent = _object_token(client_auth)
+        elif self._url_credentials is not None:
+            sent = _basic_identity(*self._url_credentials)
+        else:
+            sent = None
+        return f"{_object_token(self._client)}|{sent}"
 
     def _read_cache_key_params(
         self,
@@ -383,9 +507,9 @@ class AspenClient:
         """Invalidate specific cache entries.
 
         With no arguments the whole cache is cleared. Otherwise cached read results
-        from this client's server and datasource are removed when they match every
-        argument given: any of their tags is in ``tags``, and their start and end
-        equal ``start`` and ``end``. Start and end are compared as server times, so
+        from this client's server, datasource and credentials are removed when they
+        match every argument given: any of their tags is in ``tags``, and their start
+        and end equal ``start`` and ``end``. Start and end are compared as server times, so
         any string accepted by read() for the same instant matches.
 
         Args:
@@ -767,6 +891,7 @@ class AspenClient:
                 "POST",
                 sql_url,
                 retries=self.retries,
+                fallback_auth=self._fallback_auth,
                 content=xml,
                 headers={"Content-Type": "text/xml"},
             )
@@ -1081,7 +1206,13 @@ class AspenClient:
             logger.debug(f"Query params: {params}")
 
             try:
-                response = send(self._client, "GET", browse_url, retries=self.retries)
+                response = send(
+                    self._client,
+                    "GET",
+                    browse_url,
+                    retries=self.retries,
+                    fallback_auth=self._fallback_auth,
+                )
                 logger.debug(f"Response status: {response.status_code}")
 
                 try:
@@ -1143,8 +1274,9 @@ class AspenClient:
 
         # Step 2: If no start time, return search results (search-only mode)
         if start is None:
-            # Cache search results (metadata doesn't change often)
-            if self._cache:
+            # Cache search results (metadata doesn't change often). Empty results are not
+            # cached: the tags may be created shortly
+            if self._cache and search_results:
                 cache_key_params = {
                     "tag": tag,
                     "description": description,

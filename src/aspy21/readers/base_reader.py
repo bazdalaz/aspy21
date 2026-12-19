@@ -32,6 +32,7 @@ class BaseReader(ABC):
         server_timezone: str | tzinfo | None = None,
         *,
         retries: int = 0,
+        fallback_auth: httpx.Auth | None = None,
     ) -> None:
         """Initialize the reader.
 
@@ -41,12 +42,15 @@ class BaseReader(ABC):
             http_client: HTTP client instance for making requests
             server_timezone: Time zone of the IP.21 server, or None for this machine's zone
             retries: How many times to repeat a request that failed transiently
+            fallback_auth: Auth sent when http_client has no auth of its own (credentials
+                from base_url with a provided http_client)
         """
         self.base_url = base_url
         self.datasource = datasource
         self.http_client = http_client
         self.server_timezone = server_timezone
         self.retries = retries
+        self.fallback_auth = fallback_auth
 
     def _post_sql(self, xml_query: str) -> httpx.Response:
         """POST a query to the SQL endpoint, retrying transient failures.
@@ -62,6 +66,7 @@ class BaseReader(ABC):
             "POST",
             f"{self.base_url}/SQL",
             retries=self.retries,
+            fallback_auth=self.fallback_auth,
             content=xml_query,
             headers={"Content-Type": "text/xml"},
         )

@@ -1,0 +1,451 @@
+"""Cache safety: credentials in keys and URLs, settle margin, key digests, clocks."""
+
+from __future__ import annotations
+
+import base64
+import gc
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from aspy21 import AspenCache, AspenClient, CacheConfig, ReaderType
+from aspy21.cache import CacheEntry
+from aspy21.client import _object_token, _object_tokens
+
+BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
+START = "2025-01-01 00:00:00"
+END = "2025-01-01 02:00:00"
+PASSWORD = "s3cr3t-P4ss"
+
+SQL_ROWS = [
+    {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "value": 10.5, "quality": 0},
+    {"ts": "2025-01-01T01:00:00Z", "name": "TAG1", "value": 11.5, "quality": 0},
+]
+BROWSE_RESPONSE = {"data": {"tags": [{"t": "TEMP_101", "n": "Temperature 101"}]}}
+
+
+def _mock_sql(mock_api):
+    return mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=SQL_ROWS))
+
+
+def _mock_browse(mock_api, response: dict | None = None):
+    return mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=httpx.Response(200, json=response or BROWSE_RESPONSE)
+    )
+
+
+def _client(cache: Any = True, **kwargs: Any) -> AspenClient:
+    kwargs.setdefault("base_url", BASE_URL)
+    kwargs.setdefault("datasource", "IP21")
+    return AspenClient(cache=cache, **kwargs)
+
+
+def _basic(user: str, password: str) -> str:
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+def _entries(cache: AspenCache) -> list[CacheEntry]:
+    return list(cache._cache.values())
+
+
+class TestCredentialsInCacheKey:
+    """A shared cache must not give one user's results to a client with other credentials."""
+
+    @respx.mock
+    def test_different_credentials_not_shared(self, mock_api):
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            _client(cache=shared, auth=("alice", "a")) as c1,
+            _client(cache=shared, auth=("bob", "b")) as c2,
+        ):
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+
+        assert len(mock_api.calls) == 2
+
+    @respx.mock
+    def test_same_user_other_password_not_shared(self, mock_api):
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            _client(cache=shared, auth=("alice", "a")) as c1,
+            _client(cache=shared, auth=("alice", "wrong")) as c2,
+        ):
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+
+        assert len(mock_api.calls) == 2
+
+    @respx.mock
+    def test_authenticated_and_anonymous_not_shared(self, mock_api):
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with _client(cache=shared, auth=("alice", "a")) as c1, _client(cache=shared) as c2:
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+
+        assert len(mock_api.calls) == 2
+
+    @respx.mock
+    def test_same_credentials_shared(self, mock_api):
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            _client(cache=shared, auth=("alice", "a")) as c1,
+            _client(cache=shared, auth=("alice", "a")) as c2,
+        ):
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+
+        assert len(mock_api.calls) == 1
+
+    @respx.mock
+    def test_same_auth_object_shared(self, mock_api):
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        auth = httpx.BasicAuth("alice", "a")
+        with _client(cache=shared, auth=auth) as c1, _client(cache=shared, auth=auth) as c2:
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+
+        assert len(mock_api.calls) == 1
+
+    @respx.mock
+    def test_different_auth_objects_not_shared(self, mock_api):
+        """Auth objects are opaque: equal settings in two objects do not share entries."""
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            _client(cache=shared, auth=httpx.BasicAuth("alice", "a")) as c1,
+            _client(cache=shared, auth=httpx.BasicAuth("alice", "a")) as c2,
+        ):
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+
+        assert len(mock_api.calls) == 2
+
+    @respx.mock
+    def test_same_http_client_shared_other_not(self, mock_api):
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        http_a = httpx.Client(auth=("alice", "a"))
+        http_b = httpx.Client(auth=("bob", "b"))
+        with (
+            _client(cache=shared, http_client=http_a) as c1,
+            _client(cache=shared, http_client=http_a) as c2,
+            _client(cache=shared, http_client=http_b) as c3,
+        ):
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+            assert len(mock_api.calls) == 1
+            c3.read(["TAG1"], start=START, end=END)
+            assert len(mock_api.calls) == 2
+        http_a.close()
+        http_b.close()
+
+    def test_equal_auth_objects_get_own_identity(self):
+        """Objects are told apart by identity: equal Auth objects may send other credentials."""
+
+        class EqualAuth(httpx.Auth):
+            def __init__(self, password: str) -> None:
+                self.password = password
+
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, EqualAuth)
+
+            def __hash__(self) -> int:
+                return 0
+
+        a, b = EqualAuth("a"), EqualAuth("b")
+        with _client(auth=a) as c1, _client(auth=b) as c2, _client(auth=a) as c3:
+            assert c1._client_cache_identity() != c2._client_cache_identity()
+            assert c1._client_cache_identity() == c3._client_cache_identity()
+
+    def test_unhashable_auth_shared_by_identity(self):
+        class UnhashableAuth(httpx.Auth):
+            __hash__ = None  # type: ignore[assignment]
+
+        auth = UnhashableAuth()
+        with _client(auth=auth) as c1, _client(auth=auth) as c2:
+            assert c1._client_cache_identity() == c2._client_cache_identity()
+
+    @respx.mock
+    def test_replaced_http_client_auth_not_shared(self, mock_api):
+        """Replacing http_client.auth later changes the identity, for reads and invalidation."""
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            httpx.Client(auth=("alice", "a")) as http,
+            _client(cache=shared, http_client=http) as client,
+        ):
+            client.read(["TAG1"], start=START, end=END)
+            http.auth = ("bob", "b")
+            client.read(["TAG1"], start=START, end=END)
+            assert len(mock_api.calls) == 2
+            # Only bob's entry belongs to the client now
+            assert client.invalidate_cache(tags=["TAG1"]) == 1
+            assert shared.get_stats()["size"] == 1
+
+    def test_http_client_identity_stable(self):
+        with httpx.Client(auth=("alice", "a")) as http, _client(http_client=http) as client:
+            assert client._client_cache_identity() == client._client_cache_identity()
+
+    def test_unweakrefable_object_gets_new_token(self):
+        """An object that cannot be weakly referenced is never shared."""
+
+        class Slotted:
+            __slots__ = ()
+
+        obj = Slotted()
+        assert _object_token(obj) != _object_token(obj)
+
+    def test_token_dropped_when_object_collected(self):
+        auth = httpx.BasicAuth("alice", "a")
+        key = id(auth)
+        _object_token(auth)
+        assert key in _object_tokens
+        del auth
+        gc.collect()
+        assert key not in _object_tokens
+
+    @respx.mock
+    def test_search_different_credentials_not_shared(self, mock_api):
+        _mock_browse(mock_api)
+        shared = AspenCache()
+        with (
+            _client(cache=shared, auth=("alice", "a")) as c1,
+            _client(cache=shared, auth=("bob", "b")) as c2,
+        ):
+            c1.search(tag="TEMP*")
+            c2.search(tag="TEMP*")
+
+        assert len(mock_api.calls) == 2
+
+    @respx.mock
+    def test_invalidate_only_own_credentials(self, mock_api):
+        _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            _client(cache=shared, auth=("alice", "a")) as c1,
+            _client(cache=shared, auth=("bob", "b")) as c2,
+        ):
+            c1.read(["TAG1"], start=START, end=END)
+            c2.read(["TAG1"], start=START, end=END)
+            assert c1.invalidate_cache(tags=["TAG1"]) == 1
+            assert c2.invalidate_cache(tags=["TAG1"]) == 1
+        assert shared.get_stats()["size"] == 0
+
+    @respx.mock
+    def test_password_not_in_cache_params_or_repr(self, mock_api):
+        _mock_sql(mock_api)
+        _mock_browse(mock_api)
+        shared = AspenCache()
+        with _client(cache=shared, auth=("alice", PASSWORD)) as client:
+            client.read(["TAG1"], start=START, end=END)
+            client.search(tag="TEMP*")
+
+        entries = _entries(shared)
+        assert len(entries) == 2
+        for entry in entries:
+            assert PASSWORD not in repr(entry.params)
+            assert PASSWORD not in repr(entry)
+
+
+class TestCredentialsInBaseUrl:
+    """user:password@ in base_url moves into auth and never reaches logs or cache keys."""
+
+    URL_WITH_CREDENTIALS = f"https://alice:{PASSWORD}@aspen.local/ProcessData/AtProcessDataREST.dll"
+
+    @respx.mock
+    def test_moved_into_auth(self, mock_api, caplog):
+        caplog.set_level(logging.DEBUG)
+        route = _mock_sql(mock_api)
+        _mock_browse(mock_api)
+        shared = AspenCache()
+        with _client(cache=shared, base_url=self.URL_WITH_CREDENTIALS) as client:
+            assert client.base_url == BASE_URL
+            assert client.auth == ("alice", PASSWORD)
+            client.read(["TAG1"], start=START, end=END)
+            client.search(tag="TEMP*")
+
+        assert route.calls.last.request.headers["Authorization"] == _basic("alice", PASSWORD)
+        assert caplog.records
+        for record in caplog.records:
+            assert PASSWORD not in record.getMessage()
+        for entry in _entries(shared):
+            assert PASSWORD not in repr(entry.params)
+            assert PASSWORD not in repr(entry)
+
+    def test_percent_escapes_decoded(self):
+        url = "https://al%40ce:p%3Ass@aspen.local/ProcessData/AtProcessDataREST.dll"
+        with _client(base_url=url) as client:
+            assert client.auth == ("al@ce", "p:ss")
+            assert client.base_url == BASE_URL
+
+    def test_same_identity_as_auth_tuple(self):
+        with (
+            _client(base_url=self.URL_WITH_CREDENTIALS) as c1,
+            _client(auth=("alice", PASSWORD)) as c2,
+        ):
+            assert c1._client_cache_identity() == c2._client_cache_identity()
+
+    @respx.mock
+    def test_auth_takes_precedence(self, mock_api, caplog):
+        """As in httpx, an explicit auth wins over credentials in the URL."""
+        caplog.set_level(logging.DEBUG)
+        route = _mock_sql(mock_api)
+        with _client(base_url=self.URL_WITH_CREDENTIALS, auth=("bob", "b")) as client:
+            assert client.base_url == BASE_URL
+            assert client.auth == ("bob", "b")
+            client.read(["TAG1"], start=START, end=END)
+
+        assert route.calls.last.request.headers["Authorization"] == _basic("bob", "b")
+        assert any("ignored because auth is given" in r.getMessage() for r in caplog.records)
+        for record in caplog.records:
+            assert PASSWORD not in record.getMessage()
+
+    @respx.mock
+    def test_sent_by_http_client_without_auth(self, mock_api, caplog):
+        """A provided http_client without auth sends the URL credentials, as httpx does."""
+        caplog.set_level(logging.DEBUG)
+        sql = _mock_sql(mock_api)
+        browse = _mock_browse(mock_api)
+        shared = AspenCache()
+        with (
+            httpx.Client() as http,
+            _client(cache=shared, base_url=self.URL_WITH_CREDENTIALS, http_client=http) as client,
+        ):
+            assert client.base_url == BASE_URL
+            client.read(["TAG1"], start=START, end=END)
+            client.read(
+                ["TAG1"],
+                start=START,
+                end=START.replace("00:00:00", "00:30:00"),
+                read_type=ReaderType.AVG,
+                interval=600,
+            )
+            client.search(tag="TEMP*")
+            client.search(tag="TEMP*", description="Temp")
+
+        expected = _basic("alice", PASSWORD)
+        assert sql.calls
+        for call in [*sql.calls, *browse.calls]:
+            assert call.request.headers["Authorization"] == expected
+        for record in caplog.records:
+            assert PASSWORD not in record.getMessage()
+        for entry in _entries(shared):
+            assert PASSWORD not in repr(entry.params)
+
+    @respx.mock
+    def test_http_client_auth_takes_precedence(self, mock_api):
+        route = _mock_sql(mock_api)
+        with (
+            httpx.Client(auth=("bob", "b")) as http,
+            _client(base_url=self.URL_WITH_CREDENTIALS, http_client=http) as client,
+        ):
+            client.read(["TAG1"], start=START, end=END)
+
+        assert route.calls.last.request.headers["Authorization"] == _basic("bob", "b")
+
+
+def _ago(**delta: float) -> str:
+    return (datetime.now() - timedelta(**delta)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class TestHistoricalAfter:
+    """Reads ending within the settle margin may still change and are not cached."""
+
+    @respx.mock
+    def test_recent_end_not_cached_by_default(self, mock_api):
+        _mock_sql(mock_api)
+        with _client() as client:
+            for _ in range(2):
+                client.read(["TAG1"], start=_ago(hours=2), end=_ago(minutes=30))
+
+        assert len(mock_api.calls) == 2
+
+    @respx.mock
+    def test_end_before_margin_cached(self, mock_api):
+        _mock_sql(mock_api)
+        start, end = _ago(hours=3), _ago(hours=2)
+        with _client() as client:
+            for _ in range(2):
+                client.read(["TAG1"], start=start, end=end)
+
+        assert len(mock_api.calls) == 1
+
+    @respx.mock
+    def test_smaller_margin_caches_recent_end(self, mock_api):
+        _mock_sql(mock_api)
+        start, end = _ago(hours=2), _ago(minutes=30)
+        with _client(cache=CacheConfig(historical_after=60)) as client:
+            for _ in range(2):
+                client.read(["TAG1"], start=start, end=end)
+
+        assert len(mock_api.calls) == 1
+
+    def test_default(self):
+        assert CacheConfig().historical_after == 3600
+
+    def test_positional_arguments_keep_meaning(self):
+        config = CacheConfig(True, 100, 600)
+        assert config.ttl_search == 600
+        assert config.historical_after == 3600
+
+    @pytest.mark.parametrize("value", [-1, 1.5, True, "60", None])
+    def test_invalid_rejected(self, value):
+        with pytest.raises(ValueError, match="historical_after"):
+            CacheConfig(historical_after=value)
+
+    def test_zero_allowed(self):
+        assert CacheConfig(historical_after=0).historical_after == 0
+
+
+class TestEmptySearchNotCached:
+    @respx.mock
+    def test_empty_search_not_cached(self, mock_api):
+        _mock_browse(mock_api, {"data": {"tags": []}})
+        with _client() as client:
+            assert client.search(tag="NOPE*") == []
+            assert client.search(tag="NOPE*") == []
+            stats = client.get_cache_stats()
+            assert stats is not None
+            assert stats["size"] == 0
+
+        assert len(mock_api.calls) == 2
+
+
+class TestCacheInternals:
+    def test_key_is_full_sha256(self):
+        key = AspenCache()._generate_key("read", a=1)
+        assert len(key) == 64
+        int(key, 16)
+
+    def test_ttl_uses_monotonic_clock(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr("aspy21.cache.time.monotonic", lambda: now[0])
+        cache = AspenCache()
+        cache.set("search", ["T1"], ttl_seconds=10, tag="T*")
+        now[0] += 9
+        assert cache.get("search", tag="T*") == ["T1"]
+        now[0] += 2
+        assert cache.get("search", tag="T*") is None
+
+    def test_values_copied_outside_lock(self, monkeypatch):
+        """Copies are made without holding the lock, so large results do not block others."""
+        cache = AspenCache()
+        held: list[bool] = []
+
+        def copy_value(value: Any) -> Any:
+            held.append(cache._lock.locked())
+            return list(value)
+
+        monkeypatch.setattr("aspy21.cache._copy_value", copy_value)
+        cache.set("search", ["T1"], tag="T*")
+        assert cache.get("search", tag="T*") == ["T1"]
+        assert held == [False, False]
