@@ -336,3 +336,59 @@ def test_history_reader_without_limit_sends_one_query(mock_api):
 
     assert [len(frame) for frame in frames] == [40, 30]
     assert route.call_count == 1
+
+
+ALICE = httpx.BasicAuth("alice", "a")
+BOB = httpx.BasicAuth("bob", "b")
+
+
+@pytest.mark.parametrize(
+    ("rows", "limits"),
+    [
+        pytest.param({"A": 30, "B": 30, "C": 30, "D": 30}, [40, 72], id="rounds"),
+        pytest.param({"A": 100, "B": 100, "C": 100}, [30, 10, 10], id="one-per-query"),
+    ],
+)
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.AVG])
+def test_re_reads_keep_the_starting_auth(mock_api, rows, limits, read_type):
+    """Every query of one read, re-reads included, goes out with the auth it started with."""
+    tags = list(rows)
+    history = history_server(rows)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        http.auth = BOB  # another thread changes the client's auth during the read
+        if read_type == ReaderType.RAW:
+            return history(request)
+        # Aggregates: answer with the history rows renamed to the avg column
+        body = request.content.decode()
+        sql = body[body.index("<![CDATA[") :]
+        tags_asked = re.findall(r"name = '([^']+)'", sql)
+        limit = int(re.search(r' m="(\d+)"', body).group(1))  # type: ignore[union-attr]
+        records = [
+            {"ts": f"2025-01-01T{i // 60:02d}:{i % 60:02d}:00Z", "name": tag, "avg": float(i)}
+            for tag in tags_asked
+            for i in range(rows[tag])
+        ]
+        return httpx.Response(200, json=records[:limit])
+
+    route = mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=respond)
+    with (
+        httpx.Client(auth=ALICE) as http,
+        AspenClient(BASE_URL, datasource="IP21", http_client=http) as client,
+    ):
+        df = client.read(
+            tags,
+            start="2025-01-01 00:00:00",
+            end="2025-01-01 12:00:00",
+            interval=60 if read_type == ReaderType.AVG else None,
+            read_type=read_type,
+            limit=10,
+            output=OutputFormat.DATAFRAME,
+        )
+
+    assert counts(df, tags) == dict.fromkeys(tags, 10)
+    assert limits_sent(route) == limits
+    alice = httpx.Request("GET", BASE_URL)
+    ALICE.auth_flow(alice).__next__()
+    for call in route.calls:
+        assert call.request.headers["Authorization"] == alice.headers["Authorization"]
