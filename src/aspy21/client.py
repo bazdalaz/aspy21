@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import numbers
 import os
 import secrets
@@ -44,21 +45,39 @@ _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
 _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG)
 
 
-def _is_integer(value: object) -> bool:
-    """Whether value is an integer (numpy integers included), not a bool."""
-    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+def _whole_number(value: object) -> int | None:
+    """Return value as an int if it is a whole number, else None.
+
+    Integers (numpy integers included) and finite whole-number floats (numpy floats
+    included, e.g. 600.0 from timedelta.total_seconds()) are accepted; bools are not.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        if math.isfinite(number) and number.is_integer():
+            return int(number)
+    return None
 
 
-def _check_interval(interval: object) -> None:
-    """Raise ValueError unless interval is None or a positive integer."""
-    if interval is not None and (not _is_integer(interval) or interval <= 0):  # type: ignore[operator]
-        raise ValueError(f"interval must be a positive integer (seconds), got {interval!r}")
+def _coerce_interval(interval: object) -> int | None:
+    """Return interval as an int; raise ValueError unless it is None or a positive whole number."""
+    if interval is None:
+        return None
+    number = _whole_number(interval)
+    if number is None or number <= 0:
+        raise ValueError(f"interval must be a positive whole number (seconds), got {interval!r}")
+    return number
 
 
-def _check_limit(limit: object) -> None:
-    """Raise ValueError unless limit is a positive integer."""
-    if not _is_integer(limit) or limit < 1:  # type: ignore[operator]
-        raise ValueError(f"limit must be an integer of at least 1, got {limit!r}")
+def _coerce_limit(limit: object) -> int:
+    """Return limit as an int; raise ValueError unless it is a whole number of at least 1."""
+    number = _whole_number(limit)
+    if number is None or number < 1:
+        raise ValueError(f"limit must be a whole number of at least 1, got {limit!r}")
+    return number
 
 
 @functools.cache
@@ -712,21 +731,21 @@ class AspenClient:
         interval: int | None,
         limit: int,
         read_type: ReaderType,
-    ) -> tuple[ReaderType, str | None, str | None]:
+    ) -> tuple[ReaderType, str | None, str | None, int | None, int]:
         """Check read arguments and resolve the read type and server-time range.
 
         Runs before the cache lookup and any request, so invalid calls never reach the
         cache or IP.21.
 
         Returns:
-            The effective read type and start/end as ISO server-local times (end is the
-            current time when only start is given)
+            The effective read type, start/end as ISO server-local times (end is the
+            current time when only start is given), and interval and limit as ints
 
         Raises:
             ValueError: If an argument is invalid (see read())
         """
-        _check_interval(interval)
-        _check_limit(limit)
+        interval = _coerce_interval(interval)
+        limit = _coerce_limit(limit)
 
         if read_type == ReaderType.SNAPSHOT and (start is not None or end is not None):
             raise ValueError("SNAPSHOT reads current values; omit start and end")
@@ -736,7 +755,7 @@ class AspenClient:
         if start is None:
             if read_type != ReaderType.SNAPSHOT:
                 logger.info("No start/end provided; defaulting to SNAPSHOT read")
-            return ReaderType.SNAPSHOT, None, None
+            return ReaderType.SNAPSHOT, None, None, interval, limit
 
         # IP.21 interprets query times as server local time
         start_ts = to_server_time(start, self.server_timezone)
@@ -757,7 +776,7 @@ class AspenClient:
                 "Aggregate reads without interval need end at least 1 second after start"
             )
 
-        return read_type, start_ts.isoformat(), end_ts.isoformat()
+        return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 
     @overload
     def read(
@@ -828,8 +847,8 @@ class AspenClient:
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
                 for AVG, MIN, MAX and RNG, the length of each aggregate period (without it,
                 one value covers start to end). IP.21 stamps each aggregate at the end of
-                its period. A positive whole number when given. Leave it unset for RAW and
-                SNAPSHOT reads.
+                its period. A positive whole number when given (600.0 is read as 600).
+                Leave it unset for RAW and SNAPSHOT reads.
             read_type: Type of data retrieval (default: INT)
                 - RAW: Values as stored in the historian
                 - INT: Interpolated values
@@ -844,7 +863,7 @@ class AspenClient:
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
                 read. For several tags, tags cut short by the shared query are read again
-                one at a time. Must be at least 1.
+                one at a time. A whole number of at least 1 (100.0 is read as 100).
             output: Output format (default: JSON)
                 - JSON: Return as list of dictionaries
                 - DATAFRAME: Return as pandas DataFrame
@@ -873,8 +892,8 @@ class AspenClient:
                 include or output is not a value of its enum (plain strings such as "RAW"
                 are accepted); if end is given without start, or start or end with
                 read_type=SNAPSHOT; if end is before start, or an aggregate read without
-                interval covers less than 1 second; if interval is not a positive integer
-                or limit is not an integer of at least 1
+                interval covers less than 1 second; if interval is not a positive whole
+                number or limit is not a whole number of at least 1
             AspenSqlError: If IP.21 rejects the query (an AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
@@ -921,17 +940,19 @@ class AspenClient:
         # Convert output enum to boolean for internal use
         as_df = output == OutputFormat.DATAFRAME
 
-        effective_read_type, start, end = self._resolve_read_args(
+        effective_read_type, start, end, interval, limit = self._resolve_read_args(
             start=start, end=end, interval=interval, limit=limit, read_type=read_type
         )
 
         logger.debug(f"Tags: {tags}")
         logger.debug(f"Reader type: {effective_read_type.value}, Interval: {interval}")
 
-        # Check cache before making API call (only for historical data)
-        if self._cache and self._is_historical_data(end):
-            cache_operation = self._determine_cache_operation(effective_read_type, start, end)
-            cache_key_params = self._read_cache_key_params(
+        # Check cache before making API call (only for historical data). The key params
+        # are built once, here, and used for the lookup and the store: the identity
+        # (auth, base_url, datasource, server_timezone) can change from another thread
+        # while the read runs.
+        def build_cache_key_params() -> dict:
+            return self._read_cache_key_params(
                 tags=tags,
                 start=start,
                 end=end,
@@ -942,6 +963,12 @@ class AspenClient:
                 limit=limit,
                 as_df=as_df,
             )
+
+        cache_key_params: dict | None = None
+        cache_operation = ""
+        if self._cache and self._is_historical_data(end):
+            cache_operation = self._determine_cache_operation(effective_read_type, start, end)
+            cache_key_params = build_cache_key_params()
             cached_result = self._cache.get(cache_operation, **cache_key_params)
             if cached_result is not None:
                 logger.debug(f"Cache hit for {cache_operation}")
@@ -986,21 +1013,17 @@ class AspenClient:
         # Cache the result if enabled
         # Only cache historical data with long TTL to avoid caching current values.
         # Empty results are not cached: they may be transient (e.g. data not yet archived).
-        if self._cache and self._is_historical_data(end) and len(result) > 0:
-            cache_operation = self._determine_cache_operation(effective_read_type, start, end)
-            cache_key_params = self._read_cache_key_params(
-                tags=tags,
-                start=start,
-                end=end,
-                interval=interval,
-                read_type=effective_read_type,
-                include_status=include_status,
-                with_description=with_description,
-                limit=limit,
-                as_df=as_df,
-            )
-            self._cache.set(cache_operation, result, **cache_key_params)
-            logger.debug(f"Cached result for {cache_operation}")
+        if self._cache and cache_key_params is not None and len(result) > 0:
+            # Not cached if the identity changed during the read: the request may have
+            # been sent with either one
+            if build_cache_key_params() != cache_key_params:
+                logger.debug(
+                    f"Not caching {cache_operation} result: client identity or settings "
+                    "changed during the read"
+                )
+            else:
+                self._cache.set(cache_operation, result, **cache_key_params)
+                logger.debug(f"Cached result for {cache_operation}")
 
         return result
 
@@ -1266,7 +1289,7 @@ class AspenClient:
         Raises:
             ValueError: If datasource is not configured; if read_type, include or output is
                 not a value of its enum (plain strings such as "DESCRIPTION" are accepted);
-                if limit is not an integer of at least 1; if end is given without start; in
+                if limit is not a whole number of at least 1; if end is given without start; in
                 hybrid mode, for the invalid read arguments listed in read(). Raised before
                 any request
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
@@ -1314,13 +1337,13 @@ class AspenClient:
                 "AspenClient(base_url=..., datasource='your_datasource')"
             )
 
-        _check_limit(limit)
+        limit = _coerce_limit(limit)
         if start is None:
             if end is not None:
                 raise ValueError("end requires start; give start to read data for the tags")
         else:
             # Hybrid mode: check the read arguments before searching
-            self._resolve_read_args(
+            _, _, _, interval, limit = self._resolve_read_args(
                 start=start, end=end, interval=interval, limit=limit, read_type=read_type
             )
 
@@ -1332,9 +1355,10 @@ class AspenClient:
             f"hybrid_mode={start is not None}"
         )
 
-        # Try cache for search-only mode (hybrid mode caching is handled by read())
-        if self._cache and start is None:
-            cache_key_params = {
+        # Try cache for search-only mode (hybrid mode caching is handled by read()). The
+        # key params are built once and used for the lookup and the store (see read())
+        def build_cache_key_params() -> dict:
+            return {
                 "tag": tag,
                 "description": description,
                 "need_descriptions": need_descriptions,
@@ -1342,6 +1366,10 @@ class AspenClient:
                 "limit": limit,
                 **self._client_cache_identity(),
             }
+
+        cache_key_params: dict | None = None
+        if self._cache and start is None:
+            cache_key_params = build_cache_key_params()
             cached_result = self._cache.get("search", **cache_key_params)
             if cached_result is not None:
                 logger.debug("Cache hit for search")
@@ -1453,17 +1481,15 @@ class AspenClient:
         if start is None:
             # Cache search results (metadata doesn't change often). Empty results are not
             # cached: the tags may be created shortly
-            if self._cache and search_results:
-                cache_key_params = {
-                    "tag": tag,
-                    "description": description,
-                    "need_descriptions": need_descriptions,
-                    "case_sensitive": case_sensitive,
-                    "limit": limit,
-                    **self._client_cache_identity(),
-                }
-                self._cache.set("search", search_results, **cache_key_params)
-                logger.debug("Cached search results")
+            if self._cache and cache_key_params is not None and search_results:
+                if build_cache_key_params() != cache_key_params:
+                    logger.debug(
+                        "Not caching search results: client identity or settings changed "
+                        "during the search"
+                    )
+                else:
+                    self._cache.set("search", search_results, **cache_key_params)
+                    logger.debug("Cached search results")
 
             return search_results
 
