@@ -1,0 +1,435 @@
+"""Tests for aggregate reads: row limits, empty responses and the period across DST.
+
+The mock server behaves like IP.21 does for history queries in production: the m="..."
+row limit applies to the whole result, and rows come back grouped by tag in query order.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import xml.etree.ElementTree as ET
+from typing import ClassVar
+
+import httpx
+import pandas as pd
+import pytest
+
+from aspy21 import AspenClient, AspenSqlError, OutputFormat, ReaderType
+from aspy21.query_builder import SqlAggregatesQueryBuilder
+from aspy21.readers import AggregatesReader
+
+BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
+SQL_URL = f"{BASE_URL}/SQL"
+
+
+def original_format(rows: list[dict]) -> dict:
+    """Rows in the response="Original" format: column definitions and field lists."""
+    cols = [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}]
+    fields = [
+        {"fld": [{"i": 0, "v": r["ts"]}, {"i": 1, "v": r["name"]}, {"i": 2, "v": r["avg"]}]}
+        for r in rows
+    ]
+    return {"data": [{"cols": cols, "rows": fields}]}
+
+
+def aggregates_server(
+    rows_per_tag: dict[str, int],
+    limits: list[int | None] | None = None,
+    nulls_per_tag: dict[str, int] | None = None,
+):
+    """Return a side effect answering aggregates queries like IP.21 (response format sent).
+
+    limits records the m="..." of each request (None when left out); the first
+    nulls_per_tag[tag] records of a tag have no value, as IP.21 returns periods without data.
+    """
+    nulls = nulls_per_tag or {}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        root = ET.fromstring(request.content.decode())
+        m = root.get("m")
+        limit = int(m) if m else 0
+        if limits is not None:
+            limits.append(int(m) if m else None)
+        tags = re.findall(r"name = '([^']+)'", root.text or "")
+        rows = [
+            {
+                "ts": f"2025-01-01T{i // 60:02d}:{i % 60:02d}:00Z",
+                "name": tag,
+                "avg": None if i < nulls.get(tag, 0) else float(i),
+            }
+            for tag in tags
+            for i in range(rows_per_tag.get(tag, 0))
+        ]
+        rows = rows[:limit] if limit else rows
+        if root.get("response") == "Original":
+            return httpx.Response(200, json=original_format(rows))
+        return httpx.Response(200, json=rows)
+
+    return respond
+
+
+def read_avg(
+    mock_api,
+    rows_per_tag: dict[str, int],
+    tags: list[str],
+    limit: int,
+    limits=None,
+    nulls_per_tag: dict[str, int] | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """Read AVG data; return the DataFrame and the number of requests sent."""
+    server = aggregates_server(rows_per_tag, limits, nulls_per_tag)
+    route = mock_api.post(SQL_URL).mock(side_effect=server)
+    with AspenClient(BASE_URL, datasource="IP21") as client:
+        df = client.read(
+            tags,
+            start="2025-01-01 00:00:00",
+            end="2025-01-01 12:00:00",
+            interval=60,
+            read_type=ReaderType.AVG,
+            limit=limit,
+            output=OutputFormat.DATAFRAME,
+        )
+    return df, route.call_count
+
+
+def counts(df: pd.DataFrame, tags: list[str]) -> dict[str, int]:
+    return {tag: len(df[tag].dropna()) if tag in df.columns else 0 for tag in tags}
+
+
+class TestRowLimit:
+    def test_limit_is_sent_for_all_tags(self, mock_api):
+        limits: list[int | None] = []
+        read_avg(mock_api, {"A": 5, "B": 5, "C": 5}, ["A", "B", "C"], limit=10, limits=limits)
+
+        assert limits == [30]  # 10 rows per tag, shared by the UNION ALL
+
+    @pytest.mark.parametrize(
+        "tags", [["FAST", "SLOW"], ["SLOW", "FAST"]], ids=["dense-first", "dense-last"]
+    )
+    def test_every_tag_gets_its_limit(self, mock_api, tags):
+        limits: list[int | None] = []
+        df, calls = read_avg(mock_api, {"FAST": 120, "SLOW": 15}, tags, limit=10, limits=limits)
+
+        assert counts(df, tags) == dict.fromkeys(tags, 10)
+        assert list(df.columns) == tags
+        # The batch filled up; the one tag left short is read again on its own
+        assert calls == 2
+        assert limits == [20, 10]
+
+    def test_every_tag_gets_its_limit_in_original_format(self, mock_api, monkeypatch):
+        """The fallback response format detects a capped result too."""
+        monkeypatch.setattr(SqlAggregatesQueryBuilder, "RESPONSE_FORMAT", "Original")
+        tags = ["FAST", "SLOW"]
+
+        df, calls = read_avg(mock_api, {"FAST": 120, "SLOW": 15}, tags, limit=10)
+
+        assert counts(df, tags) == dict.fromkeys(tags, 10)
+        assert calls == 2
+
+    def test_one_request_when_limit_not_reached(self, mock_api):
+        df, calls = read_avg(mock_api, {"A": 5, "B": 7}, ["A", "B"], limit=10)
+
+        assert counts(df, ["A", "B"]) == {"A": 5, "B": 7}
+        assert calls == 1
+
+    def test_warning_when_tag_reaches_limit(self, mock_api, caplog):
+        """Previously the parser cut the rows without a warning."""
+        with caplog.at_level(logging.WARNING):
+            df, _ = read_avg(mock_api, {"A": 40, "B": 3}, ["A", "B"], limit=10)
+
+        assert counts(df, ["A", "B"]) == {"A": 10, "B": 3}
+        assert (
+            "A: returned 10 rows, the row limit; values after 2025-01-01 00:09:00 may be missing"
+            in caplog.text
+        )
+        assert "B: returned" not in caplog.text
+
+    def test_no_missing_data_warning_for_tags_read_again(self, mock_api, caplog):
+        with caplog.at_level(logging.WARNING):
+            read_avg(mock_api, {"A": 40, "B": 30}, ["A", "B"], limit=10)
+
+        assert "No data in SQL aggregates response" not in caplog.text
+
+    def test_zero_limit_leaves_m_out(self, mock_api):
+        """No limit: m is left out, as before (what m="0" does is not verified).
+
+        read() rejects limit=0, so the reader is called directly.
+        """
+        limits: list[int | None] = []
+        route = mock_api.post(SQL_URL).mock(
+            side_effect=aggregates_server({"A": 40, "B": 30}, limits)
+        )
+        with httpx.Client() as http:
+            reader = AggregatesReader(BASE_URL, "IP21", http)
+            frames, _ = reader.read(
+                ["A", "B"],
+                start="2025-01-01 00:00:00",
+                end="2025-01-01 12:00:00",
+                interval=60,
+                read_type=ReaderType.AVG,
+                include_status=False,
+                max_rows=0,
+                with_description=False,
+            )
+
+        assert [len(frame) for frame in frames] == [40, 30]
+        assert limits == [None]
+        assert route.call_count == 1
+
+    def test_null_values_at_the_limit_one_tag(self, mock_api, caplog):
+        """A tag that reached the limit warns even if some periods had no value."""
+        with caplog.at_level(logging.WARNING):
+            df, calls = read_avg(mock_api, {"A": 40}, ["A"], limit=10, nulls_per_tag={"A": 3})
+
+        assert counts(df, ["A"]) == {"A": 7}  # 10 records, 3 without a value
+        assert calls == 1
+        assert "A: returned 10 rows, the row limit; values after 2025-01-01 00:09:00" in (
+            caplog.text
+        )
+
+    def test_null_values_at_the_limit_several_tags(self, mock_api, caplog):
+        """A tag with null values that reached the limit in the batch is not read again."""
+        limits: list[int | None] = []
+        with caplog.at_level(logging.WARNING):
+            df, calls = read_avg(
+                mock_api,
+                {"A": 40, "B": 15},
+                ["A", "B"],
+                limit=10,
+                limits=limits,
+                nulls_per_tag={"A": 3},
+            )
+
+        assert counts(df, ["A", "B"]) == {"A": 7, "B": 10}
+        assert limits == [20, 10]  # only B is read again
+        assert calls == 2
+        assert "A: returned 10 rows, the row limit" in caplog.text
+        assert "B: returned 10 rows, the row limit" in caplog.text
+
+    def test_only_null_values_at_the_limit(self, mock_api, caplog):
+        with caplog.at_level(logging.WARNING):
+            df, _ = read_avg(mock_api, {"A": 40}, ["A"], limit=10, nulls_per_tag={"A": 40})
+
+        assert df.empty
+        assert "A: returned 10 rows, the row limit; values may be missing" in caplog.text
+
+
+class TestResponses:
+    def test_empty_body_returns_no_data(self, mock_api, caplog):
+        """Previously raised AspenSqlError; history and snapshot reads return no data."""
+        mock_api.post(SQL_URL).mock(
+            return_value=httpx.Response(200, content=b"", headers={"content-length": "0"})
+        )
+
+        with AspenClient(BASE_URL, datasource="IP21") as client, caplog.at_level(logging.WARNING):
+            result = client.read(
+                ["T1"],
+                start="2025-01-01 00:00:00",
+                end="2025-01-01 01:00:00",
+                read_type=ReaderType.AVG,
+            )
+
+        assert result == []
+        assert "empty response for aggregates" in caplog.text
+
+    def test_original_format_still_parsed(self, mock_api):
+        """The parser keeps reading the column/row format (fallback response format)."""
+        body = {
+            "data": [
+                {
+                    "cols": [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}],
+                    "rows": [
+                        {
+                            "fld": [
+                                {"i": 0, "v": "2025-01-01T01:00:00Z"},
+                                {"i": 1, "v": "T1"},
+                                {"i": 2, "v": 2.5},
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=body))
+
+        with AspenClient(BASE_URL, datasource="IP21") as client:
+            result = client.read(
+                ["T1"],
+                start="2025-01-01 00:00:00",
+                end="2025-01-01 01:00:00",
+                read_type=ReaderType.AVG,
+            )
+
+        assert result == [{"timestamp": "2025-01-01T01:00:00", "tag": "T1", "value": 2.5}]
+
+    def test_trailing_error_after_rows_raises(self, mock_api):
+        rows = [{"ts": "2025-01-01T01:00:00Z", "name": "T1", "avg": 1.0}] * 3
+        error = {"AtPD_ErrorCode": -1, "AtPD_ErrorString": "Query aborted"}
+        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[*rows, error]))
+
+        with (
+            AspenClient(BASE_URL, datasource="IP21") as client,
+            pytest.raises(AspenSqlError, match="Query aborted"),
+        ):
+            client.read(
+                ["T1"],
+                start="2025-01-01 00:00:00",
+                end="2025-01-01 01:00:00",
+                read_type=ReaderType.AVG,
+            )
+
+
+def build_xml(**kwargs) -> ET.Element:
+    args = {
+        "tags": ["T1", "T2"],
+        "start": "2025-01-01 00:00:00",
+        "end": "2025-01-02 00:00:00",
+        "datasource": "IP21",
+        "read_type": ReaderType.AVG,
+    }
+    args.update(kwargs)
+    return ET.fromstring(SqlAggregatesQueryBuilder().build(**args))
+
+
+class TestQueryBuilder:
+    def test_envelope_matches_history_queries(self):
+        root = build_xml(max_rows=500)
+
+        assert root.tag == "SQL"
+        assert root.get("ds") == "IP21"
+        assert root.get("m") == "500"
+        assert root.get("response") == "Record"
+        assert root.get("s") == "1"
+        assert (root.text or "").count("UNION ALL") == 1
+
+    def test_no_limit_leaves_m_out(self):
+        assert "m" not in build_xml(max_rows=0).attrib
+
+    def test_response_format_is_one_setting(self, monkeypatch):
+        """Switching to the "Original" format is a one-line change."""
+        monkeypatch.setattr(SqlAggregatesQueryBuilder, "RESPONSE_FORMAT", "Original")
+
+        assert build_xml().get("response") == "Original"
+
+    @pytest.mark.parametrize(
+        ("start", "end", "hours"),
+        [
+            pytest.param("2025-03-30 00:00:00", "2025-03-31 00:00:00", 23, id="spring-forward"),
+            pytest.param("2025-10-26 00:00:00", "2025-10-27 00:00:00", 25, id="fall-back"),
+            pytest.param("2025-06-01 00:00:00", "2025-06-02 00:00:00", 24, id="no-change"),
+        ],
+    )
+    def test_period_is_elapsed_time_with_server_timezone(self, start, end, hours):
+        root = build_xml(start=start, end=end, server_timezone="Europe/Berlin")
+
+        assert f"period = {hours * 3600 * 10}" in (root.text or "")
+
+    def test_period_is_wall_clock_without_server_timezone(self):
+        root = build_xml(start="2025-10-26 00:00:00", end="2025-10-27 00:00:00")
+
+        assert f"period = {24 * 3600 * 10}" in (root.text or "")
+
+    def test_interval_ignores_server_timezone(self):
+        root = build_xml(
+            start="2025-10-26 00:00:00",
+            end="2025-10-27 00:00:00",
+            interval=600,
+            server_timezone="Europe/Berlin",
+        )
+
+        assert "period = 6000" in (root.text or "")
+
+    def test_reader_passes_server_timezone(self, mock_api):
+        route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+
+        with AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as client:
+            client.read(
+                ["T1"],
+                start="2025-10-26 00:00:00",
+                end="2025-10-27 00:00:00",
+                read_type=ReaderType.AVG,
+            )
+
+        sql = ET.fromstring(route.calls[0].request.content.decode()).text or ""
+        assert f"period = {25 * 3600 * 10}" in sql
+
+
+class TestPeriodAcrossSpringGap:
+    """02:00-02:15 on the day clocks go forward does not exist: its elapsed time is 0."""
+
+    GAP: ClassVar[dict[str, str]] = {"start": "2026-03-29T02:00:00", "end": "2026-03-29T02:15:00"}
+
+    def test_read_raises_before_any_request(self, mock_api):
+        # No route: a request would fail as unmatched
+        with (
+            AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as client,
+            pytest.raises(ValueError, match="at least 1 second"),
+        ):
+            client.read(["T1"], **self.GAP, read_type=ReaderType.AVG)
+
+        assert not mock_api.calls
+
+    def test_read_with_interval_is_allowed(self, mock_api):
+        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+
+        with AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as client:
+            assert client.read(["T1"], **self.GAP, interval=60, read_type=ReaderType.AVG) == []
+
+    def test_read_without_timezone_uses_wall_clock(self, mock_api):
+        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+
+        with AspenClient(BASE_URL, datasource="IP21") as client:
+            assert client.read(["T1"], **self.GAP, read_type=ReaderType.AVG) == []
+
+    def test_builder_never_sends_period_zero(self):
+        with pytest.raises(ValueError, match="at least 1 second"):
+            build_xml(**self.GAP, server_timezone="Europe/Berlin")
+
+
+class TestPeriodAcrossFallBack:
+    """2025-10-26 in Europe/Berlin: 02:00-03:00 happens twice (+02:00, then +01:00)."""
+
+    START = "2025-10-26T00:00:00+02:00"
+
+    def period_sent(self, mock_api, end: str, server_timezone: str | None = "Europe/Berlin"):
+        """Read AVG without interval; return the period sent, in tenths of seconds."""
+        route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+        start = self.START if server_timezone else "2025-10-26T00:00:00"
+        with AspenClient(BASE_URL, datasource="IP21", server_timezone=server_timezone) as c:
+            c.read(["T1"], start=start, end=end, read_type=ReaderType.AVG)
+        sql = ET.fromstring(route.calls[-1].request.content.decode()).text or ""
+        return int(re.search(r"period = (\d+)", sql).group(1))  # type: ignore[union-attr]
+
+    def test_aware_end_in_first_repeated_hour(self, mock_api):
+        """Previously 3.5 h: the offset was dropped and 02:30 taken as standard time."""
+        assert self.period_sent(mock_api, "2025-10-26T02:30:00+02:00") == 25 * 3600
+
+    def test_aware_end_in_second_repeated_hour(self, mock_api):
+        assert self.period_sent(mock_api, "2025-10-26T02:30:00+01:00") == 35 * 3600
+
+    def test_aware_end_in_another_zone(self, mock_api):
+        # 00:30 UTC is 02:30 +02:00
+        assert self.period_sent(mock_api, "2025-10-26T00:30:00+00:00") == 25 * 3600
+
+    def test_naive_end_in_repeated_hour_is_standard_time(self, mock_api):
+        """A naive time there is ambiguous; it is taken as standard time, as before."""
+        assert self.period_sent(mock_api, "2025-10-26T02:30:00") == 35 * 3600
+
+    def test_without_server_timezone_wall_clock(self, mock_api):
+        assert self.period_sent(mock_api, "2025-10-26T02:30:00", server_timezone=None) == (
+            25 * 3600
+        )
+
+    def test_both_repeated_hours_cached_apart(self, mock_api):
+        """Both ends are 02:30 server time, but the periods differ."""
+        rows = [{"ts": "2025-10-26T02:30:00Z", "name": "T1", "avg": 1.0}]
+        route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=rows))
+
+        with AspenClient(
+            BASE_URL, datasource="IP21", server_timezone="Europe/Berlin", cache=True
+        ) as client:
+            for end in ("2025-10-26T02:30:00+02:00", "2025-10-26T02:30:00+01:00"):
+                client.read(["T1"], start=self.START, end=end, read_type=ReaderType.AVG)
+
+        assert route.call_count == 2

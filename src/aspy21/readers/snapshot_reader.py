@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from ..errors import AspenSqlError, raise_for_sql_error
+from ..errors import is_no_data_result, sql_response_json
 from ..query_builder import SqlSnapshotQueryBuilder
 from ..utils import server_now
 from .base_reader import BaseReader
@@ -104,18 +104,14 @@ class SnapshotReader(BaseReader):
         # Server local time, matching the timestamps of history reads
         snapshot_time = server_now(self.server_timezone)
 
+        sql_response = sql_response_json(response)
         # IP.21 returns an empty body when none of the requested tags exist
-        if not response.content or response.headers.get("content-length") == "0":
+        if sql_response is None:
             logger.warning("Snapshot SQL endpoint returned empty response (unknown tags?)")
             return [], {}
-
-        try:
-            sql_response = response.json()
-        except ValueError as e:
-            message = f"Snapshot SQL endpoint returned non-JSON response: {response.text[:200]!r}"
-            raise AspenSqlError(message) from e
-
-        raise_for_sql_error(sql_response)
+        if is_no_data_result(sql_response):
+            logger.warning("No data in snapshot SQL response (result reported no rows)")
+            return [], {}
 
         snapshot_frame, snapshot_descriptions = self.parser.parse(
             sql_response,
