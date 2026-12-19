@@ -238,7 +238,7 @@ def test_history_non_list_response_raises(mock_api, client, body):
 
 
 def test_snapshot_non_list_response_raises(mock_api, client):
-    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json={"data": []}))
+    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json={"data": {"x": 1}}))
 
     with pytest.raises(AspenSqlError, match="Unexpected snapshot SQL response"):
         client.read(["T1"])
@@ -316,6 +316,7 @@ class TestDescriptionSearchResponses:
 
 
 NO_DATA_RESULTS = [
+    pytest.param({"data": []}, id="empty-data"),
     pytest.param({"data": {"result": {"er": 0, "ec": 0, "es": ""}}}, id="data-dict"),
     pytest.param({"data": [{"result": {"er": 0}}]}, id="data-list"),
     pytest.param({"result": {"er": 0}}, id="top-level"),

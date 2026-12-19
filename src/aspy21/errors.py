@@ -72,16 +72,19 @@ def raise_for_sql_error(payload: object) -> None:
 
 
 def is_no_data_result(payload: object) -> bool:
-    """Return True for a response whose result object reports success and no rows.
+    """Return True for a response that reports success and no rows.
 
-    E.g. {"data": {"result": {"er": 0}}}, the shape the Browse endpoint uses for "no
-    results": {"result": {"er": 0}} at the top level or in "data" (a dict, or a list of
-    them), without rows. Call it after raise_for_sql_error.
+    That is {"data": []}, or a result object reporting no error without rows, e.g.
+    {"data": {"result": {"er": 0}}}, the shape the Browse endpoint uses for "no results":
+    {"result": {"er": 0}} at the top level or in "data" (a dict, or a list of them). Call
+    it after raise_for_sql_error.
     """
     if not isinstance(payload, dict):
         return False
-    candidates: list[object] = [payload]
     data = payload.get("data")
+    if isinstance(data, list) and not data:
+        return True
+    candidates: list[object] = [payload]
     if isinstance(data, dict):
         candidates.append(data)
     elif isinstance(data, list):
