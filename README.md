@@ -775,7 +775,10 @@ Type checkers and editors infer the exact type:
   defaults to 100,000) and no longer caps the tags read: pass `max_tags` for that (default:
   up to 10,000 tags)
 - For a pattern without wildcards, tags whose name equals the pattern come first, so
-  `search("FIC101", limit=1)` returns `FIC101` when it exists
+  `search("FIC101", limit=1)` returns `FIC101` when it exists. Such a search asks the
+  server for at least 10,000 tags even when `limit` is small, and the server cuts its
+  answer at the larger of 10,000 and `limit` (or `max_tags`) before the exact match is
+  moved first: with more matches than that, the exact tag can be missing
 - The substring rule holds in hybrid mode too: `search("FIC101", start=...)` reads every
   tag containing `FIC101`. To read one known tag, use `read()`, or pass `max_tags=1` (the
   exact match comes first)
