@@ -137,6 +137,59 @@ class TestColumnConversion:
         assert out["TXT0"].tolist() == ["RUN"]
         assert elapsed < 1.0
 
+    def test_many_one_tag_frames_are_fast(self):
+        """2000 one-tag frames (history and aggregate reads): no scan per tag."""
+        tags = [f"TAG{i}.PV" for i in range(2000)]
+        frames = [self.frame(**{tag: [f"  {i}.5", "  1", ""]}) for i, tag in enumerate(tags)]
+        frames += [self.frame(**{f"TXT{i}": [" RUN ", " HOLD "]}) for i in range(100)]
+        all_tags = [*tags, *(f"TXT{i}" for i in range(100))]
+
+        started = time.perf_counter()
+        out = numeric_tag_values(frames, all_tags)
+        elapsed = time.perf_counter() - started
+
+        assert out[1999]["TAG1999.PV"].tolist()[:2] == [1999.5, 1.0]
+        assert out[-1]["TXT99"].tolist() == ["RUN", "HOLD"]
+        assert elapsed < 1.0
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "1234567890123456",  # 16 digits
+            "12345678901234567890",  # a batch ID
+            "-1234567890.123456",
+            "0.0001234567890123456",
+            "1000000000000000000001",
+        ],
+    )
+    def test_more_than_15_significant_digits_keeps_tag_text(self, value):
+        (out,) = numeric_tag_values([self.frame(A=["  12", f"  {value} "])], ["A"])
+
+        assert out["A"].tolist() == ["12", value]
+
+    @pytest.mark.parametrize(
+        ("value", "number"),
+        [
+            ("123456789012345", 123456789012345.0),  # 15 digits
+            ("-12345678.9012345", -12345678.9012345),
+            ("0.000123456789012345", 0.000123456789012345),  # leading zeros don't count
+            ("12.500000000000000000", 12.5),  # trailing zeros of a fraction don't count
+            ("100000000000000", 1e14),
+        ],
+    )
+    def test_up_to_15_significant_digits_converts(self, value, number):
+        (out,) = numeric_tag_values([self.frame(A=["  12", f"  {value} "])], ["A"])
+
+        assert out["A"].tolist() == [12.0, number]
+
+    def test_long_digit_code_tag_keeps_every_digit(self, caplog):
+        """Batch IDs: all values too long, so the tag is text and nothing warns."""
+        ids = ["  20261220000000000123 ", "  20261220000000000124 "]
+        (out,) = numeric_tag_values([self.frame(A=ids)], ["A"])
+
+        assert out["A"].tolist() == ["20261220000000000123", "20261220000000000124"]
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
     def test_only_empty_values_give_float_nan(self):
         (out,) = numeric_tag_values([self.frame(A=["", None])], ["A"])
 

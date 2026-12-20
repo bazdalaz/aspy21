@@ -294,9 +294,10 @@ df = client.read(
   values `NaN` in a DataFrame and no JSON record. Any other tag, such as a phase tag,
   gets its values as stripped `str` (`""` kept)
 - A plain decimal is an optional sign and digits with an optional fraction (`52.8`, `-3`,
-  `.5`). An exponent (`1E5`), `inf`, a thousands separator or a leading zero before
-  another digit (`007`) keeps the tag as text, so codes made of digits are not turned
-  into numbers. When at least 90% of a text tag's values were plain decimals, a warning
+  `.5`), with at most 15 significant digits, which a float holds exactly. An exponent
+  (`1E5`), `inf`, a thousands separator, a leading zero before another digit (`007`) or
+  more significant digits (a 20-digit batch ID) keeps the tag as text, so codes made of
+  digits keep every digit. When at least 90% of a text tag's values were plain decimals, a warning
   names the tag and a value that was not
 - Values the server sends as JSON numbers keep their type, and status and description
   values are never converted
