@@ -1674,16 +1674,16 @@ def test_search_max_tags_accepts_whole_number_float(mock_api):
 
 
 @pytest.mark.parametrize(
-    ("pattern", "sent"), [("TI118.P?", "TI118.P*"), ("T?118.PV", "T*118.PV")]
+    ("pattern", "sent"), [("FIC101.P?", "FIC101.P*"), ("F?C101.PV", "F*C101.PV")]
 )
 def test_search_browse_question_mark_is_one_character(mock_api, pattern, sent):
     """Browse gets * in place of ?; the client keeps only names of the right length."""
     route = mock_api.get(f"{BASE_URL}/Browse").mock(
-        return_value=_browse_response("TI118.PV", "TI118.PVX", "TI118.P", "XTI118.PV")
+        return_value=_browse_response("FIC101.PV", "FIC101.PVX", "FIC101.P", "XFIC101.PV")
     )
 
     with _search_client() as c:
-        assert c.search(pattern) == ["TI118.PV"]
+        assert c.search(pattern) == ["FIC101.PV"]
 
     url = str(route.calls.last.request.url)
     assert f"tag={sent}&" in url
