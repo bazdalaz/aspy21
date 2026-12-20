@@ -177,7 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.0] - 2026-10-26
 
 First minor release. 0.1.x releases only add fixes; breaking changes go to 0.2.0 (see
-Versioning in CONTRIBUTING.md). Tested against a production IP.21 server: row limits, tag
+Versioning in CONTRIBUTING.md). Tested against a live IP.21 server: row limits, tag
 name case, time zones, retries, escaping and large reads.
 
 ### Changed (breaking)
@@ -270,7 +270,7 @@ the new `AspenError` base class.
 - `limit` was not applied per tag in RAW and INT reads of several tags. The server's row
   limit covers the whole result, which it returns grouped by tag, so once the first tag
   had more than `limit` values it filled the result and later tags came back with fewer
-  values or none (confirmed on a production server). Tags cut short are now read again
+  values or none (confirmed on a live IP.21 server). Tags cut short are now read again
   one at a time. Reads that stay below the limit still take a single query
 - A tag that returns `limit` rows now logs a warning, since its later values in the range
   were not read

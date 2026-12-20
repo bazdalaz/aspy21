@@ -16,7 +16,7 @@ from aspy21 import AspenClient, AspenSqlError, OutputFormat, ReaderType
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
 
-# Exact error payload returned by a production IP.21 server for invalid SQL
+# Exact error payload returned by a live IP.21 server for invalid SQL
 ATPD_ERROR = [
     {
         "AtPD_ErrorCode": -2147467259,
@@ -26,7 +26,7 @@ ATPD_ERROR = [
     }
 ]
 
-# Exact error payload returned by a production IP.21 server for invalid SQL (response="Original")
+# Exact error payload returned by a live IP.21 server for invalid SQL (response="Original")
 ORIGINAL_ERROR = {
     "data": [
         {

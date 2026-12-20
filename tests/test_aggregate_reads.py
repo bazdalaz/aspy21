@@ -1,6 +1,6 @@
 """Tests for aggregate reads: row limits, empty responses and the period across DST.
 
-The mock server behaves like IP.21 does for history queries in production: the m="..."
+The mock server behaves like IP.21 does for history queries on a live server: the m="..."
 row limit applies to the whole result, and rows come back grouped by tag in query order.
 """
 

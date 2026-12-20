@@ -1,6 +1,6 @@
 """Tests for the per-tag row limit of multi-tag history reads.
 
-The mock server behaves like IP.21 does in production: the m="..." row limit applies to
+The mock server behaves like IP.21 does on a live server: the m="..." row limit applies to
 the whole result, and rows come back grouped by tag in the order of the query's tag list.
 """
 
@@ -77,7 +77,7 @@ def counts(df: pd.DataFrame, tags: list[str]) -> dict[str, int]:
     ids=["dense-first", "dense-last"],
 )
 def test_every_tag_gets_its_limit(mock_api, tags):
-    """The production case: previously the first tag got 10 rows and the others none."""
+    """The real-world case: previously the first tag got 10 rows and the others none."""
     rows = {"FAST": 120, "MEDIUM": 60, "SLOW": 38}
 
     df, calls = read(mock_api, rows, tags, limit=10)
