@@ -843,9 +843,10 @@ Data retrieval modes:
 
 **Aggregates types** (AVG, MIN, MAX, RNG) query the `aggregates` table with the period automatically calculated in tenths of seconds:
 - **Without interval**: `period = (end - start) * 10` → returns 1 aggregate value for entire range.
-  With `server_timezone` set, `end - start` is the elapsed time, so a day on which clocks
-  change counts 23 or 25 hours. If `start` or `end` falls in the hour repeated or skipped
-  when clocks change, it is the wall-clock difference instead
+  `end - start` is the wall-clock difference in server local time, as IP.21 computes
+  aggregate periods, also on a day on which clocks change (a 25-hour day has a period of
+  24 hours). Timezone-aware `start` and `end` are converted to server time first. A
+  difference under 1 second raises `ValueError` before any request
 - **With interval**: `period = interval * 10` → returns multiple values (one per interval period)
 
 Example: A 24-hour period becomes `864000` tenths of seconds (24 × 60 × 60 × 10), while a 10-minute interval becomes `6000` (600 × 10).

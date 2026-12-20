@@ -15,6 +15,7 @@ from xml.sax.saxutils import quoteattr
 import pandas as pd
 
 from .models import ReaderType
+from .utils import to_server_time
 
 if TYPE_CHECKING:
     from datetime import tzinfo
@@ -423,14 +424,18 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             with_description: Include ip_description field in response
             include_status: Include status field in response (not supported for aggregates)
             max_rows: Maximum number of rows in the whole result (0 = no limit, m left out)
-            server_timezone: Server time zone; with it, a period without interval is the
-                elapsed time from start to end, also across a DST change (see
-                aggregate_period())
+            server_timezone: Server time zone, to convert aware start and end to naive
+                server time (this machine's zone when None) before both the time range
+                and the period are built; a period without interval is the wall-clock
+                difference from start to end, as IP.21 computes it (see wall_clock_period())
 
         Returns:
             XML query string for SQL endpoint
         """
         tags_list = [tags] if isinstance(tags, str) else tags
+        # Naive server time once, so the BETWEEN range and the period agree
+        start = to_server_time(start, server_timezone).isoformat()
+        end = to_server_time(end, server_timezone).isoformat()
 
         # Period in tenths of seconds: the interval (several values), or start to end
         # (one value)
@@ -439,9 +444,7 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             logger.debug(f"Using interval={interval}s, period={period_tenths} tenths of seconds")
         else:
             # read() checks this first; a period of 0 must never reach IP.21
-            period_seconds = int(
-                checked_aggregate_period(start, end, server_timezone).total_seconds()
-            )
+            period_seconds = int(wall_clock_period(start, end).total_seconds())
             period_tenths = period_seconds * 10
             logger.debug(f"Period from time range: {period_seconds}s = {period_tenths} tenths")
 
@@ -487,71 +490,20 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
         )
 
 
-def elapsed_time(start: str, end: str, server_timezone: str | tzinfo | None) -> pd.Timedelta:
-    """Return the time from start to end, given as server local wall-clock times.
-
-    With server_timezone, both are localized first, so a day on which clocks change has
-    23 or 25 hours. Times repeated when clocks go back are taken as standard time, and
-    skipped times are shifted forward, as for returned timestamps.
-    """
-    start_ts = _timestamp(start, server_timezone)
-    end_ts = _timestamp(end, server_timezone)
-    return end_ts - start_ts
-
-
-def aggregate_period(start: str, end: str, server_timezone: str | tzinfo | None) -> pd.Timedelta:
-    """Return the period of an aggregate read without interval, from start to end.
-
-    The query sends start and end as naive server local times. When both are unambiguous
-    in server_timezone, the period is the elapsed time between them, so a day on which
-    clocks change counts 23 or 25 hours. When either falls in the hour repeated when
-    clocks go back or skipped when they go forward, how IP.21 reads it is not known, so
-    the period is the wall-clock difference, as without server_timezone.
-    """
-    if server_timezone is not None and not any(
-        _unclear_local_time(value, server_timezone) for value in (start, end)
-    ):
-        return elapsed_time(start, end, server_timezone)
-    return _timestamp(end, None).tz_localize(None) - _timestamp(start, None).tz_localize(None)
-
-
-def checked_aggregate_period(
-    start: str, end: str, server_timezone: str | tzinfo | None
+def wall_clock_period(
+    start: str, end: str, server_timezone: str | tzinfo | None = None
 ) -> pd.Timedelta:
-    """Return aggregate_period(), checking that the range is at least 1 second long.
+    """Return the period of an aggregate read without interval: the wall-clock end - start.
 
-    Both the elapsed time and the period sent must be at least 1 second: 02:00-02:15 in
-    the hour skipped when clocks go forward is no time at all, and 01:59:59.5-02:00:00 on
-    the day clocks go back is an hour of elapsed time but a period of half a second.
+    IP.21 computes aggregate periods on server local wall-clock time, also on a day on
+    which clocks change (verified on a live server): a 25-hour day has a period of 24 h,
+    and 00:00-01:30 across the repeated hour 1.5 h. Aware values are converted to naive
+    server time first (to this machine's zone when server_timezone is None).
 
     Raises:
-        ValueError: If either is under 1 second
+        ValueError: If the period is under 1 second, so a period of 0 never reaches IP.21
     """
-    period = aggregate_period(start, end, server_timezone)
-    one_second = pd.Timedelta(seconds=1)
-    if period < one_second or elapsed_time(start, end, server_timezone) < one_second:
+    period = to_server_time(end, server_timezone) - to_server_time(start, server_timezone)
+    if period < pd.Timedelta(seconds=1):
         raise ValueError("Aggregate reads without interval need end at least 1 second after start")
     return period
-
-
-def _unclear_local_time(value: str, server_timezone: str | tzinfo) -> bool:
-    """Return True if a naive local time is repeated or skipped in server_timezone."""
-    ts = _timestamp(value, None)
-    if ts.tzinfo is not None:
-        ts = ts.tz_convert(server_timezone).tz_localize(None)
-    first = ts.tz_localize(server_timezone, ambiguous=True, nonexistent="NaT")
-    second = ts.tz_localize(server_timezone, ambiguous=False, nonexistent="NaT")
-    return bool(pd.isna(first) or first != second)
-
-
-def _timestamp(value: str, server_timezone: str | tzinfo | None) -> pd.Timestamp:
-    """Parse a server local time, localized to server_timezone when given."""
-    ts = pd.Timestamp(value)
-    if not isinstance(ts, pd.Timestamp):
-        # NaT: an invalid value rather than a wrong type, so ValueError
-        raise ValueError(f"Invalid timestamp: {value!r}")  # noqa: TRY004
-    if server_timezone is None:
-        return ts
-    if ts.tzinfo is not None:
-        return ts.tz_convert(server_timezone)
-    return ts.tz_localize(server_timezone, ambiguous=False, nonexistent="shift_forward")

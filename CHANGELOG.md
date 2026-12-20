@@ -155,16 +155,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   like RAW, INT and snapshot reads; it raised `AspenSqlError`. A description search does the
   same, and raises `AspenSqlError` for a response that is not JSON instead of a
   `JSONDecodeError`
-- An aggregate read without `interval` over a daylight saving change (a 23 or 25 hour day)
-  uses the elapsed time from `start` to `end` as its period when `server_timezone` is set;
-  it used the wall-clock difference. This applies when neither `start` nor `end`, as server
-  local time, falls in the hour repeated when clocks go back or skipped when they go
-  forward. If one does, the period is the wall-clock difference as before, since the query
-  sends naive local times and which occurrence IP.21 reads is not known; timezone-aware
-  times there are treated the same, as they give the same query. Both the elapsed time and
-  the period sent must be at least one second, so a range inside the skipped hour, or one
-  ending at the start of the repeated hour with less than a second on the clock, raises
-  `ValueError` instead of sending a period of 0
+- An aggregate read without `interval` uses the wall-clock difference from `start` to `end`
+  (in server local time) as its period, as IP.21 does, also on a day on which clocks change:
+  a 25-hour day has a period of 24 hours. Verified on a live server: the elapsed period
+  returned no rows. Timezone-aware times are converted to server time first. A wall-clock
+  difference under one second raises `ValueError` before any request instead of sending a
+  period of 0
 - An IP.21 error reported after partial results raises `AspenSqlError`; the partial results
   were returned and the error ignored. An error reported as
   `{"data": {"result": {"er": ..., "es": ...}}}` raises with its message
