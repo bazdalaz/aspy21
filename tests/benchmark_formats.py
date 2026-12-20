@@ -309,3 +309,48 @@ class TestDataVolumeScaling:
 
 if __name__ == "__main__":
     pytest.main([__file__, "--benchmark-only", "-v"])
+
+
+class TestPaddedTextValues:
+    """Benchmark reads whose values come back as padded text, as IP.21 sends them."""
+
+    @pytest.mark.parametrize("output", [OutputFormat.DATAFRAME, OutputFormat.JSON])
+    @pytest.mark.parametrize("num_points", [10_000, 100_000])
+    def test_benchmark_padded_text_values(self, benchmark, respx_mock, num_points, output):
+        """Benchmark: RAW read of padded text values (e.g. "    52.8"), 5 tags."""
+        num_tags = 5
+        per_tag = num_points // num_tags
+        data = [
+            {
+                "ts": f"2025-01-01T{(i // 3600) % 24:02d}:{(i % 3600) // 60:02d}:{i % 60:02d}Z",
+                "name": f"TAG{tag_num}",
+                "value": f"{25.0 + i * 0.001:12.3f}",
+            }
+            for tag_num in range(1, num_tags + 1)
+            for i in range(per_tag)
+        ]
+
+        respx_mock.post("https://aspen.local/ProcessData/SQL").mock(
+            return_value=httpx.Response(200, json=data)
+        )
+
+        client = AspenClient(
+            base_url="https://aspen.local/ProcessData",
+            datasource="IP21",
+            cache=False,
+        )
+
+        result = benchmark.pedantic(
+            client.read,
+            kwargs={
+                "tags": [f"TAG{i}" for i in range(1, num_tags + 1)],
+                "start": "2025-01-01 00:00:00",
+                "end": "2025-01-01 23:59:59",
+                "read_type": ReaderType.RAW,
+                "output": output,
+            },
+            rounds=5,
+        )
+
+        assert len(result) > 0
+        client.close()

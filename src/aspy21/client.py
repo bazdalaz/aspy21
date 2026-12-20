@@ -950,6 +950,13 @@ class AspenClient:
             Timestamps are naive server-local times, or timezone-aware when server_timezone
             is set.
 
+            Value types are decided per tag. IP.21 sends values as padded text (e.g.
+            "    52.8"): a tag whose non-empty values all parse as numbers gets float
+            values, empty strings counting as missing (NaN in a DataFrame, no JSON
+            record). Any other tag gets its values as stripped text ("" kept). Values the
+            server sends as JSON numbers keep their type. Status and description values
+            are returned unchanged.
+
             If output=DATAFRAME: pandas DataFrame indexed by time ("time"), sorted, with one
                 column per tag that returned data. Tags without a value at a timestamp are
                 NaN there. With include=STATUS or ALL, a "<tag>_status" column follows each
@@ -960,7 +967,8 @@ class AspenClient:
             If output=JSON: List of dictionaries, one per value, sorted by time:
                 - timestamp: ISO format timestamp string
                 - tag: Tag name
-                - value: Tag value (int, float or str)
+                - value: Tag value: float for numeric tags (int when the server sends
+                  an integer), stripped str for text tags
                 - description: Tag description (when include=DESCRIPTION or ALL)
                 - status: Status code (when include=STATUS or ALL)
             An empty DataFrame or list when no tag returned data.
@@ -1026,6 +1034,7 @@ class AspenClient:
     ) -> pd.DataFrame | list[dict]:
         """read(), with the auth snapshot of the calling search() (see _call_auth)."""
         from .readers import DataFormatter
+        from .readers.formatter import numeric_tag_values
 
         _reject_str_tags(tags)
         # Plain strings such as "RAW" are accepted; unknown values raise ValueError
@@ -1110,6 +1119,8 @@ class AspenClient:
             raise ValueError(f"No reader available for read_type={effective_read_type}")
 
         frames = [localize_server_index(frame, self.server_timezone) for frame in frames]
+        # Numeric tags as numbers, text tags as stripped text (the server pads values)
+        frames = numeric_tag_values(frames, tags)
 
         # Format output using formatter
         result = DataFormatter.format_output(
