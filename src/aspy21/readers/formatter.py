@@ -62,6 +62,10 @@ def _too_many_digits(text: pd.Series) -> np.ndarray:
     return digits.str.len().gt(_MAX_DIGITS).fillna(False).to_numpy(dtype=bool)
 
 
+# IP.21 sends a run of "?" (as many as the value's width) for a value it cannot format,
+# such as a bad or unavailable value: it is missing, not text
+_MISSING_MARKER = r"\?+"
+
 # Share of a tag's non-empty values that must parse before a text result is worth a warning
 _MOSTLY_NUMERIC = 0.9
 
@@ -120,10 +124,12 @@ def _parse_columns(columns: list[pd.Series]) -> list[_Parsed]:
     if long.any():
         plain[long] = ~_too_many_digits(text[long])
     present = text.ne("").fillna(False).to_numpy(dtype=bool) & ~plain
-    # "nan" (any case) is missing, as "" and nulls are; only values that are not plain
-    # decimals need the check
+    # "nan" (any case) and a run of "?" (IP.21's marker for a value it cannot format) are
+    # missing, as "" and nulls are; only values that are not plain decimals need the check
     if present.any():
-        present[present] = text[present].str.lower().ne("nan").to_numpy(dtype=bool)
+        candidates = text[present]
+        marker = candidates.str.lower().eq("nan") | candidates.str.fullmatch(_MISSING_MARKER)
+        present[present] = ~marker.fillna(False).to_numpy(dtype=bool)
     bad = present.copy()
     present |= plain
     present_sum = np.concatenate([[0], np.cumsum(present)])
@@ -177,7 +183,8 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
     """Return frames with numeric tags as numbers and text tags as stripped text.
 
     Decided per tag, over its value column in every frame that holds it. Values are
-    stripped; "", "nan" (any case) and nulls are missing. If every other value is a plain
+    stripped; "", "nan" (any case), a run of "?" ("????????", IP.21's marker for a value it
+    cannot format) and nulls are missing. If every other value is a plain
     decimal (optional sign, digits, optional fraction: no exponent, inf, thousands
     separator, or leading zero before another digit such as "007"; at most 15 significant
     digits, which float64 holds exactly), the column becomes float64 with missing values
@@ -416,22 +423,26 @@ class JsonFormatter(OutputFormatter):
                 for position, (idx, value) in enumerate(
                     zip(frame.index, frame[tag].tolist(), strict=True)
                 ):
-                    if not _is_present(value):
+                    # A missing value has no record, unless status is requested and the
+                    # point has one (often the bad-quality code): then value is None
+                    status = statuses[position] if statuses is not None else None
+                    present = _is_present(value)
+                    if not present and not _is_present(status):
                         continue
 
                     record: dict[str, object] = {
                         # idx is pandas Timestamp, which has isoformat method
                         "timestamp": idx.isoformat() if hasattr(idx, "isoformat") else str(idx),
                         "tag": tag,
-                        "value": _python_value(value),
+                        "value": _python_value(value) if present else None,
                     }
 
                     # Add optional fields based on configuration
                     if self.with_description:
                         record["description"] = tag_descriptions.get(tag, "")
 
-                    if statuses is not None and _is_present(statuses[position]):
-                        record["status"] = _python_value(statuses[position])
+                    if _is_present(status):
+                        record["status"] = _python_value(status)
 
                     key = (idx, occurrences[position], tag_position[tag])
                     keyed.append((key, record))

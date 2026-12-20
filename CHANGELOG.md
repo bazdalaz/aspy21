@@ -45,16 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Breaking: `read()` (and hybrid `search()`, which reads through it) returns numeric tags as
   numbers. Values used to be the server's padded strings (`"    52.8"`) in both DataFrame
-  and JSON output. Now values are stripped and `""`, `"nan"` (any case) and nulls are
-  missing; a tag whose other values are all plain decimals has `float` values (a
+  and JSON output. Now values are stripped and `""`, `"nan"` (any case), a run of `?`
+  (`"????????"`, which IP.21 sends for a value it cannot format, such as a bad or
+  unavailable value) and nulls are missing; a tag whose other values are all plain decimals has `float` values (a
   `float64` column), and any other tag, such as a phase tag, has its values as stripped
   `str`. A plain decimal is an optional sign and digits with an optional fraction, with
   at most 15 significant digits: an exponent (`1E5`), `inf`, a thousands separator, a
   leading zero before another digit (`007`) or more significant digits (a long batch ID)
   keeps the tag as text, so digit codes keep every digit. A text tag with at
   least 90% plain decimals logs a warning naming the tag and a value that was not. In a
-  numeric tag an empty string or `"nan"` now counts as missing: `NaN` in a DataFrame
-  and no JSON record (it used to give a record). In a text tag `""` keeps its record.
+  numeric tag an empty string, `"nan"` or a run of `?` now counts as missing: `NaN` in a
+  DataFrame and no JSON record (it used to give a record). With `include=STATUS` a missing
+  value that has a status keeps its point: a JSON record with `"value": None` and the
+  status, and the status next to `NaN` in a DataFrame. In a text tag `""`
+  and `"????"` keep their record as text.
   Applies to every read type; values the server sends as JSON numbers keep their type,
   status and description values are unchanged, and cached results hold the converted
   values
