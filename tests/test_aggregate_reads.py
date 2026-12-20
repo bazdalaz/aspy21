@@ -345,6 +345,10 @@ class TestQueryBuilder:
         assert "BETWEEN '26-Oct-25 00:00:00' AND '27-Oct-25 00:00:00'" in sql
         assert f"period = {24 * 3600 * 10}" in sql
 
+    # The machine zone comes from datetime.astimezone() with no argument, a method of the
+    # C datetime type that cannot be patched, so only the TZ variable and time.tzset (POSIX
+    # only) can change it.
+    @pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset is not available on Windows")
     def test_aware_times_without_server_timezone_use_this_machines_zone(self, monkeypatch):
         monkeypatch.setenv("TZ", "Europe/Berlin")
         time.tzset()
