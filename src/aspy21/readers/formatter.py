@@ -41,7 +41,26 @@ def _merge_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
 # A plain decimal: optional sign, digits with an optional fraction, or a bare fraction. No
 # exponent, inf/nan spelling or thousands separator, and no leading zero before another
 # digit ("007" is a code, not 7), so text tags made of digits are not turned into numbers.
+# It must also have at most _MAX_DIGITS significant digits (see _too_many_digits).
 _PLAIN_DECIMAL = r"[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)"
+
+# float64 holds 15 significant decimal digits exactly: a value with more (a long batch ID,
+# say) would be rounded, so it keeps its tag as text
+_MAX_DIGITS = 15
+
+
+def _too_many_digits(text: pd.Series) -> np.ndarray:
+    """Return which plain decimals have more than _MAX_DIGITS significant digits.
+
+    Significant digits run from the first non-zero digit to the last digit, without
+    trailing zeros of a fraction ("0.00120" has 2, "1200" has 4).
+    """
+    digits = text.str.lstrip("+-")
+    has_point = digits.str.contains(".", regex=False).fillna(False).astype(bool)
+    digits = digits.where(~has_point, digits.str.rstrip("0"))
+    digits = digits.str.replace(".", "", regex=False).str.lstrip("0")
+    return digits.str.len().gt(_MAX_DIGITS).fillna(False).to_numpy(dtype=bool)
+
 
 # Share of a tag's non-empty values that must parse before a text result is worth a warning
 _MOSTLY_NUMERIC = 0.9
@@ -96,6 +115,10 @@ def _parse_columns(columns: list[pd.Series]) -> list[_Parsed]:
         joined = pd.Series(np.concatenate([c.to_numpy(dtype=object) for c in columns]))
     text = joined.astype("string").str.strip()
     plain = text.str.fullmatch(_PLAIN_DECIMAL).fillna(False).to_numpy(dtype=bool)
+    # Only a value longer than _MAX_DIGITS characters can have more significant digits
+    long = plain & text.str.len().gt(_MAX_DIGITS).fillna(False).to_numpy(dtype=bool)
+    if long.any():
+        plain[long] = ~_too_many_digits(text[long])
     present = text.ne("").fillna(False).to_numpy(dtype=bool) & ~plain
     # "nan" (any case) is missing, as "" and nulls are; only values that are not plain
     # decimals need the check
@@ -156,8 +179,9 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
     Decided per tag, over its value column in every frame that holds it. Values are
     stripped; "", "nan" (any case) and nulls are missing. If every other value is a plain
     decimal (optional sign, digits, optional fraction: no exponent, inf, thousands
-    separator, or leading zero before another digit such as "007"), the column becomes
-    float64 with missing values NaN. Otherwise every string is stripped and the column
+    separator, or leading zero before another digit such as "007"; at most 15 significant
+    digits, which float64 holds exactly), the column becomes float64 with missing values
+    NaN. Otherwise every string is stripped and the column
     stays text; when at least 90% of the values parsed, a warning names the tag and a
     value that did not. Columns that already have a numeric dtype (the server sent JSON
     numbers) are left as they are. Status and description columns are never changed.
@@ -169,47 +193,51 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
     Returns:
         New frames (the given frames are not modified)
     """
-    # Parse every text tag column of a frame at once
-    parsed: dict[tuple[int, str], _Parsed] = {}
+    # Where each tag is, built once: history and aggregate reads have one frame per tag,
+    # so scanning every frame for every tag would be quadratic in the tag count
+    wanted = dict.fromkeys(tags)
+    holders: dict[str, list[int]] = {}
     for i, frame in enumerate(frames):
-        text_tags = [
-            tag
-            for tag in dict.fromkeys(tags)
-            if tag in frame.columns and not _is_number_column(cast(pd.Series, frame[tag]))
-        ]
-        if text_tags:
-            columns = [cast(pd.Series, frame[tag]) for tag in text_tags]
-            parsed.update(
-                ((i, tag), result)
-                for tag, result in zip(text_tags, _parse_columns(columns), strict=True)
-            )
+        for name in frame.columns:
+            if name in wanted:
+                holders.setdefault(name, []).append(i)
+
+    # Every text tag column of every frame, parsed in one pass
+    keys = [
+        (i, tag)
+        for tag, indexes in holders.items()
+        for i in indexes
+        if not _is_number_column(cast(pd.Series, frames[i][tag]))
+    ]
+    columns = [cast(pd.Series, frames[i][tag]) for i, tag in keys]
+    parsed = dict(zip(keys, _parse_columns(columns), strict=True)) if keys else {}
 
     # Converted columns per frame, assigned once per frame at the end: assigning them one
     # by one copies a wide snapshot frame once per tag
     updates: list[dict[str, pd.Series]] = [{} for _ in frames]
-    for tag in dict.fromkeys(tags):
-        holders = [i for i, frame in enumerate(frames) if tag in frame.columns]
-        mine = {i: parsed[(i, tag)] for i in holders if (i, tag) in parsed}
+    for tag, indexes in holders.items():
+        mine = {i: parsed[(i, tag)] for i in indexes if (i, tag) in parsed}
         if not mine:
-            continue  # numbers already, or no frame holds the tag
+            continue  # numbers already
 
         if all(p.parsed == p.present for p in mine.values()):
-            for i in holders:
+            for i in indexes:
                 column = mine[i].numbers() if i in mine else cast(pd.Series, frames[i][tag])
                 updates[i][tag] = column.astype("float64")
             continue
 
         for i, result in mine.items():
             updates[i][tag] = result.stripped()
-        numbers = [cast(pd.Series, frames[i][tag]) for i in holders if i not in mine]
+        numbers = [cast(pd.Series, frames[i][tag]) for i in indexes if i not in mine]
         already = sum(int(column.notna().sum()) for column in numbers)
         present = already + sum(p.present for p in mine.values())
         good = already + sum(p.parsed for p in mine.values())
         if good / present >= _MOSTLY_NUMERIC:
             example = next(p.example for p in mine.values() if p.example is not None)
             logger.warning(
-                f"{tag}: returned as text: {good} of {present} values are numbers, "
-                f"but {example!r} is not a plain decimal"
+                f"{tag}: returned as text: {good} of {present} values are numbers, but "
+                f"{example!r} is not a plain decimal of at most {_MAX_DIGITS} significant "
+                "digits"
             )
 
     return [

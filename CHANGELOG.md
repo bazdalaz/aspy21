@@ -48,9 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and JSON output. Now values are stripped and `""`, `"nan"` (any case) and nulls are
   missing; a tag whose other values are all plain decimals has `float` values (a
   `float64` column), and any other tag, such as a phase tag, has its values as stripped
-  `str`. A plain decimal is an optional sign and digits with an optional fraction: an
-  exponent (`1E5`), `inf`, a thousands separator or a leading zero before another digit
-  (`007`) keeps the tag as text, so digit codes keep their value. A text tag with at
+  `str`. A plain decimal is an optional sign and digits with an optional fraction, with
+  at most 15 significant digits: an exponent (`1E5`), `inf`, a thousands separator, a
+  leading zero before another digit (`007`) or more significant digits (a long batch ID)
+  keeps the tag as text, so digit codes keep every digit. A text tag with at
   least 90% plain decimals logs a warning naming the tag and a value that was not. In a
   numeric tag an empty string or `"nan"` now counts as missing: `NaN` in a DataFrame
   and no JSON record (it used to give a record). In a text tag `""` keeps its record.

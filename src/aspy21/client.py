@@ -954,12 +954,14 @@ class AspenClient:
             "    52.8"). Values are stripped, and "", "nan" (any case) and nulls are
             missing. A tag whose other values are all plain decimals gets float values,
             missing values NaN in a DataFrame and no JSON record. A plain decimal is an
-            optional sign and digits with an optional fraction ("52.8", "-3", ".5"): no
-            exponent ("1E5"), inf, thousands separator, or leading zero before another
-            digit ("007"). Any other tag gets its values as stripped text ("" kept); if
-            at least 90% of its values were plain decimals, a warning names the tag and
-            a value that was not. Values the server sends as JSON numbers keep their
-            type. Status and description values are returned unchanged.
+            optional sign and digits with an optional fraction ("52.8", "-3", ".5") with
+            at most 15 significant digits, which a float holds exactly: no exponent
+            ("1E5"), inf, thousands separator, leading zero before another digit ("007"),
+            or longer digit string such as a 20-digit batch ID. Any other tag gets its
+            values as stripped text ("" kept); if at least 90% of its values were plain
+            decimals, a warning names the tag and a value that was not. Values the
+            server sends as JSON numbers keep their type. Status and description values
+            are returned unchanged.
 
             If output=DATAFRAME: pandas DataFrame indexed by time ("time"), sorted, with one
                 column per tag that returned data. Tags without a value at a timestamp are
