@@ -105,6 +105,27 @@ class TestColumnConversion:
         assert out["A"].iloc[0] == 52.8
         assert bool(out["A"].isna().iloc[1])
 
+    @pytest.mark.parametrize("marker", ["????????", "  ?  ", "??"])
+    def test_question_mark_run_is_missing(self, marker, caplog):
+        """IP.21 sends a run of "?" for a value it cannot format (bad or unavailable)."""
+        values = [f"  {i}.5" for i in range(20)] + [marker, "   1"]
+        (out,) = numeric_tag_values([self.frame(A=values)], ["A"])
+
+        assert out["A"].dtype == np.float64
+        assert out["A"].isna().tolist() == [False] * 20 + [True, False]
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    @pytest.mark.parametrize("other", ["12?", "? ?", "?1", "?.?"])
+    def test_question_marks_with_other_characters_keep_tag_text(self, other):
+        (out,) = numeric_tag_values([self.frame(A=["  12", f"  {other} "])], ["A"])
+
+        assert out["A"].tolist() == ["12", other]
+
+    def test_question_mark_run_in_text_tag_stays_text(self):
+        (out,) = numeric_tag_values([self.frame(A=[" HEATING ", " ???? "])], ["A"])
+
+        assert out["A"].tolist() == ["HEATING", "????"]
+
     def test_mostly_numeric_text_tag_warns(self, caplog):
         values = [f"  {i}.5" for i in range(9)] + ["  BAD  "]
         (out,) = numeric_tag_values([self.frame(A=values, B=["X", "Y"] * 5)], ["A", "B"])
@@ -120,37 +141,65 @@ class TestColumnConversion:
 
         assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
-    def test_wide_snapshot_frame_is_fast(self):
-        """2000 tags in one snapshot frame: columns are assigned once, not once per tag."""
-        tags = [f"TAG{i}.PV" for i in range(2000)]
+    @staticmethod
+    def best_time(work, repeat: int = 3) -> float:
+        """Best of a few runs of work(), to damp noise from other processes."""
+        times = []
+        for _ in range(repeat):
+            started = time.perf_counter()
+            work()
+            times.append(time.perf_counter() - started)
+        return min(times)
+
+    # Regression guards against cost that grows quadratically with the tag count: the same
+    # work at 200 and at 2000 tags. Linear cost gives a ratio near 10 (about 13 measured,
+    # pandas overhead), quadratic about 100; 30 leaves room for noise. A ratio, not an
+    # absolute limit, so that a slow machine does not fail and a fast one does not hide a
+    # regression.
+    MAX_RATIO = 30
+
+    @staticmethod
+    def wide_snapshot(count: int) -> tuple[pd.DataFrame, list[str]]:
+        tags = [f"TAG{i}.PV" for i in range(count)]
+        texts = [f"TXT{i}" for i in range(count // 20)]
         values = {tag: [f"   {i}.5"] for i, tag in enumerate(tags)}
-        values.update({f"TXT{i}": [" RUN "] for i in range(100)})
+        values.update({text: [" RUN "] for text in texts})
         source = pd.DataFrame(values, index=pd.DatetimeIndex(["2025-01-01"], name="time"))
-        all_tags = [*tags, *(f"TXT{i}" for i in range(100))]
+        return source, [*tags, *texts]
 
-        started = time.perf_counter()
-        (out,) = numeric_tag_values([source], all_tags)
-        elapsed = time.perf_counter() - started
+    def test_wide_snapshot_frame_scales_linearly(self):
+        """Tags in one snapshot frame: columns are assigned once, not once per tag."""
+        small, small_tags = self.wide_snapshot(200)
+        large, large_tags = self.wide_snapshot(2000)
 
-        assert list(out.columns) == list(source.columns)
+        (out,) = numeric_tag_values([large], large_tags)
+        assert list(out.columns) == list(large.columns)
         assert out["TAG1999.PV"].tolist() == [1999.5]
         assert out["TXT0"].tolist() == ["RUN"]
-        assert elapsed < 1.0
 
-    def test_many_one_tag_frames_are_fast(self):
-        """2000 one-tag frames (history and aggregate reads): no scan per tag."""
-        tags = [f"TAG{i}.PV" for i in range(2000)]
+        small_time = self.best_time(lambda: numeric_tag_values([small], small_tags))
+        large_time = self.best_time(lambda: numeric_tag_values([large], large_tags))
+        assert large_time < self.MAX_RATIO * small_time
+
+    def one_tag_frames(self, count: int) -> tuple[list[pd.DataFrame], list[str]]:
+        tags = [f"TAG{i}.PV" for i in range(count)]
+        texts = [f"TXT{i}" for i in range(count // 20)]
         frames = [self.frame(**{tag: [f"  {i}.5", "  1", ""]}) for i, tag in enumerate(tags)]
-        frames += [self.frame(**{f"TXT{i}": [" RUN ", " HOLD "]}) for i in range(100)]
-        all_tags = [*tags, *(f"TXT{i}" for i in range(100))]
+        frames += [self.frame(**{text: [" RUN ", " HOLD "]}) for text in texts]
+        return frames, [*tags, *texts]
 
-        started = time.perf_counter()
-        out = numeric_tag_values(frames, all_tags)
-        elapsed = time.perf_counter() - started
+    def test_many_one_tag_frames_scale_linearly(self):
+        """One-tag frames (history and aggregate reads): no scan of every frame per tag."""
+        small, small_tags = self.one_tag_frames(200)
+        large, large_tags = self.one_tag_frames(2000)
 
+        out = numeric_tag_values(large, large_tags)
         assert out[1999]["TAG1999.PV"].tolist()[:2] == [1999.5, 1.0]
         assert out[-1]["TXT99"].tolist() == ["RUN", "HOLD"]
-        assert elapsed < 1.0
+
+        small_time = self.best_time(lambda: numeric_tag_values(small, small_tags))
+        large_time = self.best_time(lambda: numeric_tag_values(large, large_tags))
+        assert large_time < self.MAX_RATIO * small_time
 
     @pytest.mark.parametrize(
         "value",
@@ -306,6 +355,28 @@ def test_status_untouched():
     assert df["NUM_status"].tolist() == [0, 192]
     assert [record["status"] for record in data] == [0, 192]
     assert [record["value"] for record in data] == [52.8, 53.0]
+
+
+def test_question_mark_run_with_status():
+    """A missing value has no JSON record, even with a status; a DataFrame keeps the status."""
+    records = history("FIC101.PV", ["  52.8", "????????", "  53"], statuses=[0, 192, 0])
+
+    df = read_df(records, ["FIC101.PV"], include=IncludeFields.STATUS)
+    data = read_json(records, ["FIC101.PV"], include=IncludeFields.STATUS)
+
+    assert len(df) == 3
+    assert df["FIC101.PV"].isna().tolist() == [False, True, False]
+    assert df["FIC101.PV_status"].tolist() == [0, 192, 0]
+    assert [(record["value"], record["status"]) for record in data] == [(52.8, 0), (53.0, 0)]
+
+
+def test_question_mark_run_is_not_a_warning(caplog):
+    values = [f"  {i}.5" for i in range(30)] + ["????????"]
+    data = read_json(history("FIC101.PV", values), ["FIC101.PV"])
+
+    assert len(data) == 30
+    assert all(isinstance(record["value"], float) for record in data)
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_description_untouched():

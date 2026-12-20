@@ -951,9 +951,13 @@ class AspenClient:
             is set.
 
             Value types are decided per tag. IP.21 sends values as padded text (e.g.
-            "    52.8"). Values are stripped, and "", "nan" (any case) and nulls are
-            missing. A tag whose other values are all plain decimals gets float values,
-            missing values NaN in a DataFrame and no JSON record. A plain decimal is an
+            "    52.8"). Values are stripped, and "", "nan" (any case), a run of "?"
+            (such as "????????", which IP.21 sends for a value it cannot format, e.g. a bad
+            or unavailable value) and nulls are missing. A tag whose other values are all
+            plain decimals gets float values, missing values NaN in a DataFrame and no JSON
+            record. A missing value has no JSON record even when it has a status; with
+            include=STATUS or ALL, DataFrame output keeps the status of such a row next to
+            the NaN value. A plain decimal is an
             optional sign and digits with an optional fraction ("52.8", "-3", ".5") with
             at most 15 significant digits, which a float holds exactly: no exponent
             ("1E5"), inf, thousands separator, leading zero before another digit ("007"),
