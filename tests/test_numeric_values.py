@@ -6,6 +6,7 @@ RAW, INT and snapshot reads). A phase tag (IP_TEXTMAP) sends real text.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
@@ -63,10 +64,11 @@ class TestColumnConversion:
         return pd.DataFrame(columns, index=index)
 
     def test_numeric_tag_becomes_float(self):
-        (out,) = numeric_tag_values([self.frame(A=["    52.8", "  1", "-3e2"])], ["A"])
+        values = ["    52.8", "  1", "-3", "+0.5", "0", "-0.25", ".5", "5.", "0.0"]
+        (out,) = numeric_tag_values([self.frame(A=values)], ["A"])
 
         assert out["A"].dtype == np.float64
-        assert out["A"].tolist() == [52.8, 1.0, -300.0]
+        assert out["A"].tolist() == [52.8, 1.0, -3.0, 0.5, 0.0, -0.25, 0.5, 5.0, 0.0]
 
     def test_text_tag_is_stripped(self):
         (out,) = numeric_tag_values([self.frame(A=["  HEATING ", "COOLING  "])], ["A"])
@@ -84,6 +86,56 @@ class TestColumnConversion:
         assert out["A"].dtype == np.float64
         assert out["A"].iloc[0] == 52.8
         assert bool(out["A"].iloc[1:].isna().all())
+
+    @pytest.mark.parametrize(
+        "other",
+        ["007", "-01", "00.5", "1E5", "1e5", "inf", "-Infinity", "1,234", "1 234", "0x1A", "1_000"],
+    )
+    def test_not_plain_decimal_keeps_tag_text(self, other):
+        """Digit codes, exponents, inf and separators keep the whole tag as text."""
+        (out,) = numeric_tag_values([self.frame(A=["  12", f"  {other} "])], ["A"])
+
+        assert out["A"].tolist() == ["12", other]
+
+    @pytest.mark.parametrize("nan", ["nan", "NaN", "  NAN  "])
+    def test_nan_text_is_missing(self, nan):
+        (out,) = numeric_tag_values([self.frame(A=["  52.8", nan])], ["A"])
+
+        assert out["A"].dtype == np.float64
+        assert out["A"].iloc[0] == 52.8
+        assert bool(out["A"].isna().iloc[1])
+
+    def test_mostly_numeric_text_tag_warns(self, caplog):
+        values = [f"  {i}.5" for i in range(9)] + ["  BAD  "]
+        (out,) = numeric_tag_values([self.frame(A=values, B=["X", "Y"] * 5)], ["A", "B"])
+
+        assert out["A"].tolist()[-1] == "BAD"
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "A" in warnings[0] and "'BAD'" in warnings[0] and "9 of 10" in warnings[0]
+
+    def test_text_tag_below_threshold_does_not_warn(self, caplog):
+        values = [f"  {i}.5" for i in range(8)] + ["  BAD  ", " OTHER "]
+        numeric_tag_values([self.frame(A=values)], ["A"])
+
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    def test_wide_snapshot_frame_is_fast(self):
+        """2000 tags in one snapshot frame: columns are assigned once, not once per tag."""
+        tags = [f"TAG{i}.PV" for i in range(2000)]
+        values = {tag: [f"   {i}.5"] for i, tag in enumerate(tags)}
+        values.update({f"TXT{i}": [" RUN "] for i in range(100)})
+        source = pd.DataFrame(values, index=pd.DatetimeIndex(["2025-01-01"], name="time"))
+        all_tags = [*tags, *(f"TXT{i}" for i in range(100))]
+
+        started = time.perf_counter()
+        (out,) = numeric_tag_values([source], all_tags)
+        elapsed = time.perf_counter() - started
+
+        assert list(out.columns) == list(source.columns)
+        assert out["TAG1999.PV"].tolist() == [1999.5]
+        assert out["TXT0"].tolist() == ["RUN"]
+        assert elapsed < 1.0
 
     def test_only_empty_values_give_float_nan(self):
         (out,) = numeric_tag_values([self.frame(A=["", None])], ["A"])

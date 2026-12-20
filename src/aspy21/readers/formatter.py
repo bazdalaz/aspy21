@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from itertools import pairwise
 from typing import cast
 
 import numpy as np
@@ -37,37 +38,129 @@ def _merge_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
     return merged.droplevel("_occurrence")
 
 
-def _parse_numbers(values: pd.Series) -> pd.Series | None:
-    """Return a text column as float64 if every non-empty value is a number, else None.
+# A plain decimal: optional sign, digits with an optional fraction, or a bare fraction. No
+# exponent, inf/nan spelling or thousands separator, and no leading zero before another
+# digit ("007" is a code, not 7), so text tags made of digits are not turned into numbers.
+_PLAIN_DECIMAL = r"[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)"
 
-    Values are stripped first (IP.21 pads numbers, e.g. "    52.8"). Empty strings and
-    nulls become NaN. Vectorized: one astype, strip and to_numeric for the whole column.
+# Share of a tag's non-empty values that must parse before a text result is worth a warning
+_MOSTLY_NUMERIC = 0.9
+
+
+class _Parsed:
+    """One text column parsed as numbers: counts for the per-tag decision and results."""
+
+    def __init__(
+        self,
+        column: pd.Series,
+        present: int,
+        parsed: int,
+        example: str | None,
+        numbers: np.ndarray | None,
+        stripped: np.ndarray | None,
+    ):
+        self.column = column
+        self.present = present
+        self.parsed = parsed
+        self.example = example  # a present value that is not a plain decimal
+        self._numbers = numbers  # float64, NaN where not a plain decimal (all parsed only)
+        self._stripped = stripped  # strings stripped, other values kept (some not parsed)
+
+    def numbers(self) -> pd.Series:
+        """The values as float64, NaN where missing (only when every value parsed)."""
+        column = self.column
+        return pd.Series(self._numbers, index=column.index, name=column.name, dtype="float64")
+
+    def stripped(self) -> pd.Series:
+        """Each string stripped, other values kept, in the column's text dtype."""
+        column = self.column
+        if self._stripped is None:  # every value parsed: the tag is text in another frame
+            values = column.astype("string").str.strip().to_numpy(dtype=object)
+        else:
+            values = self._stripped
+        dtype = column.dtype if pd.api.types.is_string_dtype(column) else object
+        return pd.Series(values, index=column.index, name=column.name, dtype=dtype)
+
+
+def _parse_columns(columns: list[pd.Series]) -> list[_Parsed]:
+    """Parse text columns as plain decimals, in one vectorized pass over all their values.
+
+    The columns are joined into one array, so a wide snapshot frame with thousands of
+    one-row columns costs one strip and one match, not one per column.
     """
-    text = values.astype("string").str.strip()
-    present = text.ne("").fillna(False).astype(bool)
-    numbers = cast(pd.Series, pd.to_numeric(text.where(present), errors="coerce"))
-    if int(numbers.notna().sum()) != int(present.sum()):
-        return None
-    return numbers.astype("float64")
+    lengths = [len(column) for column in columns]
+    bounds = np.concatenate([[0], np.cumsum(lengths)]).astype(int)
+    if len(columns) == 1:
+        joined = columns[0].reset_index(drop=True)
+    else:
+        joined = pd.Series(np.concatenate([c.to_numpy(dtype=object) for c in columns]))
+    text = joined.astype("string").str.strip()
+    plain = text.str.fullmatch(_PLAIN_DECIMAL).fillna(False).to_numpy(dtype=bool)
+    present = text.ne("").fillna(False).to_numpy(dtype=bool) & ~plain
+    # "nan" (any case) is missing, as "" and nulls are; only values that are not plain
+    # decimals need the check
+    if present.any():
+        present[present] = text[present].str.lower().ne("nan").to_numpy(dtype=bool)
+    bad = present.copy()
+    present |= plain
+    present_sum = np.concatenate([[0], np.cumsum(present)])
+    plain_sum = np.concatenate([[0], np.cumsum(plain)])
+
+    counts = [
+        (int(present_sum[end] - present_sum[begin]), int(plain_sum[end] - plain_sum[begin]))
+        for begin, end in pairwise(bounds)
+    ]
+    # Every plain decimal is a valid float, so astype parses them; only needed when some
+    # column parsed completely
+    numbers = None
+    if any(n_present == n_parsed for n_present, n_parsed in counts):
+        numbers = text.where(pd.Series(plain, index=text.index), "nan").astype("float64")
+        numbers = numbers.to_numpy()
+
+    stripped = None
+    if any(n_present != n_parsed for n_present, n_parsed in counts):
+        try:
+            strings = joined.str.strip()  # NaN for values that are not strings
+            stripped = strings.where(strings.notna(), joined).to_numpy(dtype=object)
+        except AttributeError:  # no string values at all
+            stripped = joined.to_numpy(dtype=object)
+
+    results = []
+    for column, begin, end, (n_present, n_parsed) in zip(
+        columns, bounds[:-1], bounds[1:], counts, strict=True
+    ):
+        example = None
+        if n_parsed < n_present:
+            example = str(text.iloc[begin + int(np.argmax(bad[begin:end]))])
+        complete = n_parsed == n_present
+        results.append(
+            _Parsed(
+                column,
+                n_present,
+                n_parsed,
+                example,
+                numbers[begin:end] if numbers is not None and complete else None,
+                stripped[begin:end] if stripped is not None and not complete else None,
+            )
+        )
+    return results
 
 
-def _strip_text(values: pd.Series) -> pd.Series:
-    """Return a text column with each string stripped; non-string values are kept."""
-    try:
-        stripped = values.str.strip()
-    except AttributeError:  # no string values at all
-        return values
-    return stripped.where(stripped.notna(), values)
+def _is_number_column(values: pd.Series) -> bool:
+    return pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values)
 
 
 def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.DataFrame]:
     """Return frames with numeric tags as numbers and text tags as stripped text.
 
-    Decided per tag, over its value column in every frame that holds it: if every
-    non-empty value parses as a number, the column becomes float64 (empty values NaN);
-    otherwise every string is stripped and the column stays text. Columns that already
-    have a numeric dtype (the server sent JSON numbers) are left as they are. Status and
-    description columns are never changed.
+    Decided per tag, over its value column in every frame that holds it. Values are
+    stripped; "", "nan" (any case) and nulls are missing. If every other value is a plain
+    decimal (optional sign, digits, optional fraction: no exponent, inf, thousands
+    separator, or leading zero before another digit such as "007"), the column becomes
+    float64 with missing values NaN. Otherwise every string is stripped and the column
+    stays text; when at least 90% of the values parsed, a warning names the tag and a
+    value that did not. Columns that already have a numeric dtype (the server sent JSON
+    numbers) are left as they are. Status and description columns are never changed.
 
     Args:
         frames: DataFrames from the readers, one or more tags each
@@ -76,32 +169,53 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
     Returns:
         New frames (the given frames are not modified)
     """
-    frames = list(frames)
-    for tag in tags:
+    # Parse every text tag column of a frame at once
+    parsed: dict[tuple[int, str], _Parsed] = {}
+    for i, frame in enumerate(frames):
+        text_tags = [
+            tag
+            for tag in dict.fromkeys(tags)
+            if tag in frame.columns and not _is_number_column(cast(pd.Series, frame[tag]))
+        ]
+        if text_tags:
+            columns = [cast(pd.Series, frame[tag]) for tag in text_tags]
+            parsed.update(
+                ((i, tag), result)
+                for tag, result in zip(text_tags, _parse_columns(columns), strict=True)
+            )
+
+    # Converted columns per frame, assigned once per frame at the end: assigning them one
+    # by one copies a wide snapshot frame once per tag
+    updates: list[dict[str, pd.Series]] = [{} for _ in frames]
+    for tag in dict.fromkeys(tags):
         holders = [i for i, frame in enumerate(frames) if tag in frame.columns]
-        columns = [cast(pd.Series, frames[i][tag]) for i in holders]
-        if not columns or all(
-            pd.api.types.is_numeric_dtype(column) or pd.api.types.is_bool_dtype(column)
-            for column in columns
-        ):
+        mine = {i: parsed[(i, tag)] for i in holders if (i, tag) in parsed}
+        if not mine:
+            continue  # numbers already, or no frame holds the tag
+
+        if all(p.parsed == p.present for p in mine.values()):
+            for i in holders:
+                column = mine[i].numbers() if i in mine else cast(pd.Series, frames[i][tag])
+                updates[i][tag] = column.astype("float64")
             continue
 
-        parsed = [
-            column
-            if pd.api.types.is_numeric_dtype(column) or pd.api.types.is_bool_dtype(column)
-            else _parse_numbers(column)
-            for column in columns
-        ]
-        if all(column is not None for column in parsed):
-            converted = [column.astype("float64") for column in parsed if column is not None]
-        else:
-            converted = [_strip_text(column) for column in columns]
+        for i, result in mine.items():
+            updates[i][tag] = result.stripped()
+        numbers = [cast(pd.Series, frames[i][tag]) for i in holders if i not in mine]
+        already = sum(int(column.notna().sum()) for column in numbers)
+        present = already + sum(p.present for p in mine.values())
+        good = already + sum(p.parsed for p in mine.values())
+        if good / present >= _MOSTLY_NUMERIC:
+            example = next(p.example for p in mine.values() if p.example is not None)
+            logger.warning(
+                f"{tag}: returned as text: {good} of {present} values are numbers, "
+                f"but {example!r} is not a plain decimal"
+            )
 
-        for i, column in zip(holders, converted, strict=True):
-            frame = frames[i].copy(deep=False)
-            frame[tag] = column
-            frames[i] = frame
-    return frames
+    return [
+        frame.assign(**update) if update else frame
+        for frame, update in zip(frames, updates, strict=True)
+    ]
 
 
 def _python_value(value: object) -> object:
