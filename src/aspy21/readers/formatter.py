@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -34,6 +35,73 @@ def _merge_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
 
     merged = pd.concat(numbered, axis=1).sort_index()
     return merged.droplevel("_occurrence")
+
+
+def _parse_numbers(values: pd.Series) -> pd.Series | None:
+    """Return a text column as float64 if every non-empty value is a number, else None.
+
+    Values are stripped first (IP.21 pads numbers, e.g. "    52.8"). Empty strings and
+    nulls become NaN. Vectorized: one astype, strip and to_numeric for the whole column.
+    """
+    text = values.astype("string").str.strip()
+    present = text.ne("").fillna(False).astype(bool)
+    numbers = cast(pd.Series, pd.to_numeric(text.where(present), errors="coerce"))
+    if int(numbers.notna().sum()) != int(present.sum()):
+        return None
+    return numbers.astype("float64")
+
+
+def _strip_text(values: pd.Series) -> pd.Series:
+    """Return a text column with each string stripped; non-string values are kept."""
+    try:
+        stripped = values.str.strip()
+    except AttributeError:  # no string values at all
+        return values
+    return stripped.where(stripped.notna(), values)
+
+
+def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.DataFrame]:
+    """Return frames with numeric tags as numbers and text tags as stripped text.
+
+    Decided per tag, over its value column in every frame that holds it: if every
+    non-empty value parses as a number, the column becomes float64 (empty values NaN);
+    otherwise every string is stripped and the column stays text. Columns that already
+    have a numeric dtype (the server sent JSON numbers) are left as they are. Status and
+    description columns are never changed.
+
+    Args:
+        frames: DataFrames from the readers, one or more tags each
+        tags: Requested tag names (the value columns)
+
+    Returns:
+        New frames (the given frames are not modified)
+    """
+    frames = list(frames)
+    for tag in tags:
+        holders = [i for i, frame in enumerate(frames) if tag in frame.columns]
+        columns = [cast(pd.Series, frames[i][tag]) for i in holders]
+        if not columns or all(
+            pd.api.types.is_numeric_dtype(column) or pd.api.types.is_bool_dtype(column)
+            for column in columns
+        ):
+            continue
+
+        parsed = [
+            column
+            if pd.api.types.is_numeric_dtype(column) or pd.api.types.is_bool_dtype(column)
+            else _parse_numbers(column)
+            for column in columns
+        ]
+        if all(column is not None for column in parsed):
+            converted = [column.astype("float64") for column in parsed if column is not None]
+        else:
+            converted = [_strip_text(column) for column in columns]
+
+        for i, column in zip(holders, converted, strict=True):
+            frame = frames[i].copy(deep=False)
+            frame[tag] = column
+            frames[i] = frame
+    return frames
 
 
 def _python_value(value: object) -> object:

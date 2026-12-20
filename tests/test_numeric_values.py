@@ -1,0 +1,280 @@
+"""Tests for value types: numeric tags come back as numbers, text tags as stripped text.
+
+IP.21 sends values as padded text, e.g. "    52.8" for a numeric tag (verified live for
+RAW, INT and snapshot reads). A phase tag (IP_TEXTMAP) sends real text.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import numpy as np
+import pandas as pd
+import pytest
+import respx
+
+from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
+from aspy21.readers.formatter import numeric_tag_values
+
+BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
+SQL_URL = f"{BASE_URL}/SQL"
+RANGE = {"start": "2025-01-01 00:00:00", "end": "2025-01-01 01:00:00"}
+
+
+def history(name: str, values: list, statuses: list | None = None) -> list[dict]:
+    """History records for one tag, one minute apart."""
+    records = []
+    for i, value in enumerate(values):
+        record = {"ts": f"2025-01-01T00:{i:02d}:00Z", "name": name, "value": value}
+        if statuses is not None:
+            record["status"] = statuses[i]
+        records.append(record)
+    return records
+
+
+def read(records: object, tags: list[str], output: OutputFormat, **kwargs: Any) -> Any:
+    with respx.mock:
+        respx.post(SQL_URL).mock(return_value=httpx.Response(200, json=records))
+        with AspenClient(BASE_URL, datasource="IP21") as client:
+            kwargs.setdefault("read_type", ReaderType.RAW)
+            return client.read(tags, **RANGE, output=output, **kwargs)
+
+
+def read_df(records: object, tags: list[str], **kwargs: Any) -> pd.DataFrame:
+    return read(records, tags, OutputFormat.DATAFRAME, **kwargs)
+
+
+def read_json(records: object, tags: list[str], **kwargs: Any) -> list[dict]:
+    return read(records, tags, OutputFormat.JSON, **kwargs)
+
+
+def json_values(records: list[dict], tag: str) -> list:
+    return [record["value"] for record in records if record["tag"] == tag]
+
+
+class TestColumnConversion:
+    """numeric_tag_values() on frames, as the readers build them."""
+
+    @staticmethod
+    def frame(**columns: list) -> pd.DataFrame:
+        length = len(next(iter(columns.values())))
+        index = pd.date_range("2025-01-01", periods=length, freq="min", name="time")
+        return pd.DataFrame(columns, index=index)
+
+    def test_numeric_tag_becomes_float(self):
+        (out,) = numeric_tag_values([self.frame(A=["    52.8", "  1", "-3e2"])], ["A"])
+
+        assert out["A"].dtype == np.float64
+        assert out["A"].tolist() == [52.8, 1.0, -300.0]
+
+    def test_text_tag_is_stripped(self):
+        (out,) = numeric_tag_values([self.frame(A=["  HEATING ", "COOLING  "])], ["A"])
+
+        assert out["A"].tolist() == ["HEATING", "COOLING"]
+
+    def test_mixed_tag_stays_text(self):
+        (out,) = numeric_tag_values([self.frame(A=["   1.5", " RUNNING ", "  2"])], ["A"])
+
+        assert out["A"].tolist() == ["1.5", "RUNNING", "2"]
+
+    def test_empty_and_null_values_in_numeric_tag_are_nan(self):
+        (out,) = numeric_tag_values([self.frame(A=["  52.8", "", "   ", None])], ["A"])
+
+        assert out["A"].dtype == np.float64
+        assert out["A"].iloc[0] == 52.8
+        assert bool(out["A"].iloc[1:].isna().all())
+
+    def test_only_empty_values_give_float_nan(self):
+        (out,) = numeric_tag_values([self.frame(A=["", None])], ["A"])
+
+        assert out["A"].dtype == np.float64
+        assert bool(out["A"].isna().all())
+
+    def test_empty_value_in_text_tag_stays_empty_string(self):
+        (out,) = numeric_tag_values([self.frame(A=[" RUN ", "  "])], ["A"])
+
+        assert out["A"].tolist() == ["RUN", ""]
+
+    def test_numeric_dtype_untouched(self):
+        source = self.frame(A=[1, 2])
+        (out,) = numeric_tag_values([source], ["A"])
+
+        assert out["A"].dtype == np.int64
+
+    def test_status_and_description_columns_untouched(self):
+        source = self.frame(A=[" 1.5"], A_status=[" 0 "], A_description=[" 12 "])
+        (out,) = numeric_tag_values([source], ["A"])
+
+        assert out["A_status"].tolist() == [" 0 "]
+        assert out["A_description"].tolist() == [" 12 "]
+
+    def test_decided_per_tag_across_frames(self):
+        """A tag in two frames is text if any of its values is text."""
+        first = self.frame(A=["  1.5"])
+        second = self.frame(A=["  RUN"])
+        out = numeric_tag_values([first, second], ["A"])
+
+        assert [frame["A"].tolist() for frame in out] == [["1.5"], ["RUN"]]
+
+    def test_input_frames_not_modified(self):
+        source = self.frame(A=["  1.5"])
+        numeric_tag_values([source], ["A"])
+
+        assert source["A"].tolist() == ["  1.5"]
+
+
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.INT])
+def test_numeric_tag_history(read_type):
+    records = history("FIC101.PV", ["    52.8", "    53.1"])
+    kwargs = {"read_type": read_type, "interval": 60} if read_type is ReaderType.INT else {}
+
+    df = read_df(records, ["FIC101.PV"], **kwargs)
+    data = read_json(records, ["FIC101.PV"], **kwargs)
+
+    assert df["FIC101.PV"].dtype == np.float64
+    assert df["FIC101.PV"].tolist() == [52.8, 53.1]
+    assert json_values(data, "FIC101.PV") == [52.8, 53.1]
+    assert all(type(value) is float for value in json_values(data, "FIC101.PV"))
+
+
+def test_text_tag_history():
+    records = history("VALVE1.PHASE", ["  HEATING     ", "COOLING   "])
+
+    df = read_df(records, ["VALVE1.PHASE"])
+    data = read_json(records, ["VALVE1.PHASE"])
+
+    assert df["VALVE1.PHASE"].tolist() == ["HEATING", "COOLING"]
+    assert json_values(data, "VALVE1.PHASE") == ["HEATING", "COOLING"]
+
+
+def test_mixed_tag_history_stays_text():
+    records = history("MIX", ["   1.5", "  STOPPED "])
+
+    df = read_df(records, ["MIX"])
+    data = read_json(records, ["MIX"])
+
+    assert df["MIX"].tolist() == ["1.5", "STOPPED"]
+    assert json_values(data, "MIX") == ["1.5", "STOPPED"]
+
+
+def test_empty_and_null_values():
+    """In a numeric tag "" counts as null: NaN in a DataFrame, no JSON record."""
+    records = history("NUM", ["  52.8", "", None, "  53"]) + [
+        {"ts": "2025-01-01T00:00:00Z", "name": "TXT", "value": " RUN "},
+        {"ts": "2025-01-01T00:01:00Z", "name": "TXT", "value": ""},
+        {"ts": "2025-01-01T00:02:00Z", "name": "TXT", "value": None},
+    ]
+
+    df = read_df(records, ["NUM", "TXT"])
+    data = read_json(records, ["NUM", "TXT"])
+
+    assert df["NUM"].dtype == np.float64
+    assert df["NUM"].iloc[[0, 3]].tolist() == [52.8, 53.0]
+    assert bool(df["NUM"].iloc[[1, 2]].isna().all())
+    assert json_values(data, "NUM") == [52.8, 53.0]
+    # In a text tag "" keeps its record; null still gives none
+    assert json_values(data, "TXT") == ["RUN", ""]
+
+
+def test_multi_tag_numeric_and_text_columns_agree_with_json():
+    records = history("FIC101.PV", ["    52.8", "    53.1", "   54"]) + history(
+        "VALVE1.PHASE", ["  HEATING  ", "  HOLD  "]
+    )
+    tags = ["FIC101.PV", "VALVE1.PHASE"]
+
+    df = read_df(records, tags)
+    data = read_json(records, tags)
+
+    assert df["FIC101.PV"].dtype == np.float64
+    assert not pd.api.types.is_numeric_dtype(df["VALVE1.PHASE"])
+    for tag in tags:
+        assert json_values(data, tag) == df[tag].dropna().tolist()
+
+
+def test_status_untouched():
+    records = history("NUM", ["  52.8", "  53"], statuses=[0, 192])
+
+    df = read_df(records, ["NUM"], include=IncludeFields.STATUS)
+    data = read_json(records, ["NUM"], include=IncludeFields.STATUS)
+
+    assert df["NUM_status"].tolist() == [0, 192]
+    assert [record["status"] for record in data] == [0, 192]
+    assert [record["value"] for record in data] == [52.8, 53.0]
+
+
+def test_description_untouched():
+    records = [
+        {**record, "name->ip_description": "  12  "} for record in history("NUM", ["  52.8"])
+    ]
+
+    df = read_df(records, ["NUM"], include=IncludeFields.DESCRIPTION)
+    data = read_json(records, ["NUM"], include=IncludeFields.DESCRIPTION)
+
+    assert df["NUM_description"].tolist() == ["  12  "]
+    assert data[0]["description"] == "  12  "
+    assert data[0]["value"] == 52.8
+
+
+def test_json_integers_stay_int():
+    data = read_json(history("COUNT", [1, 2]), ["COUNT"])
+
+    assert [(value, type(value)) for value in json_values(data, "COUNT")] == [(1, int), (2, int)]
+
+
+def test_snapshot(monkeypatch):
+    frozen = pd.Timestamp("2025-06-20 09:00:00")
+    monkeypatch.setattr("aspy21.readers.snapshot_reader.server_now", lambda tz: frozen)
+    records = [
+        {"name": "FIC101.PV", "name->ip_input_value": "    52.8", "name->ip_input_quality": 0},
+        {"name": "VALVE1.PHASE", "name->ip_input_value": " HOLD  ", "name->ip_input_quality": 0},
+    ]
+    tags = ["FIC101.PV", "VALVE1.PHASE"]
+
+    with respx.mock:
+        respx.post(SQL_URL).mock(return_value=httpx.Response(200, json=records))
+        with AspenClient(BASE_URL, datasource="IP21") as client:
+            df = client.read(tags, output=OutputFormat.DATAFRAME, include=IncludeFields.STATUS)
+            data = client.read(tags, output=OutputFormat.JSON)
+
+    assert df["FIC101.PV"].dtype == np.float64
+    assert df["FIC101.PV"].tolist() == [52.8]
+    assert df["VALVE1.PHASE"].tolist() == ["HOLD"]
+    assert df["FIC101.PV_status"].tolist() == [0]
+    assert [record["value"] for record in data] == [52.8, "HOLD"]
+
+
+@pytest.mark.parametrize("output", [OutputFormat.DATAFRAME, OutputFormat.JSON])
+def test_aggregates(output):
+    cols = [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}]
+    rows = [
+        {"fld": [{"i": 0, "v": f"2025-01-01T00:0{i}:00Z"}, {"i": 1, "v": "A"}, {"i": 2, "v": v}]}
+        for i, v in enumerate(["   52.8", "  53.2"])
+    ]
+    response = {"data": [{"cols": cols, "rows": rows}]}
+
+    result = read(response, ["A"], output, read_type=ReaderType.AVG, interval=60)
+
+    if output is OutputFormat.DATAFRAME:
+        assert result["A"].dtype == np.float64
+        assert result["A"].tolist() == [52.8, 53.2]
+    else:
+        assert json_values(result, "A") == [52.8, 53.2]
+
+
+def test_cache_stores_converted_values():
+    records = history("NUM", ["  52.8"])
+    with respx.mock:
+        route = respx.post(SQL_URL).mock(return_value=httpx.Response(200, json=records))
+        with AspenClient(BASE_URL, datasource="IP21", cache=True) as client:
+            first = client.read(["NUM"], **RANGE, read_type=ReaderType.RAW)
+            second = client.read(["NUM"], **RANGE, read_type=ReaderType.RAW)
+
+    assert route.call_count == 1
+    assert (
+        first
+        == second
+        == [
+            {"timestamp": second[0]["timestamp"], "tag": "NUM", "value": 52.8},
+        ]
+    )

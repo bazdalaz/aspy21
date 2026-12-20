@@ -43,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tags
 
 ### Changed
+- Breaking: `read()` (and hybrid `search()`, which reads through it) returns numeric tags as
+  numbers. Values used to be the server's padded strings (`"    52.8"`) in both DataFrame
+  and JSON output; now a tag whose non-empty values all parse as numbers has `float`
+  values (a `float64` column), and any other tag, such as a phase tag, has its values as
+  stripped `str`. In a numeric tag an empty string now counts as missing: `NaN` in a
+  DataFrame and no JSON record (it used to give a `""` record). In a text tag `""` keeps
+  its record. Applies to every read type; values the server sends as JSON numbers keep
+  their type, status and description values are unchanged, and cached results hold the
+  converted values
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
   cache or sending a request: `end` without `start`; `start` or `end` with
   `read_type=SNAPSHOT`; `end` before `start`; an aggregate read without `interval` that

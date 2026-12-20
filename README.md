@@ -288,6 +288,12 @@ df = client.read(
   `limit` values in the range, the tags that query cut short are read again together in
   further queries, so each tag gets up to `limit` values. Reads below the limit take a
   single query
+- Value types are decided per tag. IP.21 sends values as padded text (`"    52.8"`): a tag
+  whose non-empty values all parse as numbers gets `float` values (a `float64` column);
+  any other tag, such as a phase or other text tag, gets its values as stripped `str`.
+  In a numeric tag an empty string counts as missing: `NaN` in a DataFrame and no JSON
+  record. In a text tag `""` is kept. Values the server sends as JSON numbers keep their
+  type, and status and description values are never converted
 - JSON values are plain Python `int`, `float` or `str`. In a DataFrame, a tag column with
   gaps holds floats, since pandas needs a float column to hold `NaN`
 
@@ -668,6 +674,7 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 **Returns**:
 - If `output=OutputFormat.DATAFRAME`: pandas.DataFrame with time index and columns for each tag. See [Reading Several Tags](#reading-several-tags).
 - If `output=OutputFormat.JSON`: List of dictionaries with `timestamp`, `tag`, `value`, and optional `description`/`status` fields.
+- Numeric tags have `float` values and text tags stripped `str` values, in both formats. See [Reading Several Tags](#reading-several-tags).
 
 **Raises**: `ValueError` (no tags, tags given as a string, an unknown `read_type`,
 `include` or `output`, or no `datasource`), `AspenSqlError` (IP.21 rejected the
