@@ -288,12 +288,18 @@ df = client.read(
   `limit` values in the range, the tags that query cut short are read again together in
   further queries, so each tag gets up to `limit` values. Reads below the limit take a
   single query
-- Value types are decided per tag. IP.21 sends values as padded text (`"    52.8"`): a tag
-  whose non-empty values all parse as numbers gets `float` values (a `float64` column);
-  any other tag, such as a phase or other text tag, gets its values as stripped `str`.
-  In a numeric tag an empty string counts as missing: `NaN` in a DataFrame and no JSON
-  record. In a text tag `""` is kept. Values the server sends as JSON numbers keep their
-  type, and status and description values are never converted
+- Value types are decided per tag. IP.21 sends values as padded text (`"    52.8"`).
+  Values are stripped, and `""`, `"nan"` (any case) and nulls are missing. A tag whose
+  other values are all plain decimals gets `float` values (a `float64` column), missing
+  values `NaN` in a DataFrame and no JSON record. Any other tag, such as a phase tag,
+  gets its values as stripped `str` (`""` kept)
+- A plain decimal is an optional sign and digits with an optional fraction (`52.8`, `-3`,
+  `.5`). An exponent (`1E5`), `inf`, a thousands separator or a leading zero before
+  another digit (`007`) keeps the tag as text, so codes made of digits are not turned
+  into numbers. When at least 90% of a text tag's values were plain decimals, a warning
+  names the tag and a value that was not
+- Values the server sends as JSON numbers keep their type, and status and description
+  values are never converted
 - JSON values are plain Python `int`, `float` or `str`. In a DataFrame, a tag column with
   gaps holds floats, since pandas needs a float column to hold `NaN`
 
