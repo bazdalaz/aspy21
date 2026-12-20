@@ -423,22 +423,26 @@ class JsonFormatter(OutputFormatter):
                 for position, (idx, value) in enumerate(
                     zip(frame.index, frame[tag].tolist(), strict=True)
                 ):
-                    if not _is_present(value):
+                    # A missing value has no record, unless status is requested and the
+                    # point has one (often the bad-quality code): then value is None
+                    status = statuses[position] if statuses is not None else None
+                    present = _is_present(value)
+                    if not present and not _is_present(status):
                         continue
 
                     record: dict[str, object] = {
                         # idx is pandas Timestamp, which has isoformat method
                         "timestamp": idx.isoformat() if hasattr(idx, "isoformat") else str(idx),
                         "tag": tag,
-                        "value": _python_value(value),
+                        "value": _python_value(value) if present else None,
                     }
 
                     # Add optional fields based on configuration
                     if self.with_description:
                         record["description"] = tag_descriptions.get(tag, "")
 
-                    if statuses is not None and _is_present(statuses[position]):
-                        record["status"] = _python_value(statuses[position])
+                    if _is_present(status):
+                        record["status"] = _python_value(status)
 
                     key = (idx, occurrences[position], tag_position[tag])
                     keyed.append((key, record))

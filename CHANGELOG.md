@@ -55,8 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the tag as text, so digit codes keep every digit. A text tag with at
   least 90% plain decimals logs a warning naming the tag and a value that was not. In a
   numeric tag an empty string, `"nan"` or a run of `?` now counts as missing: `NaN` in a
-  DataFrame and no JSON record (it used to give a record), even when the value has a
-  status; with `include=STATUS` a DataFrame keeps that row's status. In a text tag `""`
+  DataFrame and no JSON record (it used to give a record). With `include=STATUS` a missing
+  value that has a status keeps its point: a JSON record with `"value": None` and the
+  status, and the status next to `NaN` in a DataFrame. In a text tag `""`
   and `"????"` keep their record as text.
   Applies to every read type; values the server sends as JSON numbers keep their type,
   status and description values are unchanged, and cached results hold the converted

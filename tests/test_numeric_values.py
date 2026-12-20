@@ -358,7 +358,7 @@ def test_status_untouched():
 
 
 def test_question_mark_run_with_status():
-    """A missing value has no JSON record, even with a status; a DataFrame keeps the status."""
+    """With status requested, a missing value with a status keeps its point in both formats."""
     records = history("FIC101.PV", ["  52.8", "????????", "  53"], statuses=[0, 192, 0])
 
     df = read_df(records, ["FIC101.PV"], include=IncludeFields.STATUS)
@@ -367,6 +367,20 @@ def test_question_mark_run_with_status():
     assert len(df) == 3
     assert df["FIC101.PV"].isna().tolist() == [False, True, False]
     assert df["FIC101.PV_status"].tolist() == [0, 192, 0]
+    assert [(record["value"], record["status"]) for record in data] == [
+        (52.8, 0),
+        (None, 192),
+        (53.0, 0),
+    ]
+
+
+def test_missing_value_without_status_has_no_record():
+    """No record for a missing value when status is not requested or the point has none."""
+    records = history("FIC101.PV", ["  52.8", "????????", "  53"], statuses=[0, 192, 0])
+    assert json_values(read_json(records, ["FIC101.PV"]), "FIC101.PV") == [52.8, 53.0]
+
+    records = history("FIC101.PV", ["  52.8", "????????", "  53"], statuses=[0, None, 0])
+    data = read_json(records, ["FIC101.PV"], include=IncludeFields.STATUS)
     assert [(record["value"], record["status"]) for record in data] == [(52.8, 0), (53.0, 0)]
 
 
