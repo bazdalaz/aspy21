@@ -8,7 +8,8 @@ limit (m="...") and response="Record". This script checks, read-only:
 2. The row limit caps the whole UNION ALL result, rows come back grouped by tag, and
    read(limit=N) still gives every tag N rows and logs the row-limit warning
 3. With ASPEN_SERVER_TIMEZONE set: an aggregate without interval over the day of the last
-   DST change (23 or 25 hours) returns one value stamped at the end of the range
+   DST change (23 or 25 hours) is sent with the wall-clock period (24 h), as IP.21 computes
+   periods, and returns one value stamped at the end of the range
 4. With --batch-tags N: how long reads of N tags take in one query and in chunks of
    --chunk tags (INT and AVG), to decide whether reads should be split into batches
 5. The raw responses for "no data" cases, and what the client returns for them: a
@@ -49,7 +50,7 @@ from aspy21.query_builder import (
 )
 from aspy21.readers.response_parser import SqlAggregatesResponseParser
 from aspy21.retry import send
-from aspy21.utils import chunked, server_now
+from aspy21.utils import chunked, server_now, tag_key
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
@@ -192,7 +193,12 @@ def check_row_limit(client, tags, start, end, limit) -> None:
         names = [row.get("name") for row in rows if isinstance(row, dict)]
         order = [name for i, name in enumerate(names) if i == 0 or names[i - 1] != name]
         print(f"  [INFO] {len(rows)} rows, tags in result order: {order}")
-        check("rows grouped by tag in query order", order == tags[:2], order)
+        # The server returns names in its own case: compare as IP.21 does
+        check(
+            "rows grouped by tag in query order",
+            [tag_key(name) for name in order] == [tag_key(tag) for tag in tags[:2]],
+            order,
+        )
     else:
         check("result is a list of records", False, type(rows).__name__)
 
@@ -233,6 +239,16 @@ def check_dst_period(client, tags, tz) -> None:
     end = start + pd.Timedelta(days=1)
     hours = (end.tz_localize(tz) - day).total_seconds() / 3600
     print(f"  [INFO] {start:%Y-%m-%d} in {tz} has {hours:g} hours")
+    sql = SqlAggregatesQueryBuilder().build(
+        tags=tags[:1],
+        start=start.isoformat(),
+        end=end.isoformat(),
+        datasource=client.datasource,
+        read_type=ReaderType.AVG,
+        server_timezone=tz,
+    )
+    wall = int((end - start).total_seconds())
+    check(f"period sent is the wall-clock {wall} s", f"period = {wall * 10}" in sql)
     for tag in tags[:2]:
         df = avg(client, [tag], start.isoformat(), end.isoformat())
         stamps = [str(t) for t in df.index]
@@ -240,13 +256,14 @@ def check_dst_period(client, tags, tz) -> None:
         ok = len(df) == 1 and df.index[0].tz_localize(None) == end
         check(f"{tag}: one value stamped at {end}", ok)
 
-        # The naive 24 h period sent before: for comparison only
-        naive_xml = old_request(
-            [tag], start.isoformat(), end.isoformat(), client.datasource, 24 * 3600 * 10
+        # The elapsed period (23 or 25 h): for comparison only, IP.21 returned no rows live
+        elapsed = int((end.tz_localize(tz) - day).total_seconds())
+        elapsed_xml = old_request(
+            [tag], start.isoformat(), end.isoformat(), client.datasource, elapsed * 10
         )
-        naive = frames_by_tag(post(client, naive_xml), [tag]).get(tag)
-        naive_stamps = [] if naive is None else [str(t) for t in naive.index]
-        print(f"  [INFO] {tag} with a 24 h period: {naive_stamps}")
+        rows = frames_by_tag(post(client, elapsed_xml), [tag]).get(tag)
+        elapsed_stamps = [] if rows is None else [str(t) for t in rows.index]
+        print(f"  [INFO] {tag} with the elapsed period ({elapsed} s): {elapsed_stamps}")
 
     probe_repeated_hour(client, tags[0], tz)
 
@@ -435,15 +452,40 @@ class RequestLog:
         self.hooks.remove(self)
 
 
-def check_re_read_rounds(client: AspenClient, n_tags: int, hours: float) -> None:
+def tags_with_values(client: AspenClient, tags: list[str], wanted: int, end) -> list[str]:
+    """Up to `wanted` tags with a value in the 30 minutes before end, one read per tag."""
+    start = (end - pd.Timedelta(minutes=30)).isoformat()
+    found: list[str] = []
+    for tag in tags:
+        if len(found) >= wanted:
+            break
+        try:
+            df = client.read([tag], start=start, end=end.isoformat(), output=OutputFormat.DATAFRAME)
+        except Exception as e:
+            print(f"  [INFO] read of {tag} failed, tag dropped: {type(e).__name__}: {e}")
+            continue
+        if tag in df.columns and df[tag].notna().any():
+            found.append(tag)
+    return found
+
+
+def check_re_read_rounds(client: AspenClient, test_tag: str, n_tags: int, hours: float) -> None:
     limit = 10
     print(f"\n=== 6. Re-reads after a shared row limit: {n_tags} tags, limit={limit}")
-    tags = client.search("*", limit=n_tags)
-    if len(tags) < 2:
-        print(f"  [SKIP] search('*') returned {len(tags)} tag(s)")
-        return
     end = server_now(client.server_timezone).replace(microsecond=0)
     span = {"start": (end - pd.Timedelta(hours=hours)).isoformat(), "end": end.isoformat()}
+    # Tags like the test tags; system records ('#...', names with spaces) have no history
+    pattern = test_tag[:3] + "*"
+    candidates = [
+        t
+        for t in client.search(pattern, limit=max(50, n_tags * 5))
+        if not t.startswith("#") and " " not in t
+    ]
+    tags = tags_with_values(client, candidates[: min(n_tags * 3, 60)], n_tags, end)
+    print(f"  [INFO] {len(tags)} tags with values in the range, from search({pattern!r})")
+    if len(tags) < 2:
+        print(f"  [SKIP] search({pattern!r}) gave {len(tags)} tag(s) with values")
+        return
     sample = tags[:: max(1, len(tags) // 5)][:5]
 
     for read_type, extra in ((ReaderType.RAW, {}), (ReaderType.AVG, {"interval": 60})):
@@ -525,7 +567,7 @@ def main() -> None:
         check_row_limit(client, numeric, *span, args.limit)
         check_dst_period(client, numeric, tz)
         probe_no_data_shapes(client, args.no_data_tag or tags[0])
-        check_re_read_rounds(client, args.round_tags, args.hours)
+        check_re_read_rounds(client, tags[0], args.round_tags, args.hours)
         if args.batch_tags:
             measure_batches(client, args.batch_tags, args.chunk, args.hours)
 

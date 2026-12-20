@@ -31,9 +31,9 @@ from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import (
     SqlDescriptionQueryBuilder,
     SqlSearchQueryBuilder,
-    checked_aggregate_period,
     effective_pattern,
     pattern_matcher,
+    wall_clock_period,
 )
 from .retry import send
 from .utils import (
@@ -851,7 +851,7 @@ class AspenClient:
             raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
         if read_type in _AGGREGATE_TYPES and interval is None:
             # Raises before any request if the period sent would be under 1 second
-            checked_aggregate_period(start_ts.isoformat(), end_ts.isoformat(), tz)
+            wall_clock_period(start_ts.isoformat(), end_ts.isoformat())
 
         return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 

@@ -235,7 +235,7 @@ def detect_features() -> dict[str, bool]:
             query_builder.SqlAggregatesQueryBuilder.build, "max_rows"
         ),
         "re-reads in rounds": hasattr(base_reader, "_round_row_limit"),
-        "DST elapsed aggregate periods": hasattr(query_builder, "elapsed_time"),
+        "wall-clock aggregate periods": hasattr(query_builder, "wall_clock_period"),
         "empty-body handling": hasattr(errors, "sql_response_json"),
     }
 
@@ -244,7 +244,7 @@ SEARCH_MAX_TAGS = "search max_tags and exact-first"
 SEARCH_PATTERNS = "search pattern rule (substring)"
 AGG_LIMIT = "aggregate row limit, response=Record"
 ROUNDS = "re-reads in rounds"
-DST = "DST elapsed aggregate periods"
+WALL_CLOCK = "wall-clock aggregate periods"
 EMPTY_BODY = "empty-body handling"
 
 
@@ -828,14 +828,21 @@ def section_timezones(ctx: Context) -> None:
         start = day.tz_localize(None)
         end = start + pd.Timedelta(days=1)
         hours = (end.tz_localize(tz) - day).total_seconds() / 3600
-        df = ctx.read([ctx.agg_tag], start=str(start), end=str(end), read_type=ReaderType.AVG)
+        with ctx.log.capture() as sent:
+            df = ctx.read([ctx.agg_tag], start=str(start), end=str(end), read_type=ReaderType.AVG)
+        periods = [q.get("period_s", "?") for q in sent if q["endpoint"] == "SQL"]
         stamps = [str(t) for t in wall_clock(df.index)]
-        r.info(f"AVG without interval over {start:%Y-%m-%d} ({hours:g} h)", stamps)
-        if ctx.features[DST]:
+        r.info(
+            f"AVG without interval over {start:%Y-%m-%d} ({hours:g} h)",
+            f"period sent: {periods} s; stamps {stamps}",
+        )
+        if ctx.features[WALL_CLOCK]:
+            # IP.21 computes periods on wall-clock time: 24 h even on a 23 or 25 hour day
+            r.check("period sent is the wall-clock 24 h", periods == [str(24 * 3600)], periods)
             ok = len(df) == 1 and wall_clock(df.index)[0] == end
-            r.check(f"one value stamped at {end}", ok)
+            r.check(f"one value stamped at {end}", ok, stamps)
         else:
-            r.skip(f"one value stamped at {end}", f"no {DST} in this build")
+            r.skip(f"one value stamped at {end}", f"no {WALL_CLOCK} in this build")
 
     with r.guard("aggregate ending in the repeated hour"):
         if ctx.agg_tag is None:
@@ -867,9 +874,14 @@ def section_timezones(ctx: Context) -> None:
         second = int((2 * pd.Timedelta(hours=1) + length).total_seconds())
         r.info(
             f"AVG without interval, {start} to {end}",
-            f"period sent: {periods} s (first occurrence = {first} s, "
-            f"second = {second} s); result {records}",
+            f"period sent: {periods} s (wall clock = {first} s, "
+            f"elapsed to the second occurrence = {second} s); result {records}",
         )
+        if ctx.features[WALL_CLOCK]:
+            r.check("period sent is the wall-clock difference", periods == [str(first)], periods)
+            r.check("one value returned", len(records) == 1, len(records))
+        else:
+            r.skip("wall-clock period in the repeated hour", f"no {WALL_CLOCK} in this build")
         samples = ctx.read(
             [ctx.agg_tag],
             start=str(start),
