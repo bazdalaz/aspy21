@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -329,6 +330,32 @@ class TestQueryBuilder:
         root = build_xml(start="2025-10-26 00:00:00", end="2025-10-27 00:00:00")
 
         assert f"period = {24 * 3600 * 10}" in (root.text or "")
+
+    def test_range_and_period_use_the_same_server_times(self):
+        """Aware UTC ends are converted once: the range and the period agree (24 h)."""
+        sql = (
+            build_xml(
+                start="2025-10-25T22:00:00Z",
+                end="2025-10-26T23:00:00Z",
+                server_timezone="Europe/Berlin",
+            ).text
+            or ""
+        )
+
+        assert "BETWEEN '26-Oct-25 00:00:00' AND '27-Oct-25 00:00:00'" in sql
+        assert f"period = {24 * 3600 * 10}" in sql
+
+    def test_aware_times_without_server_timezone_use_this_machines_zone(self, monkeypatch):
+        monkeypatch.setenv("TZ", "Europe/Berlin")
+        time.tzset()
+        try:
+            sql = build_xml(start="2025-10-25T22:00:00Z", end="2025-10-26T23:00:00Z").text or ""
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+        assert "BETWEEN '26-Oct-25 00:00:00' AND '27-Oct-25 00:00:00'" in sql
+        assert f"period = {24 * 3600 * 10}" in sql
 
     def test_builder_converts_aware_times_to_server_time(self):
         """00:00 +02:00 to 04:00 +01:00 is 00:00-04:00 server time: 4 h on the clock."""

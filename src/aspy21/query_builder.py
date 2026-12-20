@@ -424,14 +424,18 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             with_description: Include ip_description field in response
             include_status: Include status field in response (not supported for aggregates)
             max_rows: Maximum number of rows in the whole result (0 = no limit, m left out)
-            server_timezone: Server time zone, used only to convert aware start and end;
-                a period without interval is the wall-clock difference from start to end,
-                as IP.21 computes it (see wall_clock_period())
+            server_timezone: Server time zone, to convert aware start and end to naive
+                server time (this machine's zone when None) before both the time range
+                and the period are built; a period without interval is the wall-clock
+                difference from start to end, as IP.21 computes it (see wall_clock_period())
 
         Returns:
             XML query string for SQL endpoint
         """
         tags_list = [tags] if isinstance(tags, str) else tags
+        # Naive server time once, so the BETWEEN range and the period agree
+        start = to_server_time(start, server_timezone).isoformat()
+        end = to_server_time(end, server_timezone).isoformat()
 
         # Period in tenths of seconds: the interval (several values), or start to end
         # (one value)
@@ -440,7 +444,7 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             logger.debug(f"Using interval={interval}s, period={period_tenths} tenths of seconds")
         else:
             # read() checks this first; a period of 0 must never reach IP.21
-            period_seconds = int(wall_clock_period(start, end, server_timezone).total_seconds())
+            period_seconds = int(wall_clock_period(start, end).total_seconds())
             period_tenths = period_seconds * 10
             logger.debug(f"Period from time range: {period_seconds}s = {period_tenths} tenths")
 
