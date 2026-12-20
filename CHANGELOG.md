@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Security
 - Clients sharing one `AspenCache` with different credentials no longer get each other's
   cached reads and searches. Cache keys include the credentials: a keyed digest of an
@@ -20,13 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AspenClient` logs a warning when `verify_ssl=False`, and when credentials (`auth`, or
   credentials in `base_url`, or the auth of a provided `http_client`) are sent over a
   plain `http://` base URL, in clear text, at creation or when `base_url` is changed
-- README: `DEBUG` logs contain full SQL queries and returned values
+- README now warns that `DEBUG` logs contain full SQL queries and returned values
 - All requests of one `read()` or `search()` call, retries and the read of a hybrid
   search included, use the credentials the call started with, and its result is cached
-  under those credentials. Changing the
-  auth of a shared `http_client` from another thread during a read could send it with the
-  other user's credentials, or store one user's result under the other user's identity
-  and serve it to them. Changing `base_url`, `datasource` or `server_timezone` while
+  under those credentials. Changing the auth of a shared `http_client` from another
+  thread during a read could send it with the other user's credentials, or store one
+  user's result under the other user's identity and serve it to them. Changing `base_url`,
+  `datasource` or `server_timezone` while
   other threads use the client is not supported; as a best-effort guard, a call that sees
   such a change during its run does not cache its result
 
@@ -37,18 +39,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are left out of the output. It picks the aggregate tag by a short probe,
   skips the aggregate checks when no test tag returns values, and prints the git commit
   and branch of the checkout
-- `search(max_tags=...)`: in hybrid mode (with `start`), the maximum number of tags read
-  (default: up to 10,000). Like `limit`, it takes a whole number of at least 1 (a float
-  such as `10.0` is accepted). Raises `ValueError` without `start`, where `limit` caps the
-  tags
+- `search(max_tags=...)` (see Changed): in hybrid mode (with `start`), the maximum number
+  of tags read (default: up to 10,000). Like `limit`, it takes a whole number of at least
+  1 (a float such as `10.0` is accepted). Raises `ValueError` without `start`, where
+  `limit` caps the tags
+- `scripts/check_search_patterns.py` checks pattern matching against a live server
 
 ### Changed
 - Breaking: `read()` (and hybrid `search()`, which reads through it) returns numeric tags as
   numbers. Values used to be the server's padded strings (`"    52.8"`) in both DataFrame
   and JSON output. Now values are stripped and `""`, `"nan"` (any case), a run of `?`
   (`"????????"`, which IP.21 sends for a value it cannot format, such as a bad or
-  unavailable value) and nulls are missing; a tag whose other values are all plain decimals has `float` values (a
-  `float64` column), and any other tag, such as a phase tag, has its values as stripped
+  unavailable value) and nulls are missing; a tag whose other values are all plain
+  decimals has `float` values (a `float64` column), and any other tag, such as a phase
+  tag, has its values as stripped
   `str`. A plain decimal is an optional sign and digits with an optional fraction, with
   at most 15 significant digits: an exponent (`1E5`), `inf`, a thousands separator, a
   leading zero before another digit (`007`) or more significant digits (a long batch ID)
@@ -64,10 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values
 - `read()` and `search()` raise `ValueError` for invalid arguments before checking the
   cache or sending a request: `end` without `start`; `start` or `end` with
-  `read_type=SNAPSHOT`; `end` before `start`; an aggregate read without `interval` that
-  covers less than one second; an `interval` that is not a positive whole number of
-  seconds; a `limit` below 1 or not a whole number (`limit=0` is no longer accepted).
-  Whole-number floats such as `600.0` (numpy floats included) are accepted and sent as
+  `read_type=SNAPSHOT`; `end` before `start`; an aggregate read without `interval` whose
+  wall-clock span (`end` - `start` in server time) is under one second; an `interval`
+  that is not a positive whole number of seconds; a `limit` below 1 or not a whole number
+  (`limit=0` is no longer accepted, and `search(limit=0)` no longer returns no tags).
+  Before, `end` without `start`, or `read_type=SNAPSHOT` with a time range, returned the
+  current values stamped with the current time and, with the cache on and a past `end`,
+  cached them as history for 24 hours; a negative, zero or fractional `interval` and a
+  negative `limit` were sent to IP.21 (`interval=0.5` became `period=0`, `limit=-1`
+  became `m="-1"`). Whole-number floats such as `600.0` (numpy floats included) are
+  accepted and sent as
   integers, so `interval=600` and `interval=600.0` share a cache entry; bools, fractional,
   `nan` and `inf` values are rejected. `search()` checks the read arguments in hybrid mode
   before searching
@@ -89,10 +99,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `description="pump*"` now means "starts with pump" (it used to match "pump" anywhere);
     `"*pump"` still means "ends with pump"
   - `_` and `%` in patterns are literal: `search("FIC_101", description=...)` no longer
-    matches `FICX101`, and a pattern with `_` now matches as a substring like any other
+    matches `FICX101`, and a pattern with `_` now matches as a substring like any other.
+    A description search with a tag pattern containing `_` used to treat `_` as "any
+    character" and match the whole name instead of a substring
   - `case_sensitive=True` now compares case, on both endpoints (it used to only turn off
     filtering). IP.21 stores tag names upper case, so a lower-case pattern with
-    `case_sensitive=True` finds nothing on such servers
+    `case_sensitive=True` finds nothing on such servers. `case_sensitive=False` now
+    filters Browse results for patterns with wildcards too (it used to filter only
+    patterns without). The `search()` docstring and README no longer claim that
+    description matching is case-insensitive on the server
   - Results are filtered on the client after the server applies `limit`, so a search can
     return fewer than `limit` tags even when more match
   - A tag pattern without wildcards is sent to the Browse endpoint as `*pattern*`, so
@@ -114,12 +129,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names-only search or in hybrid mode). If that request fails (no SQL rights, an HTTP
   error status, an IP.21 error), the tags are returned with empty descriptions, a
   warning is logged and the result is not cached
-- `read()` with `end` but no `start`, or with `read_type=SNAPSHOT` and a time range,
-  returned the current values stamped with the current time and, with the cache on and a
-  past `end`, cached them as history for 24 hours
-- Negative, zero or fractional `interval` and negative `limit` values were sent to IP.21
-  (for example `interval=0.5` became `period=0`, `limit=-1` became `m="-1"`)
-- `search(limit=0)` returned no tags
 - Empty search results are no longer cached, as for reads
 - Cache keys use the full SHA-256 digest instead of its first 64 bits
 - `read()` reads a tag listed more than once (also in a different case) once, under its
@@ -158,9 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An aggregate read without `interval` uses the wall-clock difference from `start` to `end`
   (in server local time) as its period, as IP.21 does, also on a day on which clocks change:
   a 25-hour day has a period of 24 hours. Verified on a live server: the elapsed period
-  returned no rows. Timezone-aware times are converted to server time first. A wall-clock
-  difference under one second raises `ValueError` before any request instead of sending a
-  period of 0
+  returned no rows. Timezone-aware times are converted to server time first (a span
+  under one second raises `ValueError`, see Changed)
 - An IP.21 error reported after partial results raises `AspenSqlError`; the partial results
   were returned and the error ignored. An error reported as
   `{"data": {"result": {"er": ..., "es": ...}}}` raises with its message
@@ -170,19 +178,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result object that reports no error (`{"result": {"er": 0}}`) still mean no data. Records without a tag name, snapshot
   items that are not records, and malformed description search rows are skipped with a
   warning
-- A description search with a tag pattern containing `_` treated `_` as "any character"
-  and matched the whole name instead of a substring
-- `case_sensitive=False` filtered Browse results only when the pattern had no wildcards
-- `search("FIC101", limit=1)` could return another tag containing `FIC101` instead of
-  `FIC101` itself. For a pattern without wildcards, exact name matches now come first
-- The `search()` docstring and README no longer claim that description matching is
-  case-insensitive on the server
+- `search("FIC101", limit=1)` returns `FIC101` itself, not another tag containing
+  `FIC101`: for a pattern without wildcards, exact name matches now come first
 - Search results with a name that is not a string are skipped with a warning instead of
   raising `AttributeError`; a description that is not a string is read as empty
-- `?` in a tag-name search (Browse endpoint) matched nothing: the endpoint does not treat
-  `?` as a wildcard. It is now sent as `*`, and the client keeps only names where `?`
-  stands for exactly one character
-- New `scripts/check_search_patterns.py` checks pattern matching against a live server
+- `?` in a tag-name search (Browse endpoint) now works: the endpoint does not treat `?` as
+  a wildcard and matched nothing, so it is sent as `*` and the client keeps only names
+  where `?` stands for exactly one character
 
 ### Documentation
 - `.env.example` documents every variable the examples and scripts read, with the live check
@@ -571,7 +573,8 @@ pip install aspy21
 
 This is the first stable release. The API is considered stable and follows semantic versioning. Breaking changes will only occur in major version updates (e.g., 1.0.0).
 
-[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/bazdalaz/aspy21/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/bazdalaz/aspy21/compare/v0.0.13...v0.1.0
 [0.0.13]: https://github.com/bazdalaz/aspy21/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/bazdalaz/aspy21/compare/v0.0.11...v0.0.12
