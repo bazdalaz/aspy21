@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Security
 - Clients sharing one `AspenCache` with different credentials no longer get each other's
   cached reads and searches. Cache keys include the credentials: a keyed digest of an
@@ -571,7 +573,8 @@ pip install aspy21
 
 This is the first stable release. The API is considered stable and follows semantic versioning. Breaking changes will only occur in major version updates (e.g., 1.0.0).
 
-[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/bazdalaz/aspy21/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/bazdalaz/aspy21/compare/v0.0.13...v0.1.0
 [0.0.13]: https://github.com/bazdalaz/aspy21/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/bazdalaz/aspy21/compare/v0.0.11...v0.0.12
