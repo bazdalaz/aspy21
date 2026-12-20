@@ -88,7 +88,7 @@ def test_aggregates_match_tag_case_insensitively():
 
 
 def test_read_with_lowercase_tag(mock_api):
-    """The production case: every lowercase tag was reported as having no data."""
+    """The real-world case: every lowercase tag was reported as having no data."""
     mock_api.post(f"{BASE_URL}/SQL").mock(
         return_value=httpx.Response(
             200,
