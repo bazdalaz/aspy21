@@ -1,4 +1,4 @@
-"""Checks of the code examples in the Markdown files and in public docstrings."""
+"""Checks of the code examples in the public Markdown files and in public docstrings."""
 
 from __future__ import annotations
 
@@ -14,13 +14,18 @@ import pytest
 import aspy21
 
 ROOT = Path(__file__).parent.parent
-# Every Markdown file users read; CHANGELOG describes past versions
-MARKDOWN = sorted(
-    path
-    for folder in (ROOT, ROOT / "docs", ROOT / "examples")
-    for path in folder.glob("*.md")
-    if path.name != "CHANGELOG.md"
-)
+# The Markdown files users read; CHANGELOG describes past versions. Listed by name, so
+# untracked local files are not checked
+MARKDOWN = [
+    ROOT / name
+    for name in (
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "docs/BENCHMARKS.md",
+        "examples/README.md",
+    )
+]
 ENUMS = (aspy21.IncludeFields, aspy21.OutputFormat, aspy21.ReaderType)
 
 
