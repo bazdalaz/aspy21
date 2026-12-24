@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JSON output is faster, with the same records. A `read()` of 116,400 raw rows (6 tags) takes
   about 0.26 s instead of 0.56 s in the benchmark, which uses a mocked server, so this is
   client time only. Wide snapshots and reads of many tags are faster as well
+- README and docstring examples use `https://` base URLs, so copied code does not send
+  credentials in clear text
+- `examples/basic_usage.py` and `examples/search_and_read.py` read the last hour instead of
+  a fixed date, and use `ASPEN_SERVER_TIMEZONE` when set
+
+### Fixed
+- `examples/basic_usage.py` failed to find tags written as `tag1, tag2` in
+  `ASPEN_TEST_TAGS`, as in `.env.example`. It now strips the names, exits when there are
+  none, and warns when an `ASPEN_*` environment variable differs from `.env`
 
 ## [0.2.0] - 2026-12-20
 

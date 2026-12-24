@@ -2,7 +2,9 @@
 
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -26,6 +28,7 @@ base_url = os.getenv("ASPEN_BASE_URL")
 username = os.getenv("ASPEN_USERNAME")
 password = os.getenv("ASPEN_PASSWORD")
 datasource = os.getenv("ASPEN_DATASOURCE", "")
+server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
 
 # Validate required variables
 if not all([base_url, username, password, datasource]):
@@ -41,10 +44,19 @@ assert password is not None
 
 # Create client using context manager
 try:
+    # The last hour. The offset in these strings lets read() convert them to server time;
+    # without ASPEN_SERVER_TIMEZONE, this machine must be in the server's time zone
+    zone = ZoneInfo(server_timezone) if server_timezone else None
+    now = datetime.now(UTC)
+    start = (now - timedelta(hours=1)).astimezone(zone).isoformat(timespec="seconds")
+    end = now.astimezone(zone).isoformat(timespec="seconds")
+    print(f"Time range: {start} to {end}\n")
+
     with AspenClient(
         base_url=base_url,
         auth=(username, password),
         datasource=datasource,
+        server_timezone=server_timezone,
     ) as client:
         # Example 1: Search and read separately
         print("Example 1: Search for tags and read their data separately")
@@ -64,8 +76,8 @@ try:
             print("\nReading last hour of data...")
             result = client.read(
                 tag_names,
-                start="1-NOV-25 8:00:00",
-                end="1-NOV-25 9:00:00",
+                start=start,
+                end=end,
                 # read_type=ReaderType.RAW,
                 output=OutputFormat.DATAFRAME,
             )
@@ -86,8 +98,8 @@ try:
         result = client.search(
             tag="NAI*",
             max_tags=5,  # tags to read; limit would be rows per tag
-            start="1-NOV-25 8:00:00",
-            end="1-NOV-25 9:00:00",
+            start=start,
+            end=end,
             read_type=ReaderType.INT,
             interval=600,  # 10 minute
             output=OutputFormat.DATAFRAME,
@@ -112,8 +124,8 @@ try:
         result = client.search(
             description="V1-01",
             max_tags=5,  # tags to read; limit would be rows per tag
-            start="1-NOV-25 8:00:00",
-            end="1-NOV-25 9:00:00",
+            start=start,
+            end=end,
             read_type=ReaderType.INT,
             interval=3600,  # 1 hour
             output=OutputFormat.DATAFRAME,
@@ -160,8 +172,8 @@ try:
             print("\nReading raw data...")
             result = client.read(
                 selected_tags[:3],  # Limit to first 3 for demo
-                start="2025-01-31 08:00:00",
-                end="2025-01-31 09:00:00",
+                start=start,
+                end=end,
                 read_type=ReaderType.RAW,
                 output=OutputFormat.DATAFRAME,
             )

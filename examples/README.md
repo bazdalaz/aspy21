@@ -11,7 +11,7 @@ This directory contains example scripts demonstrating how to use aspy21.
 
 2. Edit `.env` with your actual Aspen server details:
    ```env
-   ASPEN_BASE_URL=http://YOUR_SERVER/ProcessData/AtProcessDataREST.dll
+   ASPEN_BASE_URL=https://YOUR_SERVER/ProcessData/AtProcessDataREST.dll
    ASPEN_USERNAME=yourusername
    ASPEN_PASSWORD=yourpassword
    ASPEN_DATASOURCE=datasource_name
@@ -49,7 +49,8 @@ python examples/basic_usage.py
 - Configures logging level based on `ASPEN_LOG_LEVEL`
 - Creates an AspenClient with context manager (auto-cleanup)
 - Reads test tags specified in `ASPEN_TEST_TAGS` environment variable
-- Retrieves data for 1-hour period (1-NOV-25 8:00-9:00)
+- Retrieves data for the last hour and prints the time range
+- Warns when an `ASPEN_*` environment variable differs from `.env` (the environment wins)
 - Outputs results as a pandas DataFrame
 - Demonstrates proper error handling with try/except
 
@@ -61,7 +62,9 @@ python examples/basic_usage.py
 - `ASPEN_TIMEOUT` - Request timeout in seconds (default: 60.0)
 - `ASPEN_VERIFY_SSL` - SSL certificate verification (default: True)
 - `ASPEN_LOG_LEVEL` - Logging level (INFO, DEBUG, etc.)
-- `ASPEN_TEST_TAGS` - Comma-separated list of tag names to read
+- `ASPEN_TEST_TAGS` - Comma-separated list of tag names to read (required)
+- `ASPEN_SERVER_TIMEZONE` - IANA time zone of the server (unset: this machine's zone, which
+  must then match the server's)
 
 ### caching_example.py
 
@@ -119,6 +122,10 @@ python examples/search_and_read.py
 ```
 
 **What it does:**
+
+All reads cover the last hour, computed as in `basic_usage.py` (including
+`ASPEN_SERVER_TIMEZONE`).
+
 - **Example 1**: Search for tags matching pattern, get tag names, then read data separately
   - Uses `include=IncludeFields.NONE` to return `list[str]` of tag names
   - Reads 1 hour of raw data for found tags
@@ -176,7 +183,7 @@ configure_logging("INFO")
 
 # Connect to Aspen using context manager (recommended)
 with AspenClient(
-    base_url="http://your-server/ProcessData/AtProcessDataREST.dll",
+    base_url="https://your-server/ProcessData/AtProcessDataREST.dll",
     auth=("your-username", "your-password"),
     datasource="IP21",  # Required for historical reads
 ) as client:

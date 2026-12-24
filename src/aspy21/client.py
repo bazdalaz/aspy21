@@ -388,7 +388,7 @@ class AspenClient:
             With custom HTTP client (timeout, verify_ssl and auth are set on it):
                 >>> http = httpx.Client(timeout=60.0, verify=False, auth=("user", "pass"))
                 >>> aspen = AspenClient(
-                ...     "http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+                ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
                 ...     datasource="IP21",
                 ...     http_client=http,
                 ... )
