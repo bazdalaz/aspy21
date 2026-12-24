@@ -175,7 +175,7 @@ class TestReadIntervalAndLimit:
 
     def test_numpy_integers_accepted(self, routes):
         with _client() as client:
-            client.read(
+            client.read(  # pyright: ignore[reportCallIssue]
                 ["TAG1"],
                 start=START,
                 end=END,

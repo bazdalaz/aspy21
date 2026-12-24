@@ -183,13 +183,18 @@ def test_git_revision_without_git(check_release, monkeypatch):
     assert check_release.git_revision() == ""
 
 
-def browse_with(names):
-    def handler(request: httpx.Request) -> httpx.Response:
-        handler.urls.append(str(request.url))
-        return httpx.Response(200, json={"data": {"tags": [{"t": n, "n": "d"} for n in names]}})
+class BrowseHandler:
+    """Browse handler returning the given names and recording the requested URLs."""
 
-    handler.urls = []
-    return handler
+    def __init__(self, names: list[str]) -> None:
+        self.names = names
+        self.urls: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.urls.append(str(request.url))
+        return httpx.Response(
+            200, json={"data": {"tags": [{"t": n, "n": "d"} for n in self.names]}}
+        )
 
 
 def raw_for(with_values, failing=()):
@@ -218,7 +223,7 @@ def many_tags_out(check_release, env, mock_server, capsys, browse, sql):
 
 
 def test_many_tags_pattern_filters_and_values(check_release, env, mock_server, capsys):
-    browse = browse_with(["#sys", "tag with space", "tag_empty", "tag_c", "tag_d", "tag_e"])
+    browse = BrowseHandler(["#sys", "tag with space", "tag_empty", "tag_c", "tag_d", "tag_e"])
     sql = raw_for(["tag_c", "tag_d", "tag_e"])
     out = many_tags_out(check_release, env, mock_server, capsys, browse, sql)
     assert "section rowlimits stopped" not in out
@@ -233,7 +238,7 @@ def test_many_tags_pattern_filters_and_values(check_release, env, mock_server, c
 
 
 def test_many_tags_one_failing_tag_only_drops_itself(check_release, env, mock_server, capsys):
-    browse = browse_with(["tag_bad", "tag_c", "tag_d"])
+    browse = BrowseHandler(["tag_bad", "tag_c", "tag_d"])
     sql = raw_for(["tag_c", "tag_d"], failing=["tag_bad"])
     out = many_tags_out(check_release, env, mock_server, capsys, browse, sql)
     assert "read of tag_bad failed, tag dropped" in out
@@ -242,7 +247,7 @@ def test_many_tags_one_failing_tag_only_drops_itself(check_release, env, mock_se
 
 def test_many_tags_skips_when_fewer_than_two_have_values(check_release, env, mock_server, capsys):
     out = many_tags_out(
-        check_release, env, mock_server, capsys, browse_with(["tag_c", "#x"]), raw_for(["tag_c"])
+        check_release, env, mock_server, capsys, BrowseHandler(["tag_c", "#x"]), raw_for(["tag_c"])
     )
     assert "re-reads over many tags" in out
     assert "section rowlimits stopped" not in out
