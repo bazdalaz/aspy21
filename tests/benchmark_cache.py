@@ -1,8 +1,6 @@
 """Performance benchmarks for cache operations.
 
-This module validates the performance claims in README.md:
-- API calls reduced by 60-80% for repeated queries
-- Query response time: 10-100x faster for cached data
+The server is mocked, so the times are client time only (see docs/BENCHMARKS.md).
 
 Run with: pytest tests/benchmark_cache.py --benchmark-only
 """
@@ -57,7 +55,7 @@ class TestCachePerformance:
     """Benchmarks for cache hit/miss performance."""
 
     def test_benchmark_cache_miss_vs_hit(self, benchmark, mock_fast_api):
-        """Benchmark: Cache miss vs cache hit (validates 10-100x claim)."""
+        """Benchmark: Cache hit after a first read."""
         client = AspenClient(
             base_url="https://aspen.local/ProcessData",
             datasource="IP21",
@@ -189,10 +187,7 @@ class TestReadPerformance:
         client.close()
 
     def test_benchmark_read_with_cache_warm(self, benchmark, mock_fast_api):
-        """Benchmark: Repeated read with cache (warm cache, cache hit).
-
-        This validates the "10-100x faster" claim in README.md
-        """
+        """Benchmark: Repeated read with cache (warm cache, cache hit)."""
         client = AspenClient(
             base_url="https://aspen.local/ProcessData",
             datasource="IP21",
@@ -273,7 +268,7 @@ class TestCacheScalability:
         assert result == "value_500"
 
     def test_benchmark_cache_hit_rate_simulation(self, benchmark, mock_fast_api):
-        """Benchmark: Simulate realistic workload (validates 60-80% reduction claim).
+        """Benchmark: 10 queries repeated 5 times each.
 
         This test doesn't assert exact counts since benchmark runs multiple iterations.
         Instead, it validates hit rate percentage which should remain consistent.
