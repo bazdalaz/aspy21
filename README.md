@@ -280,7 +280,9 @@ df = client.read(
 ```
 
 - Status and description columns are named `<tag>_status` and `<tag>_description` and
-  follow their tag's column
+  follow their tag's column. A DataFrame cannot hold both such a column and a requested tag of
+  the same name (`PUMP` and `PUMP_status` with status included): the read raises `ValueError`.
+  Use JSON output, or read the two tags in separate calls
 - Raw history can hold several values of one tag at the same timestamp. Each is kept on
   its own row, so the index of a RAW read can contain a timestamp more than once
 - Tags that returned no data have no column (DataFrame) or no records (JSON)
@@ -396,8 +398,8 @@ with AspenClient(
     )
 ```
 
-Aggregate reads (AVG, MIN, MAX, RNG) have no status: `include=IncludeFields.STATUS` adds no
-status column or field to them.
+Aggregate reads (AVG, MIN, MAX, RNG) have no status: with `include=IncludeFields.STATUS` or
+`ALL` they log a warning and add no status column or field.
 
 ---
 
@@ -508,6 +510,9 @@ with AspenClient(
     # Your code here
     pass
 ```
+
+`max_size` must be an int of at least 1, and TTLs and `historical_after` ints of at least 0;
+other values raise `ValueError`. To turn caching off, use `enabled=False`.
 
 #### Share Cache Across Clients
 
@@ -670,7 +675,7 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `tags` | list[str] | required | List of tag names to retrieve. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given. A tag listed twice (in any case) is read once, under its first spelling. A single string is rejected |
+| `tags` | list[str] | required | Tag names to retrieve: a list or any other iterable of non-empty strings, such as a pandas Index. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given. A tag listed twice (in any case) is read once, under its first spelling. A single string is rejected (type checkers expect a list) |
 | `start` | str\|None | None | Start timestamp (ISO format). With neither `start` nor `end`, current values are read (SNAPSHOT) |
 | `end` | str\|None | None | End timestamp (ISO format). Defaults to the current time when only `start` is given |
 | `interval` | int\|None | None | Seconds between interpolated values (INT), or the length of each aggregate period (AVG, MIN, MAX, RNG) |
@@ -687,8 +692,9 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 - If `output=OutputFormat.JSON`: List of dictionaries with `timestamp`, `tag`, `value`, and optional `description`/`status` fields.
 - Numeric tags have `float` values and text tags stripped `str` values, in both formats. See [Reading Several Tags](#reading-several-tags).
 
-**Raises**: `ValueError` (no tags, tags given as a string, an unknown `read_type`,
-`include` or `output`, or no `datasource`), `AspenSqlError` (IP.21 rejected the
+**Raises**: `ValueError` (no tags; tags given as a string or holding anything but non-empty
+strings; an unknown `read_type`, `include` or `output`; no `datasource`; the DataFrame column
+clash described in [Reading Several Tags](#reading-several-tags)), `AspenSqlError` (IP.21 rejected the
 query), `httpx.HTTPStatusError` and `httpx.RequestError` (after any retries). See
 [Error Handling](#error-handling).
 
