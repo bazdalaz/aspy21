@@ -1,8 +1,12 @@
 """Tests for caching functionality."""
 
+import copy
 import time
+from collections import OrderedDict
+from typing import Any
 
 import pandas as pd
+import pytest
 
 from aspy21 import AspenCache, CacheConfig
 
@@ -348,6 +352,101 @@ class TestCacheCopies:
         cache.set("test", records, key=1)
         records[0]["value"] = 99
         assert cache.get("test", key=1) == [{"value": 1}]
+
+    @pytest.mark.parametrize("nested_at", [0, 1, 2])
+    @pytest.mark.parametrize("nested", [[1, 2], {"a": [1, 2]}], ids=["list", "dict"])
+    def test_nested_value_in_any_record_is_isolated(self, nested, nested_at):
+        """One nested value among flat records, the last one included, is copied deeply."""
+        records: list[dict[str, Any]] = [{"value": 0}, {"value": 1}, {"value": 2}]
+        records[nested_at]["value"] = nested
+        expected = copy.deepcopy(records)
+
+        def change(value: Any) -> None:
+            inner = value[nested_at]["value"]
+            (inner["a"] if isinstance(inner, dict) else inner).append(99)
+
+        cache = AspenCache()
+        cache.set("test", records, key=1)
+        change(records)
+        first = cache.get("test", key=1)
+        assert first == expected
+        change(first)
+        assert cache.get("test", key=1) == expected
+
+    def test_adding_and_removing_fields_is_isolated(self):
+        cache = AspenCache()
+        records: list[dict[str, Any]] = [{"tag": "T1", "value": 1.5}, {"tag": "T2", "value": None}]
+        expected = copy.deepcopy(records)
+        cache.set("test", records, key=1)
+        records[0]["extra"] = 1
+        del records[1]
+        first = cache.get("test", key=1)
+        assert isinstance(first, list)
+        assert first == expected
+        del first[0]["value"]
+        first[1]["extra"] = 1
+        first.clear()
+        assert cache.get("test", key=1) == expected
+
+    @pytest.mark.parametrize("in_key", [False, True], ids=["value", "key"])
+    def test_str_subclass_with_attributes_is_isolated(self, in_key):
+        """A subclass of an immutable type can hold attributes that change."""
+
+        class Label(str):
+            notes: list[str]
+
+        label = Label("T1")
+        label.notes = []
+        cache = AspenCache()
+        cache.set("test", [{label: 1} if in_key else {"tag": label}], key=1)
+        label.notes.append("changed")
+
+        def cached_label() -> Label:
+            record = cache.get("test", key=1)[0]  # type: ignore[index]
+            return next(iter(record if in_key else record.values()))
+
+        first = cached_label()
+        assert type(first) is Label
+        assert first.notes == []
+        first.notes.append("changed")
+        assert cached_label().notes == []
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [],
+            {},
+            "text",
+            ["T1", "T2"],
+            [{}],
+            [{"name": "T1", "description": ""}],
+            [{"a": 1, "b": 1.0, "c": True, "d": None, "e": "x"}],
+            [{"a": 1}, None],
+            [{"a": 1}, ["b"]],
+            [OrderedDict(a=1), {"a": 1}],
+            ({"a": 1},),
+        ],
+        ids=repr,
+    )
+    def test_types_are_kept(self, value):
+        cache = AspenCache()
+        cache.set("test", value, key=1)
+        result = cache.get("test", key=1)
+        # repr tells 1, 1.0 and True apart and names container types
+        assert repr(result) == repr(value)
+        assert type(result) is type(value)
+
+    def test_dataframe_attrs_are_isolated(self):
+        cache = AspenCache()
+        df = pd.DataFrame({"a": [1]})
+        df.attrs["descriptions"] = {"T1": "one"}
+        cache.set("test", df, key=1)
+        df.attrs["descriptions"]["T1"] = "changed"
+        for _ in range(2):
+            result = cache.get("test", key=1)
+            assert isinstance(result, pd.DataFrame)
+            assert result.attrs == {"descriptions": {"T1": "one"}}
+            result.attrs["descriptions"]["T1"] = "changed"
 
 
 class TestInvalidateWhere:

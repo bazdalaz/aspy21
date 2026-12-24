@@ -7,6 +7,9 @@ This module validates the performance claims in README.md:
 Run with: pytest tests/benchmark_cache.py --benchmark-only
 """
 
+from datetime import datetime, timedelta
+from typing import Any, ClassVar
+
 import httpx
 import pandas as pd
 import pytest
@@ -315,6 +318,58 @@ class TestCacheScalability:
         hit_rate = benchmark(workload)
         # Hit rate should be consistent across benchmark iterations
         assert hit_rate >= 75.0
+
+
+class TestLargeJsonCache:
+    """Benchmarks for caching a large JSON read (116,400 records)."""
+
+    PARAMS: ClassVar[dict[str, Any]] = {
+        "tags": [f"TAG{n}" for n in range(6)],
+        "start": "2025-01-01 00:00:00",
+        "end": "2025-01-31 00:00:00",
+        "read_type": ReaderType.RAW,
+        "output": OutputFormat.JSON,
+    }
+
+    @pytest.fixture
+    def mock_large_api(self, respx_mock):
+        """Mock API returning 19,400 rows for each of 6 tags."""
+        first = datetime(2025, 1, 1)
+        times = [(first + timedelta(minutes=2 * i)).isoformat() + ".000Z" for i in range(19_400)]
+        rows = [
+            {"ts": ts, "name": tag, "value": 20.0 + i % 100 * 0.1}
+            for tag in self.PARAMS["tags"]
+            for i, ts in enumerate(times)
+        ]
+        respx_mock.post("https://aspen.local/ProcessData/SQL").mock(
+            return_value=httpx.Response(200, json=rows)
+        )
+
+    @pytest.mark.parametrize("cache", [False, True], ids=["no_cache", "cache"])
+    def test_benchmark_large_json_first_read(self, benchmark, mock_large_api, cache):
+        """Benchmark: First read of a large JSON result, with and without the cache."""
+        with AspenClient(
+            base_url="https://aspen.local/ProcessData", datasource="IP21", cache=cache
+        ) as client:
+
+            def setup():
+                client.clear_cache()  # its result must not be returned: used as arguments
+                return (), self.PARAMS
+
+            result = benchmark.pedantic(client.read, setup=setup, rounds=15)
+        assert len(result) == 116_400
+
+    def test_benchmark_large_json_hit(self, benchmark, mock_large_api):
+        """Benchmark: Cache hit of a large JSON result."""
+        with AspenClient(
+            base_url="https://aspen.local/ProcessData", datasource="IP21", cache=True
+        ) as client:
+            client.read(**self.PARAMS)
+            result = benchmark.pedantic(client.read, kwargs=self.PARAMS, rounds=30)
+            stats = client.get_cache_stats()
+        assert len(result) == 116_400
+        assert stats is not None
+        assert stats["hits"] == 30
 
 
 if __name__ == "__main__":

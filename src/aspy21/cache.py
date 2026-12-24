@@ -10,11 +10,30 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+
+# Exact types whose values cannot change, so copies may share them
+_IMMUTABLE_TYPES = frozenset({str, int, float, bool, type(None)})
+
+
+def _is_flat_records(value: Any) -> bool:
+    """Return True for a list of dicts whose keys and values are all plain immutable values.
+
+    Every record is checked, as a single nested value anywhere needs a deep copy. Types are
+    compared exactly: an instance of a subclass can hold attributes that change.
+    """
+    return (
+        type(value) is list
+        and all(kind is dict for kind in set(map(type, value)))
+        and _IMMUTABLE_TYPES.issuperset(map(type, chain.from_iterable(value)))
+        and _IMMUTABLE_TYPES.issuperset(map(type, chain.from_iterable(map(dict.values, value))))
+    )
 
 
 def _copy_value(value: Any) -> Any:
@@ -25,6 +44,9 @@ def _copy_value(value: Any) -> Any:
     """
     if isinstance(value, pd.DataFrame):
         return value.copy(deep=True)
+    if _is_flat_records(value):
+        # JSON reads: the same isolation as a deep copy, several times faster
+        return [record.copy() for record in value]
     return copy.deepcopy(value)
 
 
