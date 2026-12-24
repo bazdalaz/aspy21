@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from itertools import pairwise
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -263,6 +264,93 @@ def _is_present(value: object) -> bool:
     return pd.api.types.is_scalar(value) and not pd.isna(value)  # type: ignore[arg-type]
 
 
+def _json_values(values: list) -> list:
+    """Return column values as Python values, None where missing.
+
+    The types nearly every value has are decided without the pandas checks, which cost far
+    more per value. Anything else (NA, NaT, Decimal, numpy scalars) goes through them.
+    """
+    result: list[object] = []
+    for value in values:
+        kind = type(value)
+        if kind is float:
+            result.append(None if math.isnan(value) else value)
+        elif kind is int or kind is str or kind is bool:
+            result.append(value)
+        else:
+            result.append(_python_value(value) if _is_present(value) else None)
+    return result
+
+
+def _iso_timestamps(index: pd.Index) -> list[str]:
+    """Return each index value as text: Timestamp.isoformat(), or str() without that method.
+
+    datetime.isoformat() gives the same text as Timestamp.isoformat() and is faster, but has
+    no nanoseconds. Both choose the precision per value, unlike vectorized formatting.
+    """
+    if isinstance(index, pd.DatetimeIndex) and not index.hasnans:
+        times = cast(Any, index)  # the type stubs lack some DatetimeIndex attributes
+        if not times.nanosecond.any():
+            try:
+                return [time.isoformat() for time in times.to_pydatetime()]
+            except (ValueError, OverflowError):
+                pass  # a year that datetime cannot hold
+    return [time.isoformat() if hasattr(time, "isoformat") else str(time) for time in index]
+
+
+def _occurrences(frame: pd.DataFrame) -> np.ndarray:
+    """Number each row within its timestamp (see _merge_frames)."""
+    index = frame.index
+    if isinstance(index, pd.DatetimeIndex) and index.is_unique and not index.hasnans:
+        return np.zeros(len(index), dtype=np.int64)
+    return frame.groupby(level=0).cumcount().to_numpy()
+
+
+def _integer_times(indexes: list[pd.Index]) -> np.ndarray | None:
+    """Return the times of all indexes as comparable integers, None if they have none.
+
+    The integers are comparable when all indexes share one time zone and unit. NaT has no
+    place in time order, so an index holding it does not qualify.
+    """
+    parts = []
+    kinds = set()
+    for index in indexes:
+        if not isinstance(index, pd.DatetimeIndex) or index.hasnans:
+            return None
+        kinds.add(index.dtype)  # holds the unit and the time zone
+        parts.append(index.asi8)
+    return np.concatenate(parts) if len(kinds) == 1 else None
+
+
+def _time_order(
+    indexes: list[pd.Index], occurrences: list[np.ndarray], rows: list[int], positions: list[int]
+) -> list[int]:
+    """Return the order of records by time, occurrence within the time, and tag position.
+
+    Args:
+        indexes: Index of each frame
+        occurrences: Occurrence numbers of each frame's rows
+        rows: Row of each record, counted over all frames
+        positions: Tag position of each record
+
+    Returns:
+        Record numbers in sorted order; equal records keep their order
+    """
+    occurrence = np.concatenate(occurrences)
+    times = _integer_times(indexes)
+    if times is not None:
+        row = np.array(rows, dtype=np.int64)
+        return np.lexsort((np.array(positions), occurrence[row], times[row])).tolist()
+
+    # Far slower, but compares any kind of index value
+    values = [value for index in indexes for value in index]
+    numbers = occurrence.tolist()
+    keys = [
+        (values[row], numbers[row], position) for row, position in zip(rows, positions, strict=True)
+    ]
+    return sorted(range(len(keys)), key=keys.__getitem__)
+
+
 class OutputFormatter(ABC):
     """Abstract base class for output formatting strategies.
 
@@ -407,48 +495,60 @@ class JsonFormatter(OutputFormatter):
             row order of the merged DataFrame
         """
         tag_position = {tag: position for position, tag in enumerate(tags)}
-        keyed: list[tuple[tuple, dict]] = []
+        records: list[dict] = []
+        # Row (counted over all frames) and tag position of each record, to sort by. Kept as
+        # lists: numpy work per tag would slow down a snapshot with thousands of columns
+        rows: list[int] = []
+        positions: list[int] = []
+        first_row = 0
         for frame in frames:
-            # Several values of a tag at one timestamp keep their order (see _merge_frames)
-            occurrences = frame.groupby(level=0).cumcount().tolist()
+            timestamps = _iso_timestamps(frame.index)
+            frame_rows = range(first_row, first_row + len(frame))
+            first_row += len(frame)
+            columns = set(frame.columns)
             for tag in tags:
-                if tag not in frame.columns:
+                if tag not in columns:
                     continue
+                values = _json_values(frame[tag].tolist())
                 status_col = f"{tag}_status"
                 statuses = (
-                    frame[status_col].tolist()
-                    if self.include_status and status_col in frame.columns
-                    else None
+                    _json_values(frame[status_col].tolist())
+                    if self.include_status and status_col in columns
+                    else [None] * len(values)
                 )
-                for position, (idx, value) in enumerate(
-                    zip(frame.index, frame[tag].tolist(), strict=True)
+                description = tag_descriptions.get(tag, "")
+                before = len(records)
+                for row, timestamp, value, status in zip(
+                    frame_rows, timestamps, values, statuses, strict=True
                 ):
                     # A missing value has no record, unless status is requested and the
                     # point has one (often the bad-quality code): then value is None
-                    status = statuses[position] if statuses is not None else None
-                    present = _is_present(value)
-                    if not present and not _is_present(status):
+                    if value is None and status is None:
                         continue
 
                     record: dict[str, object] = {
-                        # idx is pandas Timestamp, which has isoformat method
-                        "timestamp": idx.isoformat() if hasattr(idx, "isoformat") else str(idx),
+                        "timestamp": timestamp,
                         "tag": tag,
-                        "value": _python_value(value) if present else None,
+                        "value": value,
                     }
-
-                    # Add optional fields based on configuration
                     if self.with_description:
-                        record["description"] = tag_descriptions.get(tag, "")
+                        record["description"] = description
+                    if status is not None:
+                        record["status"] = status
+                    records.append(record)
+                    rows.append(row)
+                positions += [tag_position[tag]] * (len(records) - before)
 
-                    if _is_present(status):
-                        record["status"] = _python_value(status)
-
-                    key = (idx, occurrences[position], tag_position[tag])
-                    keyed.append((key, record))
-
-        keyed.sort(key=lambda item: item[0])
-        json_data = [record for _, record in keyed]
+        json_data: list[dict] = []
+        if records:
+            # Several values of a tag at one timestamp keep their order (see _merge_frames)
+            order = _time_order(
+                [frame.index for frame in frames],
+                [_occurrences(frame) for frame in frames],
+                rows,
+                positions,
+            )
+            json_data = [records[number] for number in order]
         logger.debug(f"Converted to {len(json_data)} JSON records")
         return json_data
 

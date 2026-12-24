@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- JSON output is faster, with the same records. A `read()` of 116,400 raw rows (6 tags) takes
+  about 0.26 s instead of 0.56 s in the benchmark, which uses a mocked server, so this is
+  client time only. Wide snapshots and reads of many tags are faster as well
+
 ## [0.2.0] - 2026-12-20
 
 ### Security
