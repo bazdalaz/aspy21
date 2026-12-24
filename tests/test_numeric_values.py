@@ -20,7 +20,7 @@ from aspy21.readers.formatter import numeric_tag_values
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
-RANGE = {"start": "2025-01-01 00:00:00", "end": "2025-01-01 01:00:00"}
+RANGE: dict[str, Any] = {"start": "2025-01-01 00:00:00", "end": "2025-01-01 01:00:00"}
 
 
 def history(name: str, values: list, statuses: list | None = None) -> list[dict]:
