@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import httpx
+import pandas as pd
 import pytest
 import respx
 
-from aspy21 import AspenClient, IncludeFields, ReaderType
+from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
@@ -122,3 +123,148 @@ class TestJson:
 
         assert [record["value"] for record in data] == [1.5, 20.5]
         assert not any("status" in record for record in data)
+
+
+class TestDataFrame:
+    @respx.mock
+    @both_orders
+    @pytest.mark.parametrize("read_type", [*HISTORY, ReaderType.SNAPSHOT])
+    @pytest.mark.parametrize(
+        ("include", "other"),
+        [
+            (IncludeFields.STATUS, "pump_status"),
+            (IncludeFields.ALL, "pump_status"),
+            (IncludeFields.DESCRIPTION, "pump_description"),
+            (IncludeFields.ALL, "pump_description"),
+        ],
+    )
+    def test_clash_raises_before_any_request(self, client, read_type, include, other, reverse):
+        tags = ordered(["pump", other], reverse)
+        route = mock_sql(tags, read_type)
+
+        with pytest.raises(ValueError, match=f"'pump'.*'{other}'.*JSON.*separate"):
+            client.read(
+                tags, include=include, output=OutputFormat.DATAFRAME, **read_args(read_type)
+            )
+
+        assert not route.called
+
+    @respx.mock
+    @both_orders
+    @pytest.mark.parametrize("read_type", AGGREGATES)
+    def test_aggregates_clash_on_descriptions_only(self, client, read_type, reverse):
+        """Aggregates have no status column, so <tag>_status is an ordinary tag."""
+        tags = ordered(["pump", "pump_status"], reverse)
+        mock_sql(tags, read_type)
+
+        df = client.read(tags, include="STATUS", output="DATAFRAME", **read_args(read_type))
+
+        assert list(df.columns) == tags
+        assert df.iloc[0].to_dict() == {tag: VALUES[tag] for tag in tags}
+        with pytest.raises(ValueError, match="'pump_description'"):
+            client.read(
+                ["pump", "pump_description"],
+                include="ALL",
+                output="DATAFRAME",
+                **read_args(read_type),
+            )
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("tags", "include"),
+        [
+            (["pump", "pump_status"], IncludeFields.NONE),
+            (["pump", "pump_status"], IncludeFields.DESCRIPTION),
+            (["pump", "pump_description"], IncludeFields.STATUS),
+            (["pump_status"], IncludeFields.ALL),
+        ],
+    )
+    def test_no_error_without_a_clash_in_the_requested_fields(self, client, tags, include):
+        mock_sql(tags, ReaderType.RAW)
+
+        df = client.read(
+            tags, include=include, output=OutputFormat.DATAFRAME, **read_args(ReaderType.RAW)
+        )
+
+        assert df.columns.is_unique
+        assert [df[tag].tolist() for tag in tags] == [[VALUES[tag]] for tag in tags]
+
+    @respx.mock
+    def test_names_are_compared_as_given(self, client):
+        records = rows(["pump", "pump_status"], ReaderType.RAW)
+        respx.post(SQL_URL).mock(return_value=httpx.Response(200, json=records))
+
+        df = client.read(
+            ["pump", "PUMP_STATUS"],
+            include="STATUS",
+            output="DATAFRAME",
+            **read_args(ReaderType.RAW),
+        )
+
+        assert list(df.columns) == ["pump", "pump_status", "PUMP_STATUS", "PUMP_STATUS_status"]
+        assert df.iloc[0].tolist() == [1.5, 0, 20.5, 8]
+
+    @respx.mock
+    def test_clash_raises_before_the_cache_lookup(self, monkeypatch):
+        with AspenClient(BASE_URL, datasource="IP21", cache=True) as client:
+            assert client._cache is not None
+
+            def no_lookup(*args, **kwargs):
+                raise AssertionError("cache was read")
+
+            monkeypatch.setattr(client._cache, "get", no_lookup)
+            with pytest.raises(ValueError, match="'pump_status'"):
+                client.read(
+                    ["pump", "pump_status"],
+                    include="STATUS",
+                    output="DATAFRAME",
+                    **read_args(ReaderType.RAW),
+                )
+
+    @respx.mock
+    def test_column_names_are_plain_text(self, client):
+        """The internal status key must not reach the result."""
+        for read_type in (ReaderType.RAW, ReaderType.SNAPSHOT):
+            mock_sql(["pump"], read_type)
+            df = client.read(["pump"], include="ALL", output="DATAFRAME", **read_args(read_type))
+
+            assert list(df.columns) == ["pump", "pump_description", "pump_status"]
+            assert all(type(column) is str for column in df.columns)
+            assert df.columns.dtype == pd.Index(["pump"]).dtype
+
+
+class TestHybridSearch:
+    def mock_browse(self) -> None:
+        body = {"data": {"tags": [{"t": "pump"}, {"t": "pump_status"}]}}
+        respx.get(BROWSE_URL).mock(return_value=httpx.Response(200, json=body))
+
+    @respx.mock
+    def test_dataframe_clash_raises_after_the_search(self, client):
+        self.mock_browse()
+        route = mock_sql(["pump", "pump_status"], ReaderType.RAW)
+
+        with pytest.raises(ValueError, match="'pump_status'"):
+            client.search(
+                "pump*",
+                start=START,
+                end=END,
+                read_type=ReaderType.RAW,
+                include=IncludeFields.STATUS,
+                output=OutputFormat.DATAFRAME,
+            )
+
+        assert not route.called
+
+    @respx.mock
+    def test_json_is_correct(self, client):
+        self.mock_browse()
+        mock_sql(["pump", "pump_status"], ReaderType.RAW)
+
+        data = client.search(
+            "pump*", start=START, end=END, read_type=ReaderType.RAW, include=IncludeFields.STATUS
+        )
+
+        assert [(r["tag"], r["value"], r["status"]) for r in data] == [
+            ("pump", 1.5, 0),
+            ("pump_status", 20.5, 8),
+        ]

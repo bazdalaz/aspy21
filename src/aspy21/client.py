@@ -249,6 +249,26 @@ def _unique_tags(tags: list[str]) -> list[str]:
     return unique
 
 
+def _reject_column_clash(tags: list[str], *, status: bool, description: bool) -> None:
+    """Raise ValueError if a tag's status or description column is named like another tag.
+
+    Args:
+        tags: Requested tag names, as they will name the DataFrame columns
+        status: Whether the DataFrame has "<tag>_status" columns
+        description: Whether the DataFrame has "<tag>_description" columns
+    """
+    fields = [name for name, used in (("status", status), ("description", description)) if used]
+    requested = set(tags)
+    for tag in tags:
+        for field in fields:
+            column = f"{tag}_{field}"
+            if column in requested:
+                raise ValueError(
+                    f"The {field} column of tag {tag!r} would have the name of the requested "
+                    f"tag {column!r}; use output=JSON, or read the two tags in separate calls"
+                )
+
+
 def configure_logging(level: str | None = None) -> None:
     """Configure logging level for aspy21 library.
 
@@ -973,7 +993,9 @@ class AspenClient:
                 tag; with DESCRIPTION or ALL, a "<tag>_description" column. When a tag has
                 several values at one timestamp (RAW reads), each gets its own row, so the
                 index can repeat. With DESCRIPTION or ALL, df.attrs["tag_descriptions"]
-                maps tag names to descriptions.
+                maps tag names to descriptions. If one of these added columns would have
+                the name of another requested tag (tags "PUMP" and "PUMP_status" with
+                STATUS), ValueError is raised: use JSON, or read the tags separately.
             If output=JSON: List of dictionaries, one per value, sorted by time:
                 - timestamp: ISO format timestamp string
                 - tag: Tag name
@@ -990,7 +1012,9 @@ class AspenClient:
                 are accepted); if end is given without start, or start or end with
                 read_type=SNAPSHOT; if end is before start, or an aggregate read without
                 interval covers less than 1 second; if interval is not a positive whole
-                number or limit is not a whole number of at least 1
+                number or limit is not a whole number of at least 1; with
+                output=DATAFRAME, if a status or description column would have the name
+                of another requested tag
             AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
                 AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
@@ -1067,6 +1091,15 @@ class AspenClient:
         effective_read_type, start, end, interval, limit = self._resolve_read_args(
             start=start, end=end, interval=interval, limit=limit, read_type=read_type
         )
+
+        # Aggregates have no status
+        is_aggregate = effective_read_type in _AGGREGATE_TYPES
+        if as_df:
+            _reject_column_clash(
+                tags,
+                status=include_status and not is_aggregate,
+                description=with_description,
+            )
 
         logger.debug(f"Tags: {tags}")
         logger.debug(f"Reader type: {effective_read_type.value}, Interval: {interval}")
@@ -1584,7 +1617,9 @@ class AspenClient:
                 not a value of its enum (plain strings such as "DESCRIPTION" are accepted);
                 if limit is not a whole number of at least 1; if end is given without start; in
                 hybrid mode, for the invalid read arguments listed in read(). Raised before
-                any request
+                any request, except when a status or description column of a DataFrame
+                would have the name of another tag found: that is only known after the
+                search, and raised before the data is read
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
             AspenSqlError: If IP.21 reports an error for a description search or the read,
