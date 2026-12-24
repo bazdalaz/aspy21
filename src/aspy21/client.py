@@ -320,7 +320,7 @@ class AspenClient:
 
         Args:
             base_url: URL of the ProcessData REST API, ending in AtProcessDataREST.dll,
-                e.g. "http://server/ProcessData/AtProcessDataREST.dll"
+                e.g. "https://server/ProcessData/AtProcessDataREST.dll"
             auth: Authentication as (username, password) tuple or httpx Auth object.
                   If None, no authentication is used. Credentials in base_url
                   (http://user:password@server/...) are removed from the URL, so they
@@ -380,7 +380,7 @@ class AspenClient:
 
             Searching for tags:
                 >>> with AspenClient(
-                ...     "http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+                ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
                 ...     datasource="IP21",
                 ... ) as client:
                 ...     tags = client.search("TEMP*")
