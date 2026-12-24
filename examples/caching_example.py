@@ -28,12 +28,17 @@ username = os.getenv("ASPEN_USERNAME")
 password = os.getenv("ASPEN_PASSWORD")
 datasource = os.getenv("ASPEN_DATASOURCE", "")
 server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
+test_tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
 
 # Validate required variables
 if not all([base_url, username, password, datasource]):
     print("ERROR: Missing required environment variables!")
     print("Required: ASPEN_BASE_URL, ASPEN_USERNAME, ASPEN_PASSWORD, ASPEN_DATASOURCE")
     print("Please create .env file from .env.example")
+    sys.exit(1)
+
+if not test_tags:
+    print("ERROR: No tags to read. Set ASPEN_TEST_TAGS, e.g. ASPEN_TEST_TAGS=tag1,tag2")
     sys.exit(1)
 
 # Type narrowing
@@ -66,7 +71,7 @@ with AspenClient(
     print("First read (cache miss, hits API)...")
     start_time = time.time()
     data1 = client.read(
-        ["TAG3.PV"],
+        test_tags[:1],
         start=start,
         end=end,
         output=OutputFormat.JSON,
@@ -75,28 +80,21 @@ with AspenClient(
     print(f"  Time: {api_time:.3f}s")
     print(f"  Data points: {len(data1) if isinstance(data1, list) else 0}")
 
-    # Inspect cache internals - see what was cached
-    if client._cache:
-        print(f"  Cache now contains: {len(client._cache._cache)} entry")
-        # Show cache entry details
-        for key, entry in client._cache._cache.items():
-            print(f"    Key: {key[:12]}... | {entry}")
+    stats = client.get_cache_stats()
+    if stats:
+        print(f"  Cache now contains: {stats['size']} entry")
 
     # Second read with same parameters - will hit cache
     print("\nSecond read with same parameters (cache hit)...")
     start_time = time.time()
     data2 = client.read(
-        ["TAG3.PV"],
+        test_tags[:1],
         start=start,
         end=end,
         output=OutputFormat.JSON,
     )
     cache_time = time.time() - start_time
     print(f"  Time: {cache_time:.3f}s")
-    if cache_time > 0:
-        print(f"  Speedup: {api_time / cache_time:.1f}x faster!")
-    else:
-        print("  Speedup: >1000x faster! (cache time < 0.001s)")
 
     # Verify data is identical
     print("\nData comparison:")
@@ -121,7 +119,7 @@ custom_config = CacheConfig(
     max_size=500,  # Limit cache to 500 entries
     ttl_historical=7200,  # 2 hours for historical data
     ttl_search=1800,  # 30 minutes for search results
-    ttl_snapshot=30,  # 30 seconds for current values
+    ttl_aggregates=7200,  # 2 hours for aggregates
 )
 
 with AspenClient(
@@ -134,7 +132,7 @@ with AspenClient(
     print(f"Cache configured: max_size={custom_config.max_size}")
     print(f"  Historical TTL: {custom_config.ttl_historical}s")
     print(f"  Search TTL: {custom_config.ttl_search}s")
-    print(f"  Snapshot TTL: {custom_config.ttl_snapshot}s\n")
+    print(f"  Aggregates TTL: {custom_config.ttl_aggregates}s\n")
 
     # Search for tags - results will be cached
     print("Searching for tags (will be cached)...")
@@ -152,8 +150,8 @@ with AspenClient(
 
 print()
 
-# Example 3: Cache management and inspection
-print("Example 3: Cache management (stats, clear, inspect contents)")
+# Example 3: Cache management
+print("Example 3: Cache management (stats, clear)")
 print("-" * 80)
 
 with AspenClient(
@@ -165,23 +163,15 @@ with AspenClient(
 ) as client:
     # Make some requests to populate cache
     print("Populating cache with multiple operations...")
-    client.read(["TAG3.PV"], start=start, end=end)
-    client.read(["TAG4.PV"], start=start, end=end)
-    tags = client.search("TEMP*", limit=5)
+    for tag in test_tags[:2]:
+        client.read([tag], start=start, end=end)
+    client.search("TEMP*", limit=5)
 
-    # Check cache stats
+    # Check cache stats. Empty results are not cached, so the size can be smaller
     stats = client.get_cache_stats()
     if stats:
         print(f"\nCache populated: {stats['size']} entries")
         print(f"Total requests: {stats['total_requests']}")
-
-    # Inspect cache contents
-    if client._cache:
-        print("\nCache contents:")
-        for idx, (key, entry) in enumerate(client._cache._cache.items(), 1):
-            data_type = type(entry.value).__name__
-            data_size = len(entry.value) if isinstance(entry.value, list) else "N/A"
-            print(f"  {idx}. Key: {key[:12]}... | Type: {data_type} | Size: {data_size} | {entry}")
 
     # Clear entire cache
     print("\nClearing cache...")
@@ -208,7 +198,7 @@ with AspenClient(
     # First request - hits API
     print("First request (from API)...")
     data_from_api = client.read(
-        ["TAG3.PV"],
+        test_tags[:1],
         start=start,
         end=end,
         output=OutputFormat.JSON,
@@ -220,7 +210,7 @@ with AspenClient(
     # Second request - from cache
     print("\nSecond request (from cache)...")
     data_from_cache = client.read(
-        ["TAG3.PV"],
+        test_tags[:1],
         start=start,
         end=end,
         output=OutputFormat.JSON,
@@ -259,7 +249,7 @@ with AspenClient(
     # Read historical data (will be cached with long TTL - 24h)
     print("Reading historical data (cached for 24 hours)...")
     client.read(
-        ["TAG3.PV"],
+        test_tags[:1],
         start=start,
         end=end,
     )
@@ -268,23 +258,19 @@ with AspenClient(
     print("Searching tags (cached for 1 hour)...")
     client.search("TEMP*", limit=3)
 
-    # Show cache with different TTLs
-    if client._cache:
-        print(f"\nCache contains {len(client._cache._cache)} entries with different TTLs:")
-        for idx, (_key, entry) in enumerate(client._cache._cache.items(), 1):
-            # The entry's repr shows its age and remaining TTL
-            print(f"  {idx}. {entry.operation}: {entry}")
+    stats = client.get_cache_stats()
+    if stats:
+        print(f"\nCache contains {stats['size']} entries")
 
-    print("\nNote: Historical data cached longer (24h) than search results (1h)")
-    print("      This reduces API load while keeping current data fresh")
+    print("\nNote: Historical data is cached longer (24h) than search results (1h).")
+    print("      Snapshot reads (current values) are never cached")
 
 print()
 
 print("=" * 80)
-print("Caching Benefits:")
-print("  - Reduces API load by 60-80% for typical workloads")
-print("  - 10-100x performance improvement for cached queries")
-print("  - Smart TTLs: historical data cached longer than current data")
+print("Caching:")
+print("  - A repeated read of past data is answered without a server request")
+print("  - Historical and aggregate reads are kept longer than search results")
 print("  - Thread-safe for concurrent requests")
-print("  - LRU eviction prevents memory issues")
+print("  - max_size limits the number of entries, not their memory")
 print("=" * 80)

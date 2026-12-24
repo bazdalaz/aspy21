@@ -53,7 +53,6 @@ dev = [
   "respx>=0.21",           # mock for httpx
   "ruff==0.17.2",          # pinned: new ruff releases add default rules
   "pyright==1.1.414",
-  "types-python-dateutil",
   "pre-commit>=3.5",
   "build>=1.0",            # build distribution packages
   "twine>=5.0",            # upload to PyPI

@@ -280,7 +280,9 @@ df = client.read(
 ```
 
 - Status and description columns are named `<tag>_status` and `<tag>_description` and
-  follow their tag's column
+  follow their tag's column. A DataFrame cannot hold both such a column and a requested tag of
+  the same name (`PUMP` and `PUMP_status` with status included): the read raises `ValueError`.
+  Use JSON output, or read the two tags in separate calls
 - Raw history can hold several values of one tag at the same timestamp. Each is kept on
   its own row, so the index of a RAW read can contain a timestamp more than once
 - Tags that returned no data have no column (DataFrame) or no records (JSON)
@@ -289,8 +291,9 @@ df = client.read(
   further queries, so each tag gets up to `limit` values. Reads below the limit take a
   single query
 - Value types are decided per tag. IP.21 sends values as padded text (`"    52.8"`).
-  Values are stripped, and `""`, `"nan"` (any case) and nulls are missing. A tag whose
-  other values are all plain decimals gets `float` values (a `float64` column), missing
+  Values are stripped, and `""`, `"nan"` (any case), nulls and a run of `?` (`"????????"`,
+  which IP.21 sends for a value it cannot format, such as a bad or unavailable one) are
+  missing. A tag whose other values are all plain decimals gets `float` values (a `float64` column), missing
   values `NaN` in a DataFrame and no JSON record. Any other tag, such as a phase tag,
   gets its values as stripped `str` (`""` kept)
 - A plain decimal is an optional sign and digits with an optional fraction (`52.8`, `-3`,
@@ -361,13 +364,12 @@ with AspenClient(
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
-    # Include quality status codes
+    # Include quality status codes (RAW, INT and snapshot reads)
     df = client.read(
         ["REACTOR_TEMP"],
         start="2025-01-15 08:00:00",
         end="2025-01-15 09:00:00",
-        interval=600,
-        read_type=ReaderType.AVG,
+        read_type=ReaderType.RAW,
         include=IncludeFields.STATUS,
         output=OutputFormat.DATAFRAME
     )
@@ -390,11 +392,14 @@ with AspenClient(
         start="2025-01-15 08:00:00",
         end="2025-01-15 09:00:00",
         interval=600,
-        read_type=ReaderType.AVG,
+        read_type=ReaderType.INT,
         include=IncludeFields.ALL,
         output=OutputFormat.DATAFRAME
     )
 ```
+
+Aggregate reads (AVG, MIN, MAX, RNG) have no status: with `include=IncludeFields.STATUS` or
+`ALL` they log a warning and add no status column or field.
 
 ---
 
@@ -473,7 +478,7 @@ with AspenClient(
     # First read hits API
     data1 = client.read(["TAG1"], start="2025-01-01 08:00:00", end="2025-01-01 09:00:00")
 
-    # Second identical read hits cache (10-100x faster!)
+    # Second identical read is answered from the cache, without a server request
     data2 = client.read(["TAG1"], start="2025-01-01 08:00:00", end="2025-01-01 09:00:00")
 
     # Check cache statistics
@@ -505,6 +510,9 @@ with AspenClient(
     # Your code here
     pass
 ```
+
+`max_size` must be an int of at least 1, and TTLs and `historical_after` ints of at least 0;
+other values raise `ValueError`. To turn caching off, use `enabled=False`.
 
 #### Share Cache Across Clients
 
@@ -610,7 +618,8 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 **Memory Management:**
 - The least recently used entry is evicted when `max_size` is reached
 - Automatic cleanup of expired entries
-- Configurable size limits prevent memory issues
+- `max_size` (default 1000) counts entries, not memory. A JSON result of 100,000 rows takes
+  roughly 20 MB or more, so lower `max_size` when caching large reads
 
 ---
 
@@ -666,7 +675,7 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `tags` | list[str] | required | List of tag names to retrieve. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given. A tag listed twice (in any case) is read once, under its first spelling. A single string is rejected |
+| `tags` | list[str] | required | Tag names to retrieve: a list or any other iterable of non-empty strings, such as a pandas Index. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given. A tag listed twice (in any case) is read once, under its first spelling. A single string is rejected (type checkers expect a list) |
 | `start` | str\|None | None | Start timestamp (ISO format). With neither `start` nor `end`, current values are read (SNAPSHOT) |
 | `end` | str\|None | None | End timestamp (ISO format). Defaults to the current time when only `start` is given |
 | `interval` | int\|None | None | Seconds between interpolated values (INT), or the length of each aggregate period (AVG, MIN, MAX, RNG) |
@@ -683,8 +692,9 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 - If `output=OutputFormat.JSON`: List of dictionaries with `timestamp`, `tag`, `value`, and optional `description`/`status` fields.
 - Numeric tags have `float` values and text tags stripped `str` values, in both formats. See [Reading Several Tags](#reading-several-tags).
 
-**Raises**: `ValueError` (no tags, tags given as a string, an unknown `read_type`,
-`include` or `output`, or no `datasource`), `AspenSqlError` (IP.21 rejected the
+**Raises**: `ValueError` (no tags; tags given as a string or holding anything but non-empty
+strings; an unknown `read_type`, `include` or `output`; no `datasource`; the DataFrame column
+clash described in [Reading Several Tags](#reading-several-tags)), `AspenSqlError` (IP.21 rejected the
 query), `httpx.HTTPStatusError` and `httpx.RequestError` (after any retries). See
 [Error Handling](#error-handling).
 
@@ -962,6 +972,9 @@ At `DEBUG`, every request is logged with its full SQL query, the tag names and t
 of each response, including returned values. Don't leave `DEBUG` on where logs are shared
 or kept for long.
 
+Other levels can show data too: `INFO` logs search patterns and
+descriptions, and a warning about a malformed row can quote that row.
+
 `configure_logging()` adds a handler for the `aspy21` logger, unless that logger already
 has one or the root logger has one (the application has configured logging, for example
 with `logging.basicConfig()`): then messages go to the root handlers and only the level is
@@ -1079,7 +1092,7 @@ ruff format
 ### Core Dependencies
 
 - **httpx** (>= 0.27) - HTTP client with async support
-- **pandas** (>= 2.0) - DataFrame output and date parsing
+- **pandas** (>= 2.2.2) - DataFrame output and date parsing
 - **tenacity** (>= 9.0) - Retries of transient failures
 
 ### Development Dependencies
@@ -1094,7 +1107,7 @@ ruff format
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License. See [LICENSE](https://github.com/bazdalaz/aspy21/blob/main/LICENSE) file for details.
 
 ---
 

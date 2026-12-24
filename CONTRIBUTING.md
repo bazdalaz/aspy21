@@ -30,7 +30,7 @@ This project adheres to a [Code of Conduct](CODE_OF_CONDUCT.md). By participatin
 
 ### First Time Contributors
 
-Look for issues labeled `good-first-issue` or `help-wanted` in our [issue tracker](https://github.com/bazdalaz/aspy21/issues).
+Look for issues labeled `good first issue` or `help wanted` in our [issue tracker](https://github.com/bazdalaz/aspy21/issues).
 
 ## Development Setup
 
@@ -197,9 +197,13 @@ ruff check --fix .
 # Type checking
 pyright
 
-# Run all checks (same as CI)
-just ci  # If using just
+# Run all checks and tests
+just ci  # If using just; `just --list` shows the other commands
 ```
+
+GitHub Actions runs the linter, the format check, pyright and the tests on Python 3.11 to 3.15
+with the versions in `uv.lock`, and on 3.11 with the oldest versions `pyproject.toml` allows.
+Coverage is reported to Codecov.
 
 ### Quality Standards
 
@@ -311,8 +315,7 @@ The version comes from the git tag (setuptools-scm); there is no version to edit
 ## Getting Help
 
 - Check our [documentation](README.md)
-- Ask questions in [Discussions](https://github.com/bazdalaz/aspy21/discussions)
-- Report bugs via [Issues](https://github.com/bazdalaz/aspy21/issues)
+- Report bugs and ask questions in [Issues](https://github.com/bazdalaz/aspy21/issues)
 - Contact maintainers (see [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md))
 
 ## Recognition
