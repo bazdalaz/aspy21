@@ -24,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raises `ValueError` before any request (in `search()` with `start`, after the search and
   before the read). The same applies to `<tag>_description` columns in a DataFrame
 
+### Documentation
+- README: aggregate reads have no status; a run of `?` counts as a missing value;
+  `CacheConfig.max_size` limits entries, not memory, so lower it when caching large reads;
+  `INFO` logs include search patterns and descriptions, and a warning about a malformed row
+  can quote it
+- Fixed the snippets in the examples' README (`limit`, `IncludeFields.ALL`)
+- `examples/caching_example.py` reads the tags in `ASPEN_TEST_TAGS` and uses only the public
+  cache methods
+- Security reports go through GitHub private reporting first, with email as the fallback
+- `docs/BENCHMARKS.md` is shorter, has current numbers and replaces
+  `BENCHMARK_QUICKSTART.md`
+
 ## [0.2.1] - 2026-12-24
 
 ### Performance
