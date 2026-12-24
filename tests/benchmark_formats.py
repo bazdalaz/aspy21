@@ -428,12 +428,20 @@ class TestLargeReads:
         )
         assert len(result) > 0
 
-    @pytest.mark.parametrize("include", [IncludeFields.NONE, IncludeFields.STATUS])
+    @pytest.mark.parametrize(
+        "include", [IncludeFields.NONE, IncludeFields.STATUS, IncludeFields.ALL]
+    )
     def test_benchmark_wide_snapshot(self, benchmark, respx_mock, output, include):
         """Benchmark: one frame with 3000 one-row columns."""
         tags = [f"TAG{i}" for i in range(3000)]
         data = [
-            {"name": tag, "name->ip_input_value": 25.5, "name->ip_input_quality": 0} for tag in tags
+            {
+                "name": tag,
+                "name->ip_description": f"Description of {tag}",
+                "name->ip_input_value": 25.5,
+                "name->ip_input_quality": 0,
+            }
+            for tag in tags
         ]
         result = _read(
             benchmark,

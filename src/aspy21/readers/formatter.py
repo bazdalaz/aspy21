@@ -423,34 +423,45 @@ class DataFrameFormatter(OutputFormatter):
         if out.empty:
             return out
 
-        # Add description columns if requested
+        # Add description columns if requested, all at once: inserting them one by one costs
+        # more with every column the frame already has
         if self.with_description:
+            existing = set(out.columns)
+            descriptions: dict[str, object] = {}
             for tag in tags:
-                if tag in out.columns:
+                if tag in existing or tag in descriptions:
                     desc_col = f"{tag}_description"
-                    description_value = tag_descriptions.get(tag)
-                    if description_value:
+                    description_value = tag_descriptions.get(tag) or pd.NA
+                    if desc_col in existing:
                         out[desc_col] = description_value
                     else:
-                        out[desc_col] = pd.NA
+                        descriptions[desc_col] = description_value
+            if descriptions:
+                attrs = out.attrs
+                added = pd.DataFrame(descriptions, index=out.index)
+                added.columns.name = out.columns.name
+                out = pd.concat([out, added], axis=1)
+                out.attrs = attrs
             # Preserve metadata
             out.attrs["tag_descriptions"] = tag_descriptions
 
         # Reorder columns: tag -> description -> status (for each tag in order)
         if self.include_status or self.with_description:
             ordered_cols: list[str] = []
+            available = set(out.columns)
             for tag in tags:
-                if tag in out.columns:
+                if tag in available:
                     ordered_cols.append(tag)
                     if self.with_description:
                         desc_col = f"{tag}_description"
-                        if desc_col in out.columns:
+                        if desc_col in available:
                             ordered_cols.append(desc_col)
                     if self.include_status and tag in with_status:
                         ordered_cols.append(f"{tag}_status")
 
             # Add any remaining columns not explicitly ordered
-            remaining_cols = [col for col in out.columns if col not in ordered_cols]
+            ordered = set(ordered_cols)
+            remaining_cols = [col for col in out.columns if col not in ordered]
             if ordered_cols:
                 out = out.loc[:, ordered_cols + remaining_cols]
 
