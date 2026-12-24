@@ -17,6 +17,7 @@ import respx
 
 from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
 from aspy21.readers.formatter import numeric_tag_values
+from aspy21.readers.response_parser import StatusKey
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
@@ -256,11 +257,12 @@ class TestColumnConversion:
 
         assert out["A"].dtype == np.int64
 
-    def test_status_and_description_columns_untouched(self):
-        source = self.frame(A=[" 1.5"], A_status=[" 0 "], A_description=[" 12 "])
+    def test_other_columns_untouched(self):
+        source = self.frame(A=[" 1.5"], A_description=[" 12 "])
+        source[StatusKey("A")] = [" 0 "]
         (out,) = numeric_tag_values([source], ["A"])
 
-        assert out["A_status"].tolist() == [" 0 "]
+        assert out[StatusKey("A")].tolist() == [" 0 "]
         assert out["A_description"].tolist() == [" 12 "]
 
     def test_decided_per_tag_across_frames(self):

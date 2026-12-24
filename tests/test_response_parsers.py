@@ -12,6 +12,7 @@ from aspy21.readers.response_parser import (
     SqlAggregatesResponseParser,
     SqlHistoryResponseParser,
     SqlSnapshotResponseParser,
+    StatusKey,
 )
 
 
@@ -177,7 +178,7 @@ class TestSqlHistoryResponseParser:
             include_status=True,
             max_rows=1000,
         )
-        status = frames[0]["TAG1_status"]
+        status = frames[0][StatusKey("TAG1")]
         assert status.iloc[0] == 0
         assert pd.isna(status.iloc[1])
 
