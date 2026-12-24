@@ -68,7 +68,7 @@ from aspy21 import AspenClient, OutputFormat, ReaderType
 
 # Initialize client using context manager (recommended)
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21",  # Required for reads and searches
 ) as client:
@@ -86,7 +86,7 @@ with AspenClient(
 ```
 
 `base_url` is the address of the ProcessData REST API, including `AtProcessDataREST.dll`:
-`http://<server>/ProcessData/AtProcessDataREST.dll`. `datasource` is the IP.21 data
+`https://<server>/ProcessData/AtProcessDataREST.dll`. `datasource` is the IP.21 data
 source name; reads and searches raise `ValueError` without it.
 
 ---
@@ -103,7 +103,7 @@ The aggregates reader types (AVG, MIN, MAX, RNG) query the IP.21 aggregates tabl
 from aspy21 import AspenClient, ReaderType, OutputFormat
 
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -125,7 +125,7 @@ with AspenClient(
 ```python
 # Get a single average value over 24 hours (no interval)
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -145,7 +145,7 @@ with AspenClient(
 ```python
 # Find daily min/max temperatures
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -178,7 +178,7 @@ with AspenClient(
 ```python
 # Calculate hourly temperature ranges (variability)
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -199,7 +199,7 @@ with AspenClient(
 ```python
 # Get comprehensive statistics for a process variable
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -233,7 +233,7 @@ with AspenClient(
 ```python
 # Raw historical data (as stored in historian)
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -309,7 +309,7 @@ df = client.read(
 ```python
 # Get current values for multiple tags
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -334,7 +334,7 @@ with AspenClient(
 ```python
 # Search for tags and read their data in one call
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -357,7 +357,7 @@ with AspenClient(
 from aspy21 import IncludeFields
 
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21"
 ) as client:
@@ -423,7 +423,7 @@ For public or internal endpoints:
 
 ```python
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     datasource="IP21"  # Required for historical reads
 ) as client:
     # Your code here
@@ -465,7 +465,7 @@ from aspy21 import AspenClient
 
 # Enable caching with defaults
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21",
     cache=True,  # Enable with default settings
@@ -497,7 +497,7 @@ config = CacheConfig(
 )
 
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21",
     cache=config,  # Use custom configuration
@@ -910,7 +910,7 @@ min_value = client.read(
 
 ```python
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     timeout=60.0,           # Request timeout (seconds)
     verify_ssl=True,        # SSL certificate verification
@@ -935,7 +935,7 @@ server local time:
 
 ```python
 with AspenClient(
-    base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
     datasource="IP21",
     server_timezone="Europe/Berlin",
@@ -1022,7 +1022,7 @@ import httpx
 
 try:
     with AspenClient(
-        base_url="http://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+        base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
         auth=("user", "password"),
         datasource="IP21"
     ) as client:
