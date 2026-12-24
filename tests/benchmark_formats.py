@@ -5,6 +5,9 @@ Benchmarks different output formats and data processing operations.
 Run with: pytest tests/benchmark_formats.py --benchmark-only
 """
 
+import random
+from datetime import datetime, timedelta
+
 import httpx
 import pytest
 
@@ -354,3 +357,112 @@ class TestPaddedTextValues:
 
         assert len(result) > 0
         client.close()
+
+
+def _read(benchmark, respx_mock, data, output, *, client_options=None, **read_options):
+    """Benchmark client.read() of a mocked response in one output format."""
+    respx_mock.post("https://aspen.local/ProcessData/SQL").mock(
+        return_value=httpx.Response(200, json=data)
+    )
+    with AspenClient(
+        base_url="https://aspen.local/ProcessData",
+        datasource="IP21",
+        cache=False,
+        **(client_options or {}),
+    ) as client:
+        return benchmark.pedantic(
+            client.read, kwargs={"output": output, **read_options}, rounds=5, warmup_rounds=1
+        )
+
+
+@pytest.fixture(scope="module")
+def large_history():
+    """RAW response: 6 tags, 116,400 rows at irregular times, some without a fraction."""
+    rng = random.Random(0)
+    start = datetime(2025, 10, 10)
+    data = []
+    for tag_num in range(6):
+        tenths = sorted(rng.randrange(30 * 864_000) for _ in range(19_400))
+        for i, tenth in enumerate(tenths):
+            time = start + timedelta(seconds=tenth / 10)
+            data.append(
+                {
+                    "ts": f"{time.isoformat()}Z",
+                    "name": f"TAG{tag_num}",
+                    "name->ip_description": f"Tag {tag_num}",
+                    "value": f"{25.0 + i * 0.001:12.3f}",
+                    "status": 0,
+                }
+            )
+    return data
+
+
+@pytest.mark.parametrize("output", [OutputFormat.DATAFRAME, OutputFormat.JSON])
+class TestLargeReads:
+    """Benchmark JSON against DataFrame output for each shape of reader frame."""
+
+    @pytest.mark.parametrize(
+        ("include", "timezone"),
+        [
+            (IncludeFields.NONE, None),
+            (IncludeFields.ALL, None),
+            (IncludeFields.NONE, "Europe/Berlin"),
+        ],
+        ids=["plain", "status_description", "timezone"],
+    )
+    def test_benchmark_large_history(
+        self, benchmark, respx_mock, large_history, output, include, timezone
+    ):
+        """Benchmark: one long frame per tag."""
+        result = _read(
+            benchmark,
+            respx_mock,
+            large_history,
+            output,
+            client_options={"server_timezone": timezone},
+            tags=[f"TAG{i}" for i in range(6)],
+            start="2025-10-10 00:00:00",
+            end="2025-11-09 00:00:00",
+            read_type=ReaderType.RAW,
+            include=include,
+        )
+        assert len(result) > 0
+
+    @pytest.mark.parametrize("include", [IncludeFields.NONE, IncludeFields.STATUS])
+    def test_benchmark_wide_snapshot(self, benchmark, respx_mock, output, include):
+        """Benchmark: one frame with 3000 one-row columns."""
+        tags = [f"TAG{i}" for i in range(3000)]
+        data = [
+            {"name": tag, "name->ip_input_value": 25.5, "name->ip_input_quality": 0} for tag in tags
+        ]
+        result = _read(
+            benchmark,
+            respx_mock,
+            data,
+            output,
+            tags=tags,
+            read_type=ReaderType.SNAPSHOT,
+            include=include,
+        )
+        assert len(result) > 0
+
+    def test_benchmark_many_tag_aggregates(self, benchmark, respx_mock, output):
+        """Benchmark: 300 short frames."""
+        tags = [f"TAG{i}" for i in range(300)]
+        data = [
+            {"ts": f"2025-01-01T{hour:02d}:00:00Z", "name": tag, "avg": 25.5 + hour}
+            for tag in tags
+            for hour in range(24)
+        ]
+        result = _read(
+            benchmark,
+            respx_mock,
+            data,
+            output,
+            tags=tags,
+            start="2025-01-01 00:00:00",
+            end="2025-01-02 00:00:00",
+            interval=3600,
+            read_type=ReaderType.AVG,
+        )
+        assert len(result) > 0
