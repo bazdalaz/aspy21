@@ -1,4 +1,4 @@
-"""Checks of the code examples in README.md and in public docstrings."""
+"""Checks of the code examples in the Markdown files and in public docstrings."""
 
 from __future__ import annotations
 
@@ -6,22 +6,36 @@ import ast
 import doctest
 import inspect
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
 
 import aspy21
 
-README = Path(__file__).parent.parent / "README.md"
+ROOT = Path(__file__).parent.parent
+# Every Markdown file users read; CHANGELOG describes past versions
+MARKDOWN = sorted(
+    path
+    for folder in (ROOT, ROOT / "docs", ROOT / "examples")
+    for path in folder.glob("*.md")
+    if path.name != "CHANGELOG.md"
+)
+ENUMS = (aspy21.IncludeFields, aspy21.OutputFormat, aspy21.ReaderType)
 
 
-def readme_blocks() -> list[tuple[int, str]]:
-    """Return (line number, code) for each ```python block in the README."""
-    text = README.read_text(encoding="utf-8")
-    return [
-        (text.count("\n", 0, match.start()) + 2, match.group(1))
-        for match in re.finditer(r"```python\n(.*?)```", text, re.DOTALL)
-    ]
+def markdown_blocks() -> list[tuple[str, str]]:
+    """Return ("file:line", code) for each ```python block in the Markdown files."""
+    blocks = []
+    for path in MARKDOWN:
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(
+            r"^([ \t]*)```(?:python|py)\n(.*?)^\1```", text, re.DOTALL | re.MULTILINE
+        ):
+            line = text.count("\n", 0, match.start()) + 2
+            name = f"{path.relative_to(ROOT).as_posix()}:{line}"
+            blocks.append((name, textwrap.dedent(match.group(2))))
+    return blocks
 
 
 def docstring_examples() -> list[tuple[str, str]]:
@@ -60,19 +74,32 @@ def check_example(code: str, where: str) -> None:
         keywords = {k.arg for k in call.keywords}
         assert "datasource" in keywords, f"{where}: AspenClient() without datasource"
 
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            for enum in ENUMS:
+                if node.value.id == enum.__name__:
+                    assert node.attr in enum.__members__, f"{where}: no {enum.__name__}.{node.attr}"
+
     for method in ("read", "search"):
+        parameters = inspect.signature(getattr(aspy21.AspenClient, method)).parameters
         for call in calls(tree, method):
+            unknown = {k.arg for k in call.keywords if k.arg} - set(parameters)
+            assert not unknown, f"{where}: {method}() has no {sorted(unknown)}"
             # start, end and the other options are keyword-only
             assert len(call.args) <= 1, f"{where}: {method}() with positional options"
 
 
-def test_readme_has_examples():
-    assert len(readme_blocks()) > 20
+def test_markdown_files_have_examples():
+    names = [name.split(":")[0] for name, _ in markdown_blocks()]
+    assert names.count("README.md") > 20
+    assert "examples/README.md" in names
 
 
-@pytest.mark.parametrize(("line", "code"), readme_blocks(), ids=lambda v: str(v)[:8])
-def test_readme_example(line, code):
-    check_example(code, f"README.md:{line}")
+@pytest.mark.parametrize(
+    ("where", "code"), markdown_blocks(), ids=[name for name, _ in markdown_blocks()]
+)
+def test_markdown_example(where, code):
+    check_example(code, where)
 
 
 def test_docstrings_have_examples():

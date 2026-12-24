@@ -71,8 +71,8 @@ python examples/basic_usage.py
 Demonstrates caching functionality to reduce API load and improve performance:
 - Enable caching with default configuration
 - Custom cache configuration with TTLs
-- Cache management (stats, clear, invalidate)
-- Smart caching (historical vs current data)
+- Cache management (stats, clear)
+- What is cached (past data and searches, not current values)
 
 **Run:**
 ```bash
@@ -81,36 +81,37 @@ python examples/caching_example.py
 
 **What it does:**
 
-All reads cover the same hour, ending a day ago (`ASPEN_SERVER_TIMEZONE` applies as in
-`basic_usage.py`). Reads ending within the last hour are not cached.
+It reads the first tags of `ASPEN_TEST_TAGS` (required). All reads cover the same hour, ending a
+day ago (`ASPEN_SERVER_TIMEZONE` applies as in `basic_usage.py`). Reads ending within the last
+hour are not cached.
 
 - **Example 1**: Basic caching with defaults
-  - Shows cache miss (first API call) vs cache hit (second call)
-  - Demonstrates 10-100x speedup for cached queries
+  - Times a cache miss (first call) and a cache hit (second call)
   - Displays cache statistics (hits, misses, hit rate)
 
 - **Example 2**: Custom cache configuration with `CacheConfig`
-  - Sets custom TTLs for different operation types
-  - Configures max cache size (500 entries)
-  - Shows cache behavior for search operations
+  - Sets custom TTLs and a maximum of 500 entries
+  - Caches a tag search
 
-- **Example 3**: Cache management operations
+- **Example 3**: Cache management
   - Get cache statistics
-  - Clear entire cache
-  - Invalidate specific cache entries
+  - Clear the whole cache
 
-- **Example 4**: Smart caching behavior
-  - Historical data cached with long TTL (24 hours)
-  - Current/recent data uses short TTL or no caching
-  - Demonstrates intelligent cache strategy
+- **Example 4**: Cached and fresh results compared
+  - The cached result is equal to the first one, but a separate copy
+
+- **Example 5**: Different TTLs
+  - Historical reads are kept for 24 hours, search results for 1 hour
+  - Snapshot reads (current values) are never cached
 
 **Key concepts demonstrated:**
 - `cache=True` - Enable with default settings
 - `cache=CacheConfig(...)` - Custom configuration
-- `get_cache_stats()` - View cache performance metrics
+- `get_cache_stats()` - View cache statistics
 - `clear_cache()` - Remove all cached entries
-- `invalidate_cache()` - Remove specific entries
-- Performance improvements: 60-80% API load reduction, 10-100x speedup
+
+To remove only some entries, see `invalidate_cache()` in the
+[main README](../README.md#invalidate-specific-entries).
 
 ### search_and_read.py
 
@@ -191,16 +192,16 @@ with AspenClient(
     auth=("your-username", "your-password"),
     datasource="IP21",  # Required for historical reads
 ) as client:
-    # Read data
-    df = client.read(
+    # Read data (JSON: a list of records; use output=OutputFormat.DATAFRAME for a DataFrame)
+    data = client.read(
         tags=["TAG1", "TAG2"],
         start="2025-01-01 00:00:00",
         end="2025-01-01 01:00:00",
         read_type=ReaderType.RAW,
-        max_rows=100000,  # Optional, default: 100000
+        limit=100000,  # Optional, rows per tag (default: 100000)
     )
 
-    print(df)
+    print(data)
     # Connection automatically closed at end of 'with' block
 ```
 
@@ -209,13 +210,14 @@ with AspenClient(
 - `ReaderType.RAW` - Raw data as stored
 - `ReaderType.INT` - Interpolated data
 - `ReaderType.SNAPSHOT` - Current snapshot
-- `ReaderType.AVG` - Averaged data (requires `interval` parameter)
+- `ReaderType.AVG`, `MIN`, `MAX`, `RNG` - Aggregates: one value per `interval`, or one for the
+  whole range without it
 
 ## Aggregated Data Example
 
 ```python
 # Get 10-minute averages
-df = client.read(
+data = client.read(
     tags=["TAG1"],
     start="2025-01-01 00:00:00",
     end="2025-01-02 00:00:00",
@@ -250,6 +252,6 @@ tags = client.search(tag="AI_1*", description="reactor", include=IncludeFields.D
 for tag in tags:
     print(f"{tag['name']}: {tag['description']}")
 
-# Use BOTH to get all available fields (name, description, maptype)
-tags = client.search(tag="*", limit=10, include=IncludeFields.BOTH)
+# In a search without start, ALL returns the same as DESCRIPTION: name and description
+tags = client.search(tag="*", limit=10, include=IncludeFields.ALL)
 ```
