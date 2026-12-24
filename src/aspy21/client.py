@@ -954,9 +954,10 @@ class AspenClient:
                 - AVG, MIN, MAX, RNG: Aggregates (average, minimum, maximum, max - min)
             include: Field inclusion options (default: NONE)
                 - NONE: Include only timestamp and value
-                - STATUS: Include status field
+                - STATUS: Include status field. AVG, MIN, MAX and RNG values have none: a
+                  warning is logged and no status is added
                 - DESCRIPTION: Include description field
-                - ALL: Include both status and description
+                - ALL: Include both status and description (see STATUS for aggregates)
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
                 read. For several tags, the tags cut short by the shared query are read
@@ -1092,8 +1093,12 @@ class AspenClient:
             start=start, end=end, interval=interval, limit=limit, read_type=read_type
         )
 
-        # Aggregates have no status
         is_aggregate = effective_read_type in _AGGREGATE_TYPES
+        if is_aggregate and include_status:
+            logger.warning(
+                f"{effective_read_type.value} values have no status: include={include.value} "
+                "adds no status to an aggregate read"
+            )
         if as_df:
             _reject_column_clash(
                 tags,

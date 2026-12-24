@@ -268,3 +268,44 @@ class TestHybridSearch:
             ("pump", 1.5, 0),
             ("pump_status", 20.5, 8),
         ]
+
+
+class TestAggregateStatusWarning:
+    def warnings(self, caplog) -> list[str]:
+        return [r.getMessage() for r in caplog.records if "no status" in r.getMessage()]
+
+    @respx.mock
+    @pytest.mark.parametrize("output", list(OutputFormat))
+    @pytest.mark.parametrize("read_type", AGGREGATES)
+    def test_one_warning_and_the_same_result(self, client, caplog, read_type, output):
+        mock_sql(["pump", "pump_status"], read_type)
+
+        def read(include):
+            result = client.read(
+                ["pump", "pump_status"], include=include, output=output, **read_args(read_type)
+            )
+            return result.to_dict() if isinstance(result, pd.DataFrame) else result
+
+        plain, described = read(IncludeFields.NONE), read(IncludeFields.DESCRIPTION)
+        assert self.warnings(caplog) == []
+
+        assert read(IncludeFields.STATUS) == plain
+        assert len(self.warnings(caplog)) == 1
+        assert read_type.value in self.warnings(caplog)[0]
+
+        assert read(IncludeFields.ALL) == described
+        assert len(self.warnings(caplog)) == 2
+
+    @respx.mock
+    @pytest.mark.parametrize("read_type", [*HISTORY, ReaderType.SNAPSHOT])
+    def test_no_warning_for_reads_with_a_status(self, client, caplog, read_type):
+        mock_sql(["pump"], read_type)
+        client.read(["pump"], include=IncludeFields.ALL, **read_args(read_type))
+        assert self.warnings(caplog) == []
+
+    @respx.mock
+    def test_no_warning_when_the_read_becomes_a_snapshot(self, client, caplog):
+        mock_sql(["pump"], ReaderType.SNAPSHOT)
+        data = client.read(["pump"], include=IncludeFields.STATUS, read_type=ReaderType.AVG)
+        assert data[0]["status"] == 0
+        assert self.warnings(caplog) == []
