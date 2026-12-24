@@ -232,6 +232,28 @@ def _reject_str_tags(tags: object) -> None:
         )
 
 
+def _tag_list(tags: object) -> list[str]:
+    """Return the tags argument of read() as a list of plain strings.
+
+    Any iterable of names is accepted (list, pandas Index, numpy array, generator) and is
+    iterated once.
+
+    Raises:
+        ValueError: If tags is a string or not iterable, or an item is not a non-empty string
+    """
+    _reject_str_tags(tags)
+    try:
+        items = list(tags)  # type: ignore[call-overload]
+    except TypeError as e:
+        kind = type(tags).__name__
+        raise ValueError(f"tags must be a list of tag names, got {kind}") from e
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"tags must be non-empty strings, got {item!r}")
+    # str.__str__ turns subclasses such as numpy.str_ into str
+    return [str.__str__(item) for item in items]
+
+
 def _unique_tags(tags: list[str]) -> list[str]:
     """Return tags without repeats, in order; names differing only in case are one tag.
 
@@ -932,7 +954,8 @@ class AspenClient:
         """Read process data for multiple tags.
 
         Args:
-            tags: List of tag names to retrieve (a list, not a single string). Case does
+            tags: List of tag names to retrieve, or any other iterable of them, such as a
+                pandas Index (not a single string). Each is a non-empty string. Case does
                 not matter, as in IP.21; results use the names as given here. A tag listed
                 more than once, also in a different case, is read once under its first
                 spelling.
@@ -1008,7 +1031,8 @@ class AspenClient:
             An empty DataFrame or list when no tag returned data.
 
         Raises:
-            ValueError: If tags is empty or a string, or datasource is not set; if read_type,
+            ValueError: If tags is empty, a string or not iterable, or holds anything but
+                non-empty strings; if datasource is not set; if read_type,
                 include or output is not a value of its enum (plain strings such as "RAW"
                 are accepted); if end is given without start, or start or end with
                 read_type=SNAPSHOT; if end is before start, or an aggregate read without
@@ -1045,7 +1069,7 @@ class AspenClient:
             ... )
         """
         return self._read_impl(
-            tags,
+            _tag_list(tags),
             start=start,
             end=end,
             interval=interval,
@@ -1072,7 +1096,6 @@ class AspenClient:
         from .readers import DataFormatter
         from .readers.formatter import numeric_tag_values
 
-        _reject_str_tags(tags)
         # Plain strings such as "RAW" are accepted; unknown values raise ValueError
         read_type = ReaderType(read_type)
         include = IncludeFields(include)

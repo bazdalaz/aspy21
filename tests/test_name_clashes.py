@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pandas as pd
 import pytest
@@ -309,3 +311,55 @@ class TestAggregateStatusWarning:
         data = client.read(["pump"], include=IncludeFields.STATUS, read_type=ReaderType.AVG)
         assert data[0]["status"] == 0
         assert self.warnings(caplog) == []
+
+
+class TestTagsArgument:
+    @respx.mock
+    @pytest.mark.parametrize(
+        "make",
+        [tuple, pd.Index, pd.Series, lambda tags: pd.Series(tags).to_numpy(), iter, dict.fromkeys],
+        ids=["tuple", "index", "series", "array", "iterator", "dict"],
+    )
+    @pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.SNAPSHOT, ReaderType.AVG])
+    def test_any_iterable_of_names(self, client, make, read_type):
+        mock_sql(["pump", "pump_status"], read_type)
+
+        data = client.read(make(["pump", "pump_status"]), **read_args(read_type))
+
+        assert [(record["tag"], record["value"]) for record in data] == [
+            ("pump", 1.5),
+            ("pump_status", 20.5),
+        ]
+
+    @respx.mock
+    def test_numpy_text_array_gives_plain_strings(self, client):
+        import numpy as np
+
+        mock_sql(["pump"], ReaderType.RAW)
+        data = client.read(np.array(["pump"]), **read_args(ReaderType.RAW))
+        assert type(data[0]["tag"]) is str
+        assert json.loads(json.dumps(data)) == data
+
+    @respx.mock
+    @pytest.mark.parametrize("bad", [None, "", 5, float("nan"), b"pump", ["pump"]])
+    def test_item_that_is_not_a_name(self, client, bad):
+        route = mock_sql(["pump"], ReaderType.RAW)
+        with pytest.raises(ValueError, match="tags must be non-empty strings"):
+            client.read(["pump", bad], **read_args(ReaderType.RAW))
+        assert not route.called
+
+    @respx.mock
+    @pytest.mark.parametrize("empty", [[], (), iter([]), pd.Index([])])
+    def test_no_tags(self, client, empty):
+        with pytest.raises(ValueError, match="At least one tag is required"):
+            client.read(empty)
+
+    @respx.mock
+    @pytest.mark.parametrize("bad", [None, 5])
+    def test_not_iterable(self, client, bad):
+        with pytest.raises(ValueError, match="tags must be a list of tag names"):
+            client.read(bad)
+
+    def test_single_string_is_rejected(self, client):
+        with pytest.raises(ValueError, match="not a string"):
+            client.read("pump")
