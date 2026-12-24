@@ -9,10 +9,13 @@ from __future__ import annotations
 import random
 from decimal import Decimal
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
 
+from aspy21 import AspenClient, OutputFormat, ReaderType
+from aspy21.readers import formatter
 from aspy21.readers.formatter import JsonFormatter
 
 
@@ -258,3 +261,82 @@ def test_missing_value_and_status_records():
 def test_no_records():
     assert assert_matches_reference([one_tag(["2025-01-01"], [None])], ["A"]) == []
     assert assert_matches_reference([pd.DataFrame()], ["A"]) == []
+
+
+@pytest.fixture
+def integer_sorts(monkeypatch) -> list[bool]:
+    """For each sort of records: whether it ran on integers (fast) or on tuples (slow)."""
+    used: list[bool] = []
+    integer_times = formatter._integer_times
+
+    def spy(indexes: list[pd.Index]) -> np.ndarray | None:
+        times = integer_times(indexes)
+        used.append(times is not None)
+        return times
+
+    monkeypatch.setattr(formatter, "_integer_times", spy)
+    return used
+
+
+class TestSortPath:
+    """Both sorts give the same order, so only these tests notice a needlessly slow one."""
+
+    @pytest.mark.parametrize("timezone", [None, "Europe/Berlin"])
+    def test_history_read_sorts_integers(self, integer_sorts, respx_mock, timezone):
+        # Fractions in one tag only, and a tag with a duplicate time
+        times = {
+            "A": ["2025-01-01T08:00:00Z", "2025-01-01T09:00:00Z"],
+            "B": ["2025-01-01T08:00:00.123Z", "2025-01-01T08:30:00.5Z"],
+            "C": ["2025-01-01T08:00:00.000Z", "2025-01-01T08:00:00.000Z"],
+        }
+        data = [{"ts": ts, "name": tag, "value": "   1.5"} for tag in times for ts in times[tag]]
+        respx_mock.post("https://aspen.local/ProcessData/SQL").mock(
+            return_value=httpx.Response(200, json=data)
+        )
+        with AspenClient(
+            base_url="https://aspen.local/ProcessData",
+            datasource="IP21",
+            server_timezone=timezone,
+        ) as client:
+            records = client.read(
+                tags=list(times),
+                start="2025-01-01 08:00:00",
+                end="2025-01-01 10:00:00",
+                read_type=ReaderType.RAW,
+                output=OutputFormat.JSON,
+            )
+        assert [record["tag"] for record in records] == ["A", "C", "C", "B", "B", "A"]
+        assert integer_sorts == [True]
+
+    def test_nanoseconds_sort_integers(self, integer_sorts):
+        times = pd.DatetimeIndex(["2025-01-01T08:00:00.000000002", "2025-01-01T08:00:00.000000001"])
+        assert_matches_reference([one_tag(times, [1, 2])], ["A"])
+        assert integer_sorts == [True]
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            pytest.param(
+                pd.DatetimeIndex(["2025-01-01 12:00"], tz="Europe/Berlin"),
+                pd.DatetimeIndex(["2025-01-01 05:00"], tz="America/New_York"),
+                id="mixed_zones",
+            ),
+            pytest.param(
+                pd.DatetimeIndex(["2025-01-01 12:00"]).as_unit("us"),
+                pd.DatetimeIndex(["2025-01-01 11:00"]).as_unit("ns"),
+                id="mixed_units",
+            ),
+            pytest.param(pd.Index(["b"]), pd.Index(["a"]), id="text"),
+        ],
+    )
+    def test_indexes_without_common_integers_sort_tuples(self, integer_sorts, first, second):
+        records = assert_matches_reference(
+            [one_tag(first, [1]), one_tag(second, [2], "B")], ["A", "B"]
+        )
+        assert [record["value"] for record in records] == [2, 1]  # by time, not frame order
+        assert integer_sorts == [False]
+
+    def test_nat_sorts_tuples(self, integer_sorts):
+        times = pd.DatetimeIndex(["2025-01-02", None, "2025-01-01"])
+        assert_matches_reference([one_tag(times, [1, 2, 3])], ["A"])
+        assert integer_sorts == [False]
