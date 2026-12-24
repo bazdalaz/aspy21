@@ -33,6 +33,7 @@ one machine, not to predict how long a read takes.
 
 Medians from one run on 2026-12-24: aspy21 0.2.1, Python 3.12.11, pandas 3.1.0, numpy 2.5.4,
 httpx 0.28.1, pytest-benchmark 5.3.0, macOS 27.3.1 on an Apple M2 with 16 GB.
+The rows for snapshots with status were measured the same day on the version after 0.2.1.
 
 ### Large reads
 
@@ -49,7 +50,8 @@ RAW history of 6 tags, 116,400 rows, values sent as padded text:
 | 10,000 rows of padded text, 5 tags | 15 ms | 21 ms |
 | 100,000 rows of padded text, 5 tags | 128 ms | 204 ms |
 | Snapshot of 3,000 tags | 31 ms | 45 ms |
-| Snapshot of 3,000 tags with status | 126 ms | 70 ms |
+| Snapshot of 3,000 tags with status | 47 ms | 73 ms |
+| Snapshot of 3,000 tags with status and descriptions | 105 ms | 73 ms |
 | Hourly averages of 300 tags over a day | 142 ms | 66 ms |
 
 ### Cache
