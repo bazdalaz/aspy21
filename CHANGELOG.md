@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+## [0.2.1] - 2026-12-24
+
+### Performance
 - JSON output is faster, with the same records. A `read()` of 116,400 raw rows (6 tags) takes
   about 0.26 s instead of 0.56 s in the benchmark, which uses a mocked server, so this is
   client time only. Wide snapshots and reads of many tags are faster as well
@@ -15,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   116,400 raw records (6 tags), a cache hit takes about 21 ms instead of 129 ms, and a first
   read with the cache on about 198 ms instead of 310 ms (medians of
   `tests/benchmark_cache.py`, with a mocked server, so client time only)
+
+### Documentation
 - README and docstring examples use `https://` base URLs, so copied code does not send
   credentials in clear text
 - `examples/basic_usage.py` and `examples/search_and_read.py` read the last hour instead of
@@ -594,7 +598,8 @@ pip install aspy21
 
 This is the first stable release. The API is considered stable and follows semantic versioning. Breaking changes will only occur in major version updates (e.g., 1.0.0).
 
-[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/bazdalaz/aspy21/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/bazdalaz/aspy21/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/bazdalaz/aspy21/compare/v0.0.13...v0.1.0
 [0.0.13]: https://github.com/bazdalaz/aspy21/compare/v0.0.12...v0.0.13
