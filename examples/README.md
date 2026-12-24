@@ -135,12 +135,12 @@ All reads cover the last hour, computed as in `basic_usage.py` (including
   - Reads 1 hour of interpolated data (the default read type) for found tags
 
 - **Example 2**: Hybrid mode with tag pattern search
-  - Uses tag pattern `NAI*` to search for tags
+  - Uses tag pattern `FIC*` to search for tags
   - Reads interpolated data with 10-minute intervals in single operation
   - Demonstrates `read_type=ReaderType.INT` with `interval=600`
 
 - **Example 3**: Hybrid mode with description filter
-  - Searches by description keyword `V1-01`
+  - Searches by description keyword `Reactor`
   - Reads interpolated data with 1-hour intervals
   - Shows how to combine search filters with data reading
 

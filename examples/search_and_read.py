@@ -61,10 +61,10 @@ try:
         # Example 1: Search and read separately
         print("Example 1: Search for tags and read their data separately")
         print("-" * 80)
-        print("Searching for GFI tags...")
+        print("Searching for TEMP tags...")
 
         # Get list of tag names matching pattern (default include=NONE returns list[str])
-        tag_names_result = client.search("GFI*", limit=5)
+        tag_names_result = client.search("TEMP*", limit=5)
         # Type narrowing: include=NONE guarantees list[str]
         assert isinstance(tag_names_result, list) and (
             not tag_names_result or isinstance(tag_names_result[0], str)
@@ -92,11 +92,11 @@ try:
         # Example 2: Hybrid mode - search and read in one call
         print("Example 2: Hybrid mode - search and read in one call")
         print("-" * 80)
-        print("Searching for V101 tags and reading their data...")
+        print("Searching for FIC tags and reading their data...")
 
         # Use hybrid mode: search + read in single call
         result = client.search(
-            tag="NAI*",
+            tag="FIC*",
             max_tags=5,  # tags to read; limit would be rows per tag
             start=start,
             end=end,
@@ -118,11 +118,11 @@ try:
         # Example 3: Hybrid mode with description search
         print("Example 3: Hybrid mode with description search")
         print("-" * 80)
-        print("Searching for V1-01 tags and reading hourly values...")
+        print("Searching for reactor tags and reading hourly values...")
 
         # Use hybrid mode with description search
         result = client.search(
-            description="V1-01",
+            description="Reactor",
             max_tags=5,  # tags to read; limit would be rows per tag
             start=start,
             end=end,
@@ -144,11 +144,11 @@ try:
         # Example 4: Search with descriptions, filter, then read
         print("Example 4: Search broadly, filter, then read")
         print("-" * 80)
-        print("Searching for all G* tags with V1-01 in description...")
+        print("Searching for all ?I* tags with Reactor in description...")
 
         # Search broadly and get descriptions
         all_tags_result = client.search(
-            "G?I*", description="V1-01", limit=20, include=IncludeFields.DESCRIPTION
+            "?I*", description="Reactor", limit=20, include=IncludeFields.DESCRIPTION
         )
         # Type narrowing: include=DESCRIPTION guarantees list[dict[str, str]]
         assert isinstance(all_tags_result, list) and (

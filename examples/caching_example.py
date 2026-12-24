@@ -138,12 +138,12 @@ with AspenClient(
 
     # Search for tags - results will be cached
     print("Searching for tags (will be cached)...")
-    tags1 = client.search("GTI*", limit=5)
+    tags1 = client.search("TEMP*", limit=5)
     print(f"Found {len(tags1)} tags: {tags1[:3]}")
 
     # Same search - from cache
     print("\nSame search again (from cache)...")
-    tags2 = client.search("GTI*", limit=5)
+    tags2 = client.search("TEMP*", limit=5)
     print(f"Found {len(tags2)} tags (from cache)")
 
     stats = client.get_cache_stats()
@@ -167,7 +167,7 @@ with AspenClient(
     print("Populating cache with multiple operations...")
     client.read(["TAG3.PV"], start=start, end=end)
     client.read(["TAG4.PV"], start=start, end=end)
-    tags = client.search("GTI*", limit=5)
+    tags = client.search("TEMP*", limit=5)
 
     # Check cache stats
     stats = client.get_cache_stats()
@@ -266,7 +266,7 @@ with AspenClient(
 
     # Search tags (cached for 1 hour)
     print("Searching tags (cached for 1 hour)...")
-    client.search("GTI*", limit=3)
+    client.search("TEMP*", limit=3)
 
     # Show cache with different TTLs
     if client._cache:
