@@ -17,6 +17,7 @@ import pytest
 from aspy21 import AspenClient, OutputFormat, ReaderType
 from aspy21.readers import formatter
 from aspy21.readers.formatter import JsonFormatter
+from aspy21.readers.response_parser import StatusKey
 
 
 def reference_records(
@@ -45,8 +46,8 @@ def reference_records(
         for tag in tags:
             if tag not in frame.columns:
                 continue
-            has_status = include_status and f"{tag}_status" in frame.columns
-            statuses = frame[f"{tag}_status"].tolist() if has_status else [None] * len(frame)
+            has_status = include_status and StatusKey(tag) in frame.columns
+            statuses = frame[StatusKey(tag)].tolist() if has_status else [None] * len(frame)
             for time, occurrence, value, status in zip(
                 frame.index, occurrences, frame[tag].tolist(), statuses, strict=True
             ):
@@ -153,7 +154,7 @@ def test_generated_frames_match_reference(kind, wide):
             for tag in group:
                 columns[tag] = random_column(rng, rows)
                 if rng.random() < 0.5:
-                    columns[f"{tag}_status"] = random_column(rng, rows)
+                    columns[StatusKey(tag)] = random_column(rng, rows)
             frames.append(pd.DataFrame(columns).set_axis(random_index(rng, rows, kind), axis=0))
         if kind not in ("text", "integer") and rng.random() < 0.2:
             frames.append(frames[0].iloc[:0])
@@ -244,7 +245,7 @@ class TestTimestampText:
 
 def test_missing_value_and_status_records():
     index = pd.DatetimeIndex(["2025-01-01"] * 4)
-    data = {"A": [1, None, 3, None], "A_status": [0, 8, None, None]}
+    data = {"A": [1, None, 3, None], StatusKey("A"): [0, 8, None, None]}
     df = pd.DataFrame(data, index=index, dtype=object)
 
     records = assert_matches_reference([df], ["A"], {}, include_status=True, with_description=True)

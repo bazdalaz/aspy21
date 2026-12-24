@@ -11,6 +11,8 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from .response_parser import StatusKey
+
 logger = logging.getLogger(__name__)
 
 
@@ -192,7 +194,7 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
     NaN. Otherwise every string is stripped and the column
     stays text; when at least 90% of the values parsed, a warning names the tag and a
     value that did not. Columns that already have a numeric dtype (the server sent JSON
-    numbers) are left as they are. Status and description columns are never changed.
+    numbers) are left as they are. Status columns (StatusKey) are never changed.
 
     Args:
         frames: DataFrames from the readers, one or more tags each
@@ -409,10 +411,17 @@ class DataFrameFormatter(OutputFormatter):
         Returns:
             Formatted DataFrame
         """
-        if df.empty:
-            return df
-
         out = df.copy()
+
+        # Status columns get their public names here. read() makes sure that none equals
+        # the name of another requested tag
+        with_status = {col.tag for col in df.columns if isinstance(col, StatusKey)}
+        if with_status:
+            out.columns = [
+                f"{col.tag}_status" if isinstance(col, StatusKey) else col for col in df.columns
+            ]
+        if out.empty:
+            return out
 
         # Add description columns if requested
         if self.with_description:
@@ -437,10 +446,8 @@ class DataFrameFormatter(OutputFormatter):
                         desc_col = f"{tag}_description"
                         if desc_col in out.columns:
                             ordered_cols.append(desc_col)
-                    if self.include_status:
-                        status_col = f"{tag}_status"
-                        if status_col in out.columns:
-                            ordered_cols.append(status_col)
+                    if self.include_status and tag in with_status:
+                        ordered_cols.append(f"{tag}_status")
 
             # Add any remaining columns not explicitly ordered
             remaining_cols = [col for col in out.columns if col not in ordered_cols]
@@ -510,7 +517,7 @@ class JsonFormatter(OutputFormatter):
                 if tag not in columns:
                     continue
                 values = _json_values(frame[tag].tolist())
-                status_col = f"{tag}_status"
+                status_col = StatusKey(tag)
                 statuses = (
                     _json_values(frame[status_col].tolist())
                     if self.include_status and status_col in columns

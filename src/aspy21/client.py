@@ -232,6 +232,28 @@ def _reject_str_tags(tags: object) -> None:
         )
 
 
+def _tag_list(tags: object) -> list[str]:
+    """Return the tags argument of read() as a list of plain strings.
+
+    Any iterable of names is accepted (list, pandas Index, numpy array, generator) and is
+    iterated once.
+
+    Raises:
+        ValueError: If tags is a string or not iterable, or an item is not a non-empty string
+    """
+    _reject_str_tags(tags)
+    try:
+        items = list(tags)  # type: ignore[call-overload]
+    except TypeError as e:
+        kind = type(tags).__name__
+        raise ValueError(f"tags must be a list of tag names, got {kind}") from e
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"tags must be non-empty strings, got {item!r}")
+    # str.__str__ turns subclasses such as numpy.str_ into str
+    return [str.__str__(item) for item in items]
+
+
 def _unique_tags(tags: list[str]) -> list[str]:
     """Return tags without repeats, in order; names differing only in case are one tag.
 
@@ -247,6 +269,26 @@ def _unique_tags(tags: list[str]) -> list[str]:
     if len(unique) < len(tags):
         logger.debug(f"Repeated tags read once: {len(tags)} names, {len(unique)} tags")
     return unique
+
+
+def _reject_column_clash(tags: list[str], *, status: bool, description: bool) -> None:
+    """Raise ValueError if a tag's status or description column is named like another tag.
+
+    Args:
+        tags: Requested tag names, as they will name the DataFrame columns
+        status: Whether the DataFrame has "<tag>_status" columns
+        description: Whether the DataFrame has "<tag>_description" columns
+    """
+    fields = [name for name, used in (("status", status), ("description", description)) if used]
+    requested = set(tags)
+    for tag in tags:
+        for field in fields:
+            column = f"{tag}_{field}"
+            if column in requested:
+                raise ValueError(
+                    f"The {field} column of tag {tag!r} would have the name of the requested "
+                    f"tag {column!r}; use output=JSON, or read the two tags in separate calls"
+                )
 
 
 def configure_logging(level: str | None = None) -> None:
@@ -912,7 +954,8 @@ class AspenClient:
         """Read process data for multiple tags.
 
         Args:
-            tags: List of tag names to retrieve (a list, not a single string). Case does
+            tags: List of tag names to retrieve, or any other iterable of them, such as a
+                pandas Index (not a single string). Each is a non-empty string. Case does
                 not matter, as in IP.21; results use the names as given here. A tag listed
                 more than once, also in a different case, is read once under its first
                 spelling.
@@ -934,9 +977,10 @@ class AspenClient:
                 - AVG, MIN, MAX, RNG: Aggregates (average, minimum, maximum, max - min)
             include: Field inclusion options (default: NONE)
                 - NONE: Include only timestamp and value
-                - STATUS: Include status field
+                - STATUS: Include status field. AVG, MIN, MAX and RNG values have none: a
+                  warning is logged and no status is added
                 - DESCRIPTION: Include description field
-                - ALL: Include both status and description
+                - ALL: Include both status and description (see STATUS for aggregates)
             limit: Maximum number of rows to return per tag (default: 100000). A tag that
                 reaches it logs a warning: its values after the last returned row are not
                 read. For several tags, the tags cut short by the shared query are read
@@ -973,7 +1017,9 @@ class AspenClient:
                 tag; with DESCRIPTION or ALL, a "<tag>_description" column. When a tag has
                 several values at one timestamp (RAW reads), each gets its own row, so the
                 index can repeat. With DESCRIPTION or ALL, df.attrs["tag_descriptions"]
-                maps tag names to descriptions.
+                maps tag names to descriptions. If one of these added columns would have
+                the name of another requested tag (tags "PUMP" and "PUMP_status" with
+                STATUS), ValueError is raised: use JSON, or read the tags separately.
             If output=JSON: List of dictionaries, one per value, sorted by time:
                 - timestamp: ISO format timestamp string
                 - tag: Tag name
@@ -985,12 +1031,15 @@ class AspenClient:
             An empty DataFrame or list when no tag returned data.
 
         Raises:
-            ValueError: If tags is empty or a string, or datasource is not set; if read_type,
+            ValueError: If tags is empty, a string or not iterable, or holds anything but
+                non-empty strings; if datasource is not set; if read_type,
                 include or output is not a value of its enum (plain strings such as "RAW"
                 are accepted); if end is given without start, or start or end with
                 read_type=SNAPSHOT; if end is before start, or an aggregate read without
                 interval covers less than 1 second; if interval is not a positive whole
-                number or limit is not a whole number of at least 1
+                number or limit is not a whole number of at least 1; with
+                output=DATAFRAME, if a status or description column would have the name
+                of another requested tag
             AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
                 AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
@@ -1020,7 +1069,7 @@ class AspenClient:
             ... )
         """
         return self._read_impl(
-            tags,
+            _tag_list(tags),
             start=start,
             end=end,
             interval=interval,
@@ -1047,7 +1096,6 @@ class AspenClient:
         from .readers import DataFormatter
         from .readers.formatter import numeric_tag_values
 
-        _reject_str_tags(tags)
         # Plain strings such as "RAW" are accepted; unknown values raise ValueError
         read_type = ReaderType(read_type)
         include = IncludeFields(include)
@@ -1067,6 +1115,19 @@ class AspenClient:
         effective_read_type, start, end, interval, limit = self._resolve_read_args(
             start=start, end=end, interval=interval, limit=limit, read_type=read_type
         )
+
+        is_aggregate = effective_read_type in _AGGREGATE_TYPES
+        if is_aggregate and include_status:
+            logger.warning(
+                f"{effective_read_type.value} values have no status: include={include.value} "
+                "adds no status to an aggregate read"
+            )
+        if as_df:
+            _reject_column_clash(
+                tags,
+                status=include_status and not is_aggregate,
+                description=with_description,
+            )
 
         logger.debug(f"Tags: {tags}")
         logger.debug(f"Reader type: {effective_read_type.value}, Interval: {interval}")
@@ -1584,7 +1645,9 @@ class AspenClient:
                 not a value of its enum (plain strings such as "DESCRIPTION" are accepted);
                 if limit is not a whole number of at least 1; if end is given without start; in
                 hybrid mode, for the invalid read arguments listed in read(). Raised before
-                any request
+                any request, except when a status or description column of a DataFrame
+                would have the name of another tag found: that is only known after the
+                search, and raised before the data is read
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
             AspenSqlError: If IP.21 reports an error for a description search or the read,

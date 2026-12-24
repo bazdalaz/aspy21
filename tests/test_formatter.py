@@ -9,14 +9,15 @@ import respx
 
 from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
 from aspy21.readers.formatter import DataFormatter
+from aspy21.readers.response_parser import StatusKey
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 
 
 def frame(tag: str, times: list[str], values: list, status: list | None = None) -> pd.DataFrame:
-    data: dict[str, list] = {tag: values}
+    data: dict[str | StatusKey, list] = {tag: values}
     if status is not None:
-        data[f"{tag}_status"] = status
+        data[StatusKey(tag)] = status
     return pd.DataFrame(data, index=pd.DatetimeIndex(times, name="time"))
 
 

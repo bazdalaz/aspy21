@@ -57,9 +57,12 @@ class CacheConfig:
     Only reads whose end time is more than ``historical_after`` seconds in the past are
     cached, and empty read and search results are never cached.
 
+    Sizes and times are ints: at least 1 for ``max_size``, at least 0 for the others.
+
     Attributes:
         enabled: Enable/disable caching (default: True)
-        max_size: Maximum number of cache entries (default: 1000)
+        max_size: Maximum number of cache entries (default: 1000). Use enabled=False, not
+            0, to turn caching off
         ttl_search: TTL for search results in seconds (default: 3600 = 1h)
         ttl_metadata: Not used; kept for compatibility
         ttl_historical: TTL for RAW and INT reads in seconds (default: 86400 = 24h)
@@ -74,6 +77,9 @@ class CacheConfig:
             local time) is compared with this machine's local clock: if the two are in
             different zones, the margin is shifted by the difference. Set
             ``server_timezone`` on the client to compare correctly.
+
+    Raises:
+        ValueError: If a size or time is not an int or is too small
     """
 
     enabled: bool = True
@@ -87,10 +93,19 @@ class CacheConfig:
     historical_after: int = 3600  # 1 hour
 
     def __post_init__(self) -> None:
-        """Validate the settle margin."""
-        value = self.historical_after
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"historical_after must be a non-negative integer, got {value!r}")
+        """Validate the size, the TTLs and the settle margin."""
+        for name, minimum, kind in (
+            ("max_size", 1, "positive"),
+            ("ttl_search", 0, "non-negative"),
+            ("ttl_metadata", 0, "non-negative"),
+            ("ttl_historical", 0, "non-negative"),
+            ("ttl_snapshot", 0, "non-negative"),
+            ("ttl_aggregates", 0, "non-negative"),
+            ("historical_after", 0, "non-negative"),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} must be a {kind} integer, got {value!r}")
 
 
 class CacheEntry:

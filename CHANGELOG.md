@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `read()` accepts any iterable of tag names, such as a pandas Index, a numpy array or a
+  generator. An item that is not a non-empty string raises `ValueError`; `[None]` queried a
+  tag named "None"
+- `CacheConfig` raises `ValueError` for a `max_size` below 1, a negative TTL, or one of them
+  that is not an int. Use `enabled=False` to turn caching off
+- `include=STATUS` or `ALL` logs a warning for AVG, MIN, MAX and RNG reads, which have no
+  status. The result is the same as before
+
+### Fixed
+- Reading a tag together with one named `<tag>_status` (`pump` and `pump_status`) gave wrong
+  results with `include=STATUS` or `ALL`: JSON output returned the status codes of `pump` as
+  values of `pump_status`, a DataFrame had two columns of the same name, and snapshot reads
+  failed. JSON output is now correct. A DataFrame cannot hold both columns, so the read
+  raises `ValueError` before any request (in `search()` with `start`, after the search and
+  before the read). The same applies to `<tag>_description` columns in a DataFrame
+
 ## [0.2.1] - 2026-12-24
 
 ### Performance

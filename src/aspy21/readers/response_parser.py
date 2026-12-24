@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from abc import ABC
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
@@ -17,6 +18,17 @@ from ..errors import AspenSqlError
 from ..utils import tag_key
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class StatusKey:
+    """Name of a tag's status column inside the library.
+
+    Never equal to a string, so it cannot be mistaken for the value column of another
+    requested tag, as "<tag>_status" can. DataFrame output renames it to that name.
+    """
+
+    tag: str
 
 
 def _first_not_none(record: dict, *keys: str) -> Any:
@@ -86,7 +98,8 @@ class SqlSnapshotResponseParser(ResponseParser):
             snapshot_time: Timestamp to use for the snapshot
 
         Returns:
-            Tuple of (DataFrame with single row, tag descriptions dict)
+            Tuple of (DataFrame with single row, tag descriptions dict). A status column
+            is named StatusKey(tag)
         """
         response = _record_list(response, "snapshot")
         if not response:
@@ -138,7 +151,7 @@ class SqlSnapshotResponseParser(ResponseParser):
         if include_status and status_map:
             status_df = pd.DataFrame([status_map])
             status_df.index = df.index
-            status_df.columns = [f"{col}_status" for col in status_df.columns]
+            status_df.columns = [StatusKey(tag) for tag in status_map]
             df = pd.concat([df, status_df], axis=1)
 
         return df, descriptions
@@ -169,7 +182,8 @@ class SqlHistoryResponseParser(ResponseParser):
             warn_missing: Log a warning for each tag without data
 
         Returns:
-            Tuple of (list of DataFrames, tag descriptions dict)
+            Tuple of (list of DataFrames, tag descriptions dict). A status column is
+            named StatusKey(tag)
         """
         response = _record_list(response, "history")
         if not response:
@@ -221,13 +235,13 @@ class SqlHistoryResponseParser(ResponseParser):
                 )
 
             # Build DataFrame from records
-            columns = {
+            columns: dict[str | StatusKey, Any] = {
                 "time": _to_datetimes([record["ts"] for record in records]),
                 tag_name: [record["value"] for record in records],
             }
             # Include status if present in response (NaN for records without one)
             if include_status and any("status" in record for record in records):
-                columns[f"{tag_name}_status"] = [
+                columns[StatusKey(tag_name)] = [
                     record.get("status", float("nan")) for record in records
                 ]
 
