@@ -37,6 +37,14 @@ jobs:
         with:
           python-version: "3.13"
 
+      # fetch-depth: 0 above also fetches every branch, so origin/main is there
+      - name: Check that the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME: commit $GITHUB_SHA is not on main"
+            exit 1
+          fi
+
       - name: Build distribution
         run: uv build
 
@@ -50,9 +58,6 @@ jobs:
             fi
           done
 
-      - name: Check the distribution metadata
-        run: uv run --locked --only-group dev twine check --strict dist/*
-
       - name: Upload distribution
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -62,6 +67,11 @@ jobs:
             dist/*.whl
           if-no-files-found: error
           overwrite: true  # so that all jobs can be run again
+
+      # After the upload, so the dev packages cannot change what is published.
+      # A failure still fails this job, which blocks publish.
+      - name: Check the distribution metadata
+        run: uv run --locked --only-group dev twine check --strict dist/*
 
   # PyPI trusted publishing matches this file's name and the environment: keep both.
   # No checkout and no project code here: this job can publish.
