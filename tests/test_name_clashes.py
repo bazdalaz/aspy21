@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 import respx
 
-from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
+from aspy21 import AspenClient, CacheConfig, IncludeFields, OutputFormat, ReaderType
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
@@ -363,3 +363,23 @@ class TestTagsArgument:
     def test_single_string_is_rejected(self, client):
         with pytest.raises(ValueError, match="not a string"):
             client.read("pump")
+
+
+class TestCacheConfigValues:
+    TTLS = ("ttl_search", "ttl_metadata", "ttl_historical", "ttl_snapshot", "ttl_aggregates")
+
+    @pytest.mark.parametrize("value", [0, -1, 1.5, 10.0, True, "10", None])
+    def test_max_size_must_be_a_positive_integer(self, value):
+        with pytest.raises(ValueError, match="max_size must be a positive integer"):
+            CacheConfig(max_size=value)
+
+    @pytest.mark.parametrize("name", TTLS)
+    @pytest.mark.parametrize("value", [-1, 1.5, 10.0, True, "10", None])
+    def test_ttl_must_be_a_non_negative_integer(self, name, value):
+        with pytest.raises(ValueError, match=f"{name} must be a non-negative integer"):
+            CacheConfig(**{name: value})
+
+    def test_smallest_values_are_accepted(self):
+        config = CacheConfig(max_size=1, **dict.fromkeys(self.TTLS, 0))
+        assert config.max_size == 1
+        assert config.ttl_historical == 0
