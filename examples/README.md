@@ -58,7 +58,7 @@ python examples/basic_usage.py
 - `ASPEN_BASE_URL` - Server endpoint URL
 - `ASPEN_USERNAME` - Username for authentication
 - `ASPEN_PASSWORD` - Password for authentication
-- `ASPEN_DATASOURCE` - Datasource name (optional, uses server default if empty)
+- `ASPEN_DATASOURCE` - Datasource name (required for reads and searches)
 - `ASPEN_TIMEOUT` - Request timeout in seconds (default: 60.0)
 - `ASPEN_VERIFY_SSL` - SSL certificate verification (default: True)
 - `ASPEN_LOG_LEVEL` - Logging level (INFO, DEBUG, etc.)
@@ -80,6 +80,10 @@ python examples/caching_example.py
 ```
 
 **What it does:**
+
+All reads cover the same hour, ending a day ago (`ASPEN_SERVER_TIMEZONE` applies as in
+`basic_usage.py`). Reads ending within the last hour are not cached.
+
 - **Example 1**: Basic caching with defaults
   - Shows cache miss (first API call) vs cache hit (second call)
   - Demonstrates 10-100x speedup for cached queries
@@ -128,7 +132,7 @@ All reads cover the last hour, computed as in `basic_usage.py` (including
 
 - **Example 1**: Search for tags matching pattern, get tag names, then read data separately
   - Uses `include=IncludeFields.NONE` to return `list[str]` of tag names
-  - Reads 1 hour of raw data for found tags
+  - Reads 1 hour of interpolated data (the default read type) for found tags
 
 - **Example 2**: Hybrid mode with tag pattern search
   - Uses tag pattern `NAI*` to search for tags

@@ -14,7 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README and docstring examples use `https://` base URLs, so copied code does not send
   credentials in clear text
 - `examples/basic_usage.py` and `examples/search_and_read.py` read the last hour instead of
-  a fixed date, and use `ASPEN_SERVER_TIMEZONE` when set
+  a fixed date, and `examples/caching_example.py` an hour ending a day ago. All three use
+  `ASPEN_SERVER_TIMEZONE` when set
+- `.env.example` and the examples' README say that `ASPEN_DATASOURCE` is required, and
+  `examples/basic_usage.py` checks for it
 
 ### Fixed
 - `examples/basic_usage.py` failed to find tags written as `tag1, tag2` in

@@ -37,9 +37,9 @@ verify_ssl = os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true"
 server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
 
 # Validate required variables
-if not all([base_url, username, password]):
+if not all([base_url, username, password, datasource]):
     print("ERROR: Missing required environment variables!")
-    print("Required: ASPEN_BASE_URL, ASPEN_USERNAME, ASPEN_PASSWORD")
+    print("Required: ASPEN_BASE_URL, ASPEN_USERNAME, ASPEN_PASSWORD, ASPEN_DATASOURCE")
     print("Please create .env file from .env.example")
     sys.exit(1)
 
@@ -54,7 +54,7 @@ assert password is not None
 
 print(f"Base URL: {base_url}")
 print(f"Username: {username}")
-print(f"Datasource: {datasource or '(server default)'}\n")
+print(f"Datasource: {datasource}\n")
 
 # Basic Auth - works on all platforms
 # Using context manager (recommended) - automatically closes connection

@@ -3,7 +3,9 @@
 import os
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -25,6 +27,7 @@ base_url = os.getenv("ASPEN_BASE_URL")
 username = os.getenv("ASPEN_USERNAME")
 password = os.getenv("ASPEN_PASSWORD")
 datasource = os.getenv("ASPEN_DATASOURCE", "")
+server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
 
 # Validate required variables
 if not all([base_url, username, password, datasource]):
@@ -38,6 +41,16 @@ assert base_url is not None
 assert username is not None
 assert password is not None
 
+# One hour ending a day ago, computed once so that repeated reads have the same cache key.
+# Only reads ending more than CacheConfig.historical_after (1 hour) ago are cached. The offset
+# in these strings lets read() convert them to server time; without ASPEN_SERVER_TIMEZONE,
+# this machine must be in the server's time zone
+zone = ZoneInfo(server_timezone) if server_timezone else None
+range_end = datetime.now(UTC) - timedelta(days=1)
+start = (range_end - timedelta(hours=1)).astimezone(zone).isoformat(timespec="seconds")
+end = range_end.astimezone(zone).isoformat(timespec="seconds")
+print(f"Time range: {start} to {end}\n")
+
 # Example 1: Basic caching with default configuration
 print("Example 1: Enable caching with defaults")
 print("-" * 80)
@@ -46,6 +59,7 @@ with AspenClient(
     base_url=base_url,
     auth=(username, password),
     datasource=datasource,
+    server_timezone=server_timezone,
     cache=True,  # Enable caching with default settings
 ) as client:
     # First read - will hit the API
@@ -53,8 +67,8 @@ with AspenClient(
     start_time = time.time()
     data1 = client.read(
         ["TAG3.PV"],
-        start="2025-01-01 08:00:00",
-        end="2025-01-01 09:00:00",
+        start=start,
+        end=end,
         output=OutputFormat.JSON,
     )
     api_time = time.time() - start_time
@@ -73,8 +87,8 @@ with AspenClient(
     start_time = time.time()
     data2 = client.read(
         ["TAG3.PV"],
-        start="2025-01-01 08:00:00",
-        end="2025-01-01 09:00:00",
+        start=start,
+        end=end,
         output=OutputFormat.JSON,
     )
     cache_time = time.time() - start_time
@@ -114,6 +128,7 @@ with AspenClient(
     base_url=base_url,
     auth=(username, password),
     datasource=datasource,
+    server_timezone=server_timezone,
     cache=custom_config,
 ) as client:
     print(f"Cache configured: max_size={custom_config.max_size}")
@@ -145,12 +160,13 @@ with AspenClient(
     base_url=base_url,
     auth=(username, password),
     datasource=datasource,
+    server_timezone=server_timezone,
     cache=True,
 ) as client:
     # Make some requests to populate cache
     print("Populating cache with multiple operations...")
-    client.read(["TAG3.PV"], start="2025-01-01 08:00:00", end="2025-01-01 09:00:00")
-    client.read(["TAG4.PV"], start="2025-01-01 08:00:00", end="2025-01-01 09:00:00")
+    client.read(["TAG3.PV"], start=start, end=end)
+    client.read(["TAG4.PV"], start=start, end=end)
     tags = client.search("GTI*", limit=5)
 
     # Check cache stats
@@ -186,14 +202,15 @@ with AspenClient(
     base_url=base_url,
     auth=(username, password),
     datasource=datasource,
+    server_timezone=server_timezone,
     cache=True,
 ) as client:
     # First request - hits API
     print("First request (from API)...")
     data_from_api = client.read(
         ["TAG3.PV"],
-        start="2025-01-01 10:00:00",
-        end="2025-01-01 11:00:00",
+        start=start,
+        end=end,
         output=OutputFormat.JSON,
     )
     print(
@@ -204,8 +221,8 @@ with AspenClient(
     print("\nSecond request (from cache)...")
     data_from_cache = client.read(
         ["TAG3.PV"],
-        start="2025-01-01 10:00:00",
-        end="2025-01-01 11:00:00",
+        start=start,
+        end=end,
         output=OutputFormat.JSON,
     )
     print(
@@ -236,14 +253,15 @@ with AspenClient(
     base_url=base_url,
     auth=(username, password),
     datasource=datasource,
+    server_timezone=server_timezone,
     cache=True,
 ) as client:
     # Read historical data (will be cached with long TTL - 24h)
-    print("Reading historical data (2025-01-01, cached for 24 hours)...")
+    print("Reading historical data (cached for 24 hours)...")
     client.read(
         ["TAG3.PV"],
-        start="2025-01-01 08:00:00",
-        end="2025-01-01 09:00:00",
+        start=start,
+        end=end,
     )
 
     # Search tags (cached for 1 hour)
