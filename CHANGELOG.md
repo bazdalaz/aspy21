@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JSON output is faster, with the same records. A `read()` of 116,400 raw rows (6 tags) takes
   about 0.26 s instead of 0.56 s in the benchmark, which uses a mocked server, so this is
   client time only. Wide snapshots and reads of many tags are faster as well
+- Cached JSON results are copied faster and stay just as independent of the cache. For
+  116,400 raw records (6 tags), a cache hit takes about 21 ms instead of 129 ms, and a first
+  read with the cache on about 198 ms instead of 310 ms (medians of
+  `tests/benchmark_cache.py`, with a mocked server, so client time only)
 - README and docstring examples use `https://` base URLs, so copied code does not send
   credentials in clear text
 - `examples/basic_usage.py` and `examples/search_and_read.py` read the last hour instead of
