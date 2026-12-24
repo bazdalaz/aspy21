@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import time
+
 import httpx
 import pandas as pd
 import pytest
 import respx
 
 from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
-from aspy21.readers.formatter import DataFormatter
+from aspy21.readers.formatter import DataFormatter, DataFrameFormatter
 from aspy21.readers.response_parser import StatusKey
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -291,3 +293,60 @@ class TestJsonFromFrames:
         ]
 
         assert [r["tag"] for r in to_json(frames, ["B", "A"])] == ["B", "A"]
+
+
+class TestDescriptionColumns:
+    def test_wide_frame_layout(self):
+        tags = [f"T{i}" for i in range(300)]
+        data: dict[str | StatusKey, list] = {}
+        for i, tag in enumerate(tags):
+            data[tag] = [float(i)]
+            data[StatusKey(tag)] = [0]
+        wide = pd.DataFrame(data, index=pd.DatetimeIndex(["2025-01-01"], name="time"))
+        descriptions = {tag: f"Tag {tag}" for tag in tags[1:]}
+
+        df = DataFormatter.format_output(
+            [wide], tags, descriptions, as_df=True, include_status=True, with_description=True
+        )
+
+        assert isinstance(df, pd.DataFrame)
+        assert df.columns.tolist() == [
+            name for tag in tags for name in (tag, f"{tag}_description", f"{tag}_status")
+        ]
+        assert df.iloc[0, :6].tolist() == [0.0, pd.NA, 0, 1.0, "Tag T1", 0]
+        assert df["T0"].dtype == "float64"
+        assert df["T0_status"].dtype == "int64"
+        assert df["T0_description"].dtype == object
+        assert df["T1_description"].dtype == pd.Series(["text"]).dtype
+        assert df.index.name == "time"
+        assert df.attrs["tag_descriptions"] == descriptions
+
+    def test_time_does_not_grow_quadratically_with_tags(self):
+        """8 times the tags take about 9 times as long; a quadratic step takes over 30 times."""
+        formatter = DataFrameFormatter(include_status=True, with_description=True)
+        index = pd.DatetimeIndex(["2025-01-01"], name="time")
+        fastest: dict[int, float] = {}
+        for _ in range(5):
+            for count in (500, 4000):
+                tags = [f"T{i}" for i in range(count)]
+                wide = pd.DataFrame({tag: [1.0] for tag in tags}, index=index)
+                descriptions = dict.fromkeys(tags, "text")
+                begin = time.perf_counter()
+                formatter.format(wide, tags, descriptions)
+                elapsed = time.perf_counter() - begin
+                fastest[count] = min(elapsed, fastest.get(count, elapsed))
+
+        assert fastest[4000] / fastest[500] < 20
+
+    def test_changing_the_result_leaves_the_input_unchanged(self):
+        source = frame("A", ["2025-01-01 00:00", "2025-01-01 00:01"], [1.0, 2.0], [0, 0])
+        before = source.copy(deep=True)
+
+        df = DataFormatter.format_output(
+            [source], ["A"], {"A": "Pump"}, as_df=True, include_status=True, with_description=True
+        )
+        assert isinstance(df, pd.DataFrame)
+        df.loc[:, "A"] = 99.0
+        df.loc[:, "A_status"] = 8
+
+        pd.testing.assert_frame_equal(source, before)
