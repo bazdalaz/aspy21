@@ -7,11 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Performance
-- Wide DataFrames with descriptions or status are built faster, with the same content. A
-  snapshot of 3,000 tags with `include=ALL` takes about 0.10 s instead of 1.04 s, and of 6,000
-  tags 0.21 s instead of 4.4 s; 3,000 tags with `include=STATUS` take 46 ms instead of 122 ms
-  (medians with a mocked server, so client time only)
+## [0.3.0] - 2026-12-25
 
 ### Changed
 - `read()` accepts any iterable of tag names, such as a pandas Index, a numpy array or a
@@ -21,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is not an int. Use `enabled=False` to turn caching off
 - `include=STATUS` or `ALL` logs a warning for AVG, MIN, MAX and RNG reads, which have no
   status. The result is the same as before
+
+### Performance
+- Wide DataFrames with descriptions or status are built faster, with the same content. A
+  snapshot of 3,000 tags with `include=ALL` takes about 0.10 s instead of 1.04 s, and of 6,000
+  tags 0.21 s instead of 4.4 s; 3,000 tags with `include=STATUS` take 46 ms instead of 122 ms
+  (medians with a mocked server, so client time only)
 
 ### Fixed
 - Reading a tag together with one named `<tag>_status` (`pump` and `pump_status`) gave wrong
@@ -633,7 +635,8 @@ pip install aspy21
 
 This is the first stable release. The API is considered stable and follows semantic versioning. Breaking changes will only occur in major version updates (e.g., 1.0.0).
 
-[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/bazdalaz/aspy21/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/bazdalaz/aspy21/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/bazdalaz/aspy21/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/bazdalaz/aspy21/compare/v0.0.13...v0.1.0

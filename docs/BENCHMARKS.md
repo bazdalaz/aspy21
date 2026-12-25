@@ -33,7 +33,7 @@ one machine, not to predict how long a read takes.
 
 Medians from one run on 2026-12-24: aspy21 0.2.1, Python 3.12.11, pandas 3.1.0, numpy 2.5.4,
 httpx 0.28.1, pytest-benchmark 5.3.0, macOS 27.3.1 on an Apple M2 with 16 GB.
-The rows for snapshots with status were measured the same day on the version after 0.2.1.
+The rows for snapshots with status were measured the same day on 0.3.0.
 
 ### Large reads
 
