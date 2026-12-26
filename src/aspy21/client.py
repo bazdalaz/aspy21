@@ -29,13 +29,15 @@ from .errors import (
 )
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import (
+    SqlDefinitionQueryBuilder,
     SqlDescriptionQueryBuilder,
     SqlSearchQueryBuilder,
     effective_pattern,
     pattern_matcher,
     wall_clock_period,
 )
-from .retry import send
+from .retry import RETRY_STATUS_CODES, send
+from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
     check_timezone,
     chunked,
@@ -788,9 +790,13 @@ class AspenClient:
     def clear_cache(self) -> int:
         """Clear all cached entries.
 
+        The tag types that all clients in the process remember are forgotten as well, also
+        when the cache is disabled; they are not counted.
+
         Returns:
             Number of entries cleared, or 0 if cache disabled
         """
+        TAG_TYPES.clear()
         if self._cache:
             return self._cache.invalidate()
         return 0
@@ -800,7 +806,8 @@ class AspenClient:
     ) -> int:
         """Invalidate specific cache entries.
 
-        With no arguments the whole cache is cleared. Otherwise cached read results
+        With no arguments the whole cache is cleared, and the tag types that all clients in
+        the process remember are forgotten (see clear_cache()). Otherwise cached read results
         from this client's server, datasource and credentials are removed when they
         match every argument given: any of their tags is in ``tags``, and their start
         and end equal ``start`` and ``end``. Start and end are compared as server times, so
@@ -819,11 +826,10 @@ class AspenClient:
             ValueError: If tags is a string
         """
         _reject_str_tags(tags)
+        if tags is None and start is None and end is None:
+            return self.clear_cache()
         if not self._cache:
             return 0
-
-        if tags is None and start is None and end is None:
-            return self._cache.invalidate()
 
         identity = self._client_cache_identity()
         # Tag names are case-insensitive, as in read()
@@ -1193,8 +1199,21 @@ class AspenClient:
             raise ValueError(f"No reader available for read_type={effective_read_type}")
 
         frames = [localize_server_index(frame, self.server_timezone) for frame in frames]
+        # The definition of each tag tells its type. Aggregates are numbers for every tag
+        types: dict[str, TagType] = {}
+        types_complete = True
+        if not is_aggregate:
+            with_data = {column for frame in frames for column in frame.columns}
+            types, types_complete = self._read_tag_types(
+                [tag for tag in tags if tag in with_data], call_auth
+            )
         # Numeric tags as numbers, text tags as stripped text (the server pads values)
-        frames = numeric_tag_values(frames, tags)
+        frames = numeric_tag_values(
+            frames,
+            tags,
+            {tag: types[tag_key(tag)] for tag in tags if tag_key(tag) in types},
+            history=start is not None,
+        )
 
         # Format output using formatter
         result = DataFormatter.format_output(
@@ -1212,7 +1231,10 @@ class AspenClient:
         if self._cache and cache_key_params is not None and len(result) > 0:
             # Not cached if a setting changed during the read: the requests may have
             # been sent with either value
-            if build_cache_key_params() != cache_key_params:
+            if not types_complete:
+                # A later read may get the definitions, and other types with them
+                logger.debug(f"Not caching {cache_operation} result: tag types unavailable")
+            elif build_cache_key_params() != cache_key_params:
                 logger.debug(
                     f"Not caching {cache_operation} result: base_url, datasource or "
                     "server_timezone changed during the read"
@@ -1222,6 +1244,72 @@ class AspenClient:
                 logger.debug(f"Cached result for {cache_operation}")
 
         return result
+
+    def _read_tag_types(
+        self, tags: list[str], call_auth: tuple[Auth, str | None]
+    ) -> tuple[dict[str, TagType], bool]:
+        """Return the types of tags by their definition, asking IP.21 for the unknown ones.
+
+        The types are remembered for all clients in the process that use the same server,
+        datasource and credentials (see tag_types), so a tag is asked for once, not on every
+        read. All unknown tags go into one request.
+
+        Args:
+            tags: Tag names
+            call_auth: Auth to send and its identity (see _call_auth)
+
+        Returns:
+            Types by ``tag_key(name)``, without the tags the server does not know, and
+            whether every tag was looked up. If the server rejects the look-up, a warning is
+            logged and it is not sent again for 10 minutes
+
+        Raises:
+            httpx.HTTPStatusError: For HTTP 429, 502, 503 or 504 after any retries; any other
+                error status counts as a rejection, as the data request has worked
+            httpx.RequestError: For a connection failure or timeout, after any retries
+        """
+        base_url, datasource = self.base_url, self.datasource
+        identity = (base_url, datasource, call_auth[1])
+        types = TAG_TYPES.get(identity, map(tag_key, tags))
+        unknown = [tag for tag in tags if tag_key(tag) not in types]
+        if not unknown:
+            return types, True
+        if TAG_TYPES.is_rejected(identity):
+            logger.debug(f"Tag definitions unavailable: {len(unknown)} tag(s) not looked up")
+            return types, False
+
+        xml = SqlDefinitionQueryBuilder().build(tags=unknown, datasource=datasource)
+        logger.debug(f"POST {base_url}/SQL (definitions of {len(unknown)} tags)")
+        logger.debug(f"SQL query XML: {xml}")
+        try:
+            response = send(
+                self._client,
+                "POST",
+                f"{base_url}/SQL",
+                retries=self.retries,
+                auth=call_auth[0],
+                content=xml,
+                headers={"Content-Type": "text/xml"},
+            )
+            records = sql_response_json(response)
+            # An empty body means that the server knows none of the tags
+            no_rows = records is None or is_no_data_result(records)
+            found = {} if no_rows else parse_definitions(records)
+        except (AspenSqlError, httpx.HTTPStatusError) as e:
+            if (
+                isinstance(e, httpx.HTTPStatusError)
+                and e.response.status_code in RETRY_STATUS_CODES
+            ):
+                raise
+            if TAG_TYPES.reject(identity):
+                logger.warning(
+                    f"Tag definitions unavailable, types of tags are decided from their values: {e}"
+                )
+            return types, False
+        asked = {tag_key(tag) for tag in unknown}
+        found = {key: tag_type for key, tag_type in found.items() if key in asked}
+        TAG_TYPES.add(identity, found)
+        return {**types, **found}, True
 
     def _search_by_sql(
         self,

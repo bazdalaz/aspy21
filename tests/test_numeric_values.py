@@ -454,6 +454,7 @@ def test_aggregates(output):
         assert json_values(result, "A") == [52.8, 53.2]
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_cache_stores_converted_values():
     records = history("NUM", ["  52.8"])
     with respx.mock:

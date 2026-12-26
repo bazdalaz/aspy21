@@ -173,6 +173,7 @@ class TestReadIntervalAndLimit:
         assert stats is not None
         assert stats["total_requests"] == 0
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_numpy_integers_accepted(self, routes):
         with _client() as client:
             client.read(  # pyright: ignore[reportCallIssue]
@@ -184,6 +185,7 @@ class TestReadIntervalAndLimit:
             )
         assert "period=600" in routes[0].calls.last.request.content.decode()
 
+    @pytest.mark.usefixtures("definitions_known")
     @pytest.mark.parametrize(
         "interval",
         [60.0, np.float64(60), np.float32(60), Fraction(60), timedelta(minutes=1).total_seconds()],
@@ -194,12 +196,14 @@ class TestReadIntervalAndLimit:
         content = routes[0].calls.last.request.content.decode()
         assert "period=600]" in content
 
+    @pytest.mark.usefixtures("definitions_known")
     @pytest.mark.parametrize("limit", [10.0, np.float64(10)])
     def test_whole_number_float_limit_sent_as_int(self, routes, limit):
         with _client() as client:
             client.read(["TAG1"], start=START, end=END, limit=limit)
         assert 'm="10"' in routes[0].calls.last.request.content.decode()
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_float_and_int_share_cache_entry(self, routes):
         with _client(cache=True) as client:
             first = client.read(["TAG1"], start=START, end=END, interval=600, limit=100)
@@ -255,6 +259,7 @@ class TestSearch:
         assert routes[1].call_count == 1
         assert "max=5&" in str(routes[1].calls.last.request.url)
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_whole_number_float_hybrid(self, routes):
         with _client() as client:
             client.search(tag="TAG*", start=START, end=END, interval=60.0, limit=1.0, max_tags=1.0)

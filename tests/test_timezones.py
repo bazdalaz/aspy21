@@ -121,6 +121,7 @@ def test_invalid_server_timezone_raises():
         AspenClient(base_url=BASE_URL, server_timezone="Not/AZone")
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_aware_end_in_past_is_cached(mock_api):
     route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=HISTORY_RESPONSE))
 

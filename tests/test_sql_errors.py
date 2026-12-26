@@ -123,6 +123,7 @@ def test_malformed_history_record_raises(mock_api, client):
         client.read(["T1"], **HISTORY, read_type=ReaderType.RAW)
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_error_is_not_cached(mock_api):
     route = mock_api.post(SQL_URL).mock(
         side_effect=[
@@ -140,6 +141,7 @@ def test_error_is_not_cached(mock_api):
     assert result == [{"timestamp": "2025-01-01T00:00:00", "tag": "T1", "value": 1.0}]
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_empty_result_is_not_cached(mock_api):
     """An empty historical read may be a transient condition; don't pin it for 24h."""
     route = mock_api.post(SQL_URL).mock(
