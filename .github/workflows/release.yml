@@ -46,7 +46,7 @@ jobs:
           fi
 
       - name: Build distribution
-        run: uv build
+        run: uv build --build-constraints requirements-build.txt --require-hashes
 
       - name: Check that the built version is the tag
         run: |

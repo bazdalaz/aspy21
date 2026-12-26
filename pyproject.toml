@@ -55,7 +55,7 @@ dev = [
   "pyright==1.1.414",
   "pre-commit>=3.5",
   "build>=1.0",            # build distribution packages
-  "twine>=5.0",            # upload to PyPI
+  "twine>=5.0",            # `twine check` of the built files
   "setuptools-scm>=8",     # for bump_version.py script
   "python-dotenv>=1.0"     # for .env file support
 ]
