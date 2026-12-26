@@ -110,6 +110,8 @@ def _round_row_limit(per_tag: float, n_tags: int, max_rows: int) -> int:
 # In the server's error when the history of a tag cannot be read, in lower case. One such
 # tag fails the whole request, and the error does not say which one it is
 _UNREADABLE_HISTORY = "cannot read disk history"
+# Most tag names listed in the hint for that error
+_MAX_HINT_NAMES = 10
 
 
 def _unreadable_history_hint(asked: list[str], tags: list[str]) -> str:
@@ -122,11 +124,16 @@ def _unreadable_history_hint(asked: list[str], tags: list[str]) -> str:
     """
     if len(asked) == 1:
         return f"the history of {asked[0]} may be unreadable; read the other tags without it"
-    which = f"{len(tags)} tags"
+    which = "the tags"
     if len(asked) < len(tags):
-        which = f"last {len(asked)} of the {len(tags)} tags"
+        # By name: repeated tags are read once, so a position could mean another tag to
+        # the caller, and a search with start has no tag list to count in
+        names = ", ".join(asked[:_MAX_HINT_NAMES])
+        if len(asked) > _MAX_HINT_NAMES:
+            names += f" and {len(asked) - _MAX_HINT_NAMES} more"
+        which = f"these {len(asked)} tags ({names})"
     return (
-        f"one or more of the {which} may have unreadable history; "
+        f"one or more of {which} may have unreadable history; "
         "read them in smaller groups to find out which"
     )
 

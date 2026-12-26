@@ -75,7 +75,7 @@ def test_several_tags_get_a_hint(mock_api, read_type):
     route = mock_api.post(SQL_URL).mock(return_value=error_response(SERVER_MESSAGE))
 
     assert read_error(["A", "B", "C"], read_type) == (
-        f"SQL API error: {SERVER_MESSAGE} - one or more of the 3 tags may have unreadable "
+        f"SQL API error: {SERVER_MESSAGE} - one or more of the tags may have unreadable "
         "history; read them in smaller groups to find out which"
     )
     assert route.call_count == 1  # no search for the tag
@@ -100,7 +100,7 @@ def test_same_tag_twice_is_one_tag(mock_api):
 def test_case_and_surrounding_words_do_not_matter(mock_api, message):
     mock_api.post(SQL_URL).mock(return_value=error_response(message))
 
-    assert read_error(["A", "B"]).startswith(f"SQL API error: {message} - one or more of the 2")
+    assert read_error(["A", "B"]).startswith(f"SQL API error: {message} - one or more of the tags")
 
 
 @pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.AVG])
@@ -137,11 +137,30 @@ class TestReadAgainAfterRowLimit:
             ["A", "B", "C"], read_type, limit=10
         )
 
-    def test_several_tags_are_counted(self, mock_api, read_type):
+    def test_several_tags_are_named(self, mock_api, read_type):
         # The first query returns A whole and cuts B; B, C and BAD are read together
         route = mock_api.post(SQL_URL).mock(side_effect=server({"A": 35, "B": 25, "C": 1}, "BAD"))
 
-        assert "one or more of the last 3 of the 4 tags may have" in read_error(
+        assert "one or more of these 3 tags (B, C, BAD) may have" in read_error(
             ["A", "B", "C", "BAD"], read_type, limit=10
         )
         assert route.call_count == 2
+
+    def test_repeated_tags_do_not_mislead(self, mock_api, read_type):
+        mock_api.post(SQL_URL).mock(side_effect=server({"A": 25, "B": 10}, "BAD"))
+
+        assert "one or more of these 2 tags (B, BAD) may have" in read_error(
+            ["A", "B", "BAD", "a", "B"], read_type, limit=10
+        )
+
+    def test_long_list_is_cut(self, mock_api, read_type):
+        # The dense tags fill the row limit of the first query: 16 tags, 160 rows
+        dense = ["A", "B", "C", "D"]
+        many = [f"T{i}" for i in range(11)]
+        mock_api.post(SQL_URL).mock(
+            side_effect=server({**dict.fromkeys(dense, 40), **dict.fromkeys(many, 1)}, "BAD")
+        )
+
+        message = read_error([*dense, *many, "BAD"], read_type, limit=10)
+
+        assert "of these 12 tags (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9 and 2 more) may" in message
