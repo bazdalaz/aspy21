@@ -901,6 +901,7 @@ class TestInvalidateCache:
 
     @respx.mock
     @pytest.mark.parametrize(("cached", "invalidated"), [("tag1", "TAG1"), ("TAG1", "Tag1")])
+    @pytest.mark.usefixtures("definitions_known")
     def test_tag_case_ignored(self, mock_api, cached, invalidated):
         """Tag names are case-insensitive in IP.21, so also when invalidating."""
         _mock_sql(mock_api)
@@ -909,6 +910,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(tags=[invalidated]) == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_entry_with_any_matching_tag_removed(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
@@ -927,6 +929,7 @@ class TestInvalidateCache:
         assert len(mock_api.calls) == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_all_variants_of_a_read_removed(self, mock_api):
         """Entries differing only by output format or limit are all removed."""
         _mock_sql(mock_api)
@@ -937,6 +940,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(tags=["TAG1"]) == 3
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_by_time_range(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
@@ -946,6 +950,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(tags=["TAG1"]) == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_start_only(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
@@ -955,6 +960,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(start=START) == 2
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_time_range_without_tags(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
@@ -962,6 +968,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(start=START, end=END) == 2
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_equivalent_timestamp_strings_match(self, mock_api):
         """Start/end are compared as server times, not as raw strings."""
         _mock_sql(mock_api)
@@ -976,6 +983,7 @@ class TestInvalidateCache:
         assert count == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_search_entries_kept(self, mock_api):
         _mock_sql(mock_api)
         route = _mock_browse(mock_api)

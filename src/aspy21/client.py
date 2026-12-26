@@ -1194,6 +1194,10 @@ class AspenClient:
             message += "AspenClient(base_url=..., datasource='your_datasource')"
             raise ValueError(message)
 
+        # Another thread may change the settings during the read: the definitions must come
+        # from the server and datasource that the values come from
+        identity = (self.base_url, self.datasource, call_auth[1])
+
         # Select appropriate reader strategy
         for reader in self._readers:
             if reader.can_handle(effective_read_type, start, end):
@@ -1219,7 +1223,7 @@ class AspenClient:
         if not is_aggregate:
             with_data = {column for frame in frames for column in frame.columns}
             types, types_complete = self._read_tag_types(
-                [tag for tag in tags if tag in with_data], call_auth
+                [tag for tag in tags if tag in with_data], identity, call_auth[0]
             )
         # Numeric tags as numbers, text tags as stripped text (the server pads values)
         frames = numeric_tag_values(
@@ -1260,7 +1264,7 @@ class AspenClient:
         return result
 
     def _read_tag_types(
-        self, tags: list[str], call_auth: tuple[Auth, str | None]
+        self, tags: list[str], identity: tuple[str, str, str | None], auth: Auth
     ) -> tuple[dict[str, TagType], bool]:
         """Return the types of tags by their definition, asking IP.21 for the unknown ones.
 
@@ -1270,11 +1274,12 @@ class AspenClient:
 
         Args:
             tags: Tag names
-            call_auth: Auth to send and its identity (see _call_auth)
+            identity: Server URL, datasource and credentials identity the values came from
+            auth: Auth to send (see _call_auth)
 
         Returns:
             Types by ``tag_key(name)``, without the tags the server does not know, and
-            whether every tag was looked up. If the server rejects the look-up, a warning is
+            whether every tag has one. If the server rejects the look-up, a warning is
             logged and it is not sent again for 10 minutes
 
         Raises:
@@ -1282,8 +1287,7 @@ class AspenClient:
                 error status counts as a rejection, as the data request has worked
             httpx.RequestError: For a connection failure or timeout, after any retries
         """
-        base_url, datasource = self.base_url, self.datasource
-        identity = (base_url, datasource, call_auth[1])
+        base_url, datasource, _ = identity
         types = TAG_TYPES.get(identity, map(tag_key, tags))
         unknown = [tag for tag in tags if tag_key(tag) not in types]
         if not unknown:
@@ -1301,7 +1305,7 @@ class AspenClient:
                 "POST",
                 f"{base_url}/SQL",
                 retries=self.retries,
-                auth=call_auth[0],
+                auth=auth,
                 content=xml,
                 headers={"Content-Type": "text/xml"},
             )
@@ -1323,7 +1327,8 @@ class AspenClient:
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
         TAG_TYPES.add(identity, found)
-        return {**types, **found}, True
+        # A tag without a definition has just returned data, so a later look-up may find it
+        return {**types, **found}, len(found) == len(asked)
 
     def _search_by_sql(
         self,

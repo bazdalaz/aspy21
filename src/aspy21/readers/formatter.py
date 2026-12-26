@@ -143,7 +143,9 @@ def _parse_columns(
     present = text.ne("").fillna(False).to_numpy(dtype=bool) & ~plain
     # "nan" (any case) and a run of "?" (IP.21's marker for a value it cannot format) are
     # missing, as "" and nulls are; only values that are not plain decimals need the check
-    markers = f"{_MISSING_MARKER}|{_OUT_OF_RANGE_MARKER}" if analog and history else _MISSING_MARKER
+    markers = (
+        f"(?:{_MISSING_MARKER}|{_OUT_OF_RANGE_MARKER})" if analog and history else _MISSING_MARKER
+    )
     if present.any():
         candidates = text[present]
         marker = candidates.str.lower().eq("nan") | candidates.str.fullmatch(markers)

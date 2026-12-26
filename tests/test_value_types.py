@@ -223,6 +223,18 @@ class TestTextHistory:
         assert values_of(read(["VALVE"], read_type, output), "VALVE") == ["2", "3"]
 
 
+@each_output
+@each_text
+@pytest.mark.parametrize("other", [None, 1.5])
+def test_long_json_integer_keeps_every_digit(server, definition, output, other):
+    """Also next to a null or a fraction, which would make a float column."""
+    server.add("BATCH", definition, [1234567890123456789, other])
+
+    values = values_of(read(["BATCH"], ReaderType.RAW, output), "BATCH")
+
+    assert values == ["1234567890123456789", *(["1.5"] if other else [])]
+
+
 @each_text
 def test_column_without_values_has_the_dtype_of_text(server, definition):
     server.add("EMPTY", definition, [None, None])
@@ -296,6 +308,18 @@ class TestAnalogTags:
         assert values == ["1.5"] * 18 + ["Bad", ">>>>"]
         assert "'Bad' is not a number" in caplog.text
 
+    @pytest.mark.parametrize("storage", ["python", "pyarrow"])
+    def test_text_with_a_marker_character_is_not_missing(self, server, storage):
+        if storage == "pyarrow":
+            pytest.importorskip("pyarrow")
+        values = ["1.5", "x<", "?bad", ">x", "3"]
+        server.add("TEMP", "IP_AnalogDef", values)
+
+        with pd.option_context("mode.string_storage", storage):
+            result = read(["TEMP"], ReaderType.RAW, JSON)
+
+        assert values_of(result, "TEMP") == values
+
     def test_json_integers_stay_integers(self, server):
         server.add("COUNT", "IP_AnalogDef", [1, 2])
 
@@ -362,6 +386,23 @@ class TestLookup:
         assert len(server.lookups) == 2
         assert b'ds="OTHER"' in server.lookup_requests[1].content
 
+    def test_datasource_changed_during_the_read(self, server, monkeypatch):
+        """The definitions come from the datasource that the values came from."""
+        server.add("T", "IP_TextDef", ["007"])
+        with new_client() as client:
+            reader = client._readers[-1]
+            original = reader.read
+
+            def changing_read(**kwargs):
+                result = original(**kwargs)
+                client.datasource = "OTHER"
+                return result
+
+            monkeypatch.setattr(reader, "read", changing_read)
+            client.read(["T"], **RANGE)
+
+        assert b'ds="IP21"' in server.lookup_requests[0].content
+
     def test_unknown_tags_are_not_remembered(self, server):
         server.add("T", None, ["1"])
         assert values_of(read(["T"], ReaderType.RAW, JSON), "T") == [1.0]
@@ -396,7 +437,8 @@ class TestLookup:
     def test_tag_name_is_escaped(self, server):
         server.add("O'B&<", "IP_TextDef", ["1"])
         with new_client() as client:
-            client._read_tag_types(["O'B&<"], client._call_auth())
+            auth, credentials = client._call_auth()
+            client._read_tag_types(["O'B&<"], (BASE_URL, "IP21", credentials), auth)
 
         assert b"'O''B&<'" in server.lookup_requests[0].content
 
@@ -578,6 +620,31 @@ class TestResultCache:
             server.definition_reply = None
             now += 600
             assert values_of(client.read(["VALVE"], **RANGE), "VALVE") == ["2"]
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            httpx.Response(200, content=b""),
+            httpx.Response(200, json={"data": []}),
+            httpx.Response(200, json=[{"name": "VALVE"}]),
+        ],
+    )
+    def test_not_cached_when_the_reply_lacks_a_tag(self, server, reply):
+        """The tag has just returned data, so a later look-up may well find it."""
+        server.add("VALVE", "IP_DiscreteDef", ["2"])
+        with new_client(cache=True) as client:
+            server.definition_reply = reply
+            assert values_of(client.read(["VALVE"], **RANGE), "VALVE") == [2.0]
+            server.definition_reply = None
+            assert values_of(client.read(["VALVE"], **RANGE), "VALVE") == ["2"]
+
+    def test_custom_definition_is_cached(self, server):
+        server.add("X", "MyOwnDef", ["2"])
+        with new_client(cache=True) as client:
+            client.read(["X"], **RANGE)
+            client.read(["X"], **RANGE)
+
+        assert server.data_requests == 1
 
     def test_cached_read_sends_nothing(self, server):
         server.add("VALVE", "IP_DiscreteDef", ["2"])

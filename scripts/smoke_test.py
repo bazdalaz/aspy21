@@ -234,6 +234,8 @@ def flaky_client(transport: httpx.BaseTransport, **kwargs) -> Iterator[AspenClie
 def retry_recovers(fail: int, error: str, operation: str) -> str:
     """Fail `fail` requests, then expect real data after exactly `fail` retries."""
     transport = FlakyTransport(fail, error)
+    # A read also asks for the definition of the tag, which this new client does not know
+    expected = 1 if operation == "search" else 2
     with RetryLog() as warnings, flaky_client(transport) as client:
         if operation == "search":
             result = client.search(tag=tag[:3] + "*", limit=5)
@@ -241,9 +243,9 @@ def retry_recovers(fail: int, error: str, operation: str) -> str:
             result = client.read([tag])
     if not result:
         raise AssertionError("No data after retries")
-    if len(warnings) != fail or transport.forwarded != 1:
+    if len(warnings) != fail or transport.forwarded != expected:
         raise AssertionError(
-            f"Expected {fail} retries and 1 request to the server, got {len(warnings)} "
+            f"Expected {fail} retries and {expected} request(s) to the server, got {len(warnings)} "
             f"retries and {transport.forwarded} requests: {warnings}"
         )
     return f"{warnings} -> {result}"

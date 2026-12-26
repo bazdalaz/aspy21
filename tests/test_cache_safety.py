@@ -257,6 +257,7 @@ class TestCredentialsInCacheKey:
         assert len(mock_api.calls) == 2
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_invalidate_only_own_credentials(self, mock_api):
         _mock_sql(mock_api)
         shared = AspenCache()
@@ -271,6 +272,7 @@ class TestCredentialsInCacheKey:
         assert shared.get_stats()["size"] == 0
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_password_not_in_cache_params_or_repr(self, mock_api):
         _mock_sql(mock_api)
         _mock_browse(mock_api)
