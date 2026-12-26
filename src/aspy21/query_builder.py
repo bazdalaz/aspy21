@@ -35,6 +35,31 @@ def sql_literal(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+# IP.21 cuts the name column of a SQL reply to this many characters, while the WHERE clause
+# takes the whole name: rows of a longer name would match no requested tag, or another one
+DEFAULT_NAME_WIDTH = 24
+# Width that returns whole names, and the longest tag name that can be read
+MAX_NAME_LENGTH = 256
+_WIDE_NAME_COLUMN = f"name width {MAX_NAME_LENGTH}"
+
+
+def name_column(tags: list[str]) -> str:
+    """Return the SELECT expression for the names of the given tags.
+
+    The field is called "name" in the reply either way. The width is only used when a tag
+    needs it.
+
+    Args:
+        tags: Tag names the query asks for
+
+    Returns:
+        "name", with a width if any of the names would be cut
+    """
+    if any(len(tag) > DEFAULT_NAME_WIDTH for tag in tags):
+        return _WIDE_NAME_COLUMN
+    return "name"
+
+
 def effective_pattern(pattern: str) -> str:
     """Apply the search rule for patterns without wildcards.
 
@@ -219,8 +244,11 @@ class SqlHistoryQueryBuilder(QueryBuilder):
             raise ValueError(f"History queries support RAW and INT, got {read_type}")
         request_value = request_map[read_type]
 
+        # Convert tags to list if single string provided
+        tags_list = [tags] if isinstance(tags, str) else tags
+
         # Build SELECT clause with optional fields
-        select_fields = ["ts", "name"]
+        select_fields = ["ts", name_column(tags_list)]
 
         if with_description:
             select_fields.append("name->ip_description")
@@ -231,9 +259,6 @@ class SqlHistoryQueryBuilder(QueryBuilder):
             select_fields.append("status")
 
         select_clause = ", ".join(select_fields)
-
-        # Convert tags to list if single string provided
-        tags_list = [tags] if isinstance(tags, str) else tags
 
         # Build WHERE clause with request parameter
         # Use IN clause for multiple tags, single equality for one tag
@@ -295,7 +320,7 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
         if not tag_list:
             raise ValueError("At least one tag is required for snapshot query")
 
-        select_fields = ["name"]
+        select_fields = [name_column(tag_list)]
         if with_description:
             select_fields.append("name->ip_description")
         select_fields.append("name->ip_input_value")
@@ -347,8 +372,9 @@ class SqlSearchQueryBuilder(QueryBuilder):
 
         where_clause = " and ".join(where_clauses)
 
+        # The names are not known before, so they always get the width
         sql_query = (
-            f"Select name, name->ip_description d, name->ip_input_value "
+            f"Select {_WIDE_NAME_COLUMN}, name->ip_description d, name->ip_input_value "
             f"from all_records where {where_clause}"
         )
 
@@ -381,7 +407,8 @@ class SqlDescriptionQueryBuilder(QueryBuilder):
             raise ValueError("At least one tag is required for a description query")
         tag_list_str = ", ".join(sql_literal(tag) for tag in tags)
         sql_query = (
-            f"Select name, name->ip_description d from all_records where name in ({tag_list_str})"
+            f"Select {name_column(tags)}, name->ip_description d "
+            f"from all_records where name in ({tag_list_str})"
         )
         return (
             f'<SQL g="aspy21_descriptions" t="SQLplus" ds={xml_attr(datasource)} '
@@ -408,7 +435,10 @@ class SqlDefinitionQueryBuilder(QueryBuilder):
         if not tags:
             raise ValueError("At least one tag is required for a definition query")
         tag_list_str = ", ".join(sql_literal(tag) for tag in tags)
-        sql_query = f"Select name, definition from all_records where name in ({tag_list_str})"
+        sql_query = (
+            f"Select {name_column(tags)}, definition "
+            f"from all_records where name in ({tag_list_str})"
+        )
         return (
             f'<SQL g="aspy21_definitions" t="SQLplus" ds={xml_attr(datasource)} '
             f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
@@ -485,7 +515,7 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
         if column_name is None:
             raise ValueError(f"Unsupported read_type for aggregates: {read_type}")
 
-        select_fields = ["ts", "name", column_name]
+        select_fields = ["ts", name_column(tags_list), column_name]
         if with_description:
             select_fields.append("name->ip_description")
 
