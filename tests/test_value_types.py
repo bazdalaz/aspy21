@@ -745,21 +745,17 @@ def test_row_limit_with_re_reads(server, output, caplog):
 class TestStore:
     IDENTITY = ("https://server", "IP21", None)
 
-    def test_entries_expire(self, monkeypatch):
+    def test_types_do_not_expire(self, monkeypatch):
         now = 1000.0
         monkeypatch.setattr(tag_types.time, "monotonic", lambda: now)
-        store = TagTypeStore(max_size=10, ttl=60)
+        store = TagTypeStore(max_size=10)
         store.add(self.IDENTITY, {"A": TagType.TEXT})
-        now += 59
-        assert store.get(self.IDENTITY, ["A"]) == {"A": TagType.TEXT}
-        now += 1
-        assert store.get(self.IDENTITY, ["A"]) == {}
-
-    def test_kept_for_24_hours(self):
-        assert tag_types.TAG_TYPES.ttl == 24 * 3600
+        now += 10 * 365 * 24 * 3600
+        store.add(self.IDENTITY, {"B": TagType.ANALOG})
+        assert store.get(self.IDENTITY, ["A", "B"]) == {"A": TagType.TEXT, "B": TagType.ANALOG}
 
     def test_oldest_entries_leave_when_full(self):
-        store = TagTypeStore(max_size=3, ttl=60)
+        store = TagTypeStore(max_size=3)
         store.add(self.IDENTITY, {"A": TagType.TEXT, "B": TagType.TEXT, "C": TagType.TEXT})
         store.add(self.IDENTITY, {"A": TagType.ANALOG, "D": TagType.TEXT})
 
@@ -771,7 +767,7 @@ class TestStore:
         assert len(store) == 3
 
     def test_threads(self):
-        store = TagTypeStore(max_size=50, ttl=60)
+        store = TagTypeStore(max_size=50)
         errors: list[Exception] = []
 
         def work(number: int) -> None:

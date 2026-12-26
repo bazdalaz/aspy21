@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also when the read holds nothing else. Before, a read with only such values returned them as
   missing
 - The definitions are read with one extra request for the tags of a read that are not known yet,
-  and remembered for 24 hours by all clients in the process with the same server, datasource
+  and remembered until the process ends by all its clients with the same server, datasource
   and credentials, also without a cache. If the server rejects the request, a warning is logged,
   the values decide as before, and the result is not cached; it is sent again after 10 minutes
 - `clear_cache()`, and `invalidate_cache()` without arguments, also forget the definitions

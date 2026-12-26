@@ -63,29 +63,25 @@ def parse_definitions(response: object) -> dict[str, TagType]:
 
 
 class TagTypeStore:
-    """Thread-safe store of tag types with a time to live and a maximum size.
+    """Thread-safe store of tag types with a maximum size.
 
-    Entries expire ``ttl`` seconds after they were added, whether they are used or not, so
-    the order in which they were added is also the order in which they expire. When the
-    store is full, the oldest entries leave first.
+    Types do not expire, as the definition of a tag does not change. When the store is full,
+    the ones added first leave first.
 
     A look-up that a server rejected is remembered as well, for ``rejection_ttl`` seconds,
     so that a server without the needed rights is not asked again on every read.
     """
 
-    def __init__(self, max_size: int, ttl: float, rejection_ttl: float = 600):
+    def __init__(self, max_size: int, rejection_ttl: float = 600):
         """Initialize an empty store.
 
         Args:
             max_size: Maximum number of tags, of all servers and users together
-            ttl: Seconds a tag type is kept
             rejection_ttl: Seconds a rejected look-up is kept
         """
         self.max_size = max_size
-        self.ttl = ttl
         self.rejection_ttl = rejection_ttl
-        # (identity, tag key) -> (type, expiry); oldest first
-        self._entries: dict[tuple[Identity, str], tuple[TagType, float]] = {}
+        self._entries: dict[tuple[Identity, str], TagType] = {}  # by tag key; oldest first
         self._rejected: dict[Identity, float] = {}  # expiry of each rejection
         self._lock = threading.Lock()
 
@@ -95,28 +91,22 @@ class TagTypeStore:
 
     def get(self, identity: Identity, keys: Iterable[str]) -> dict[str, TagType]:
         """Return the types of the tags that are known, by tag key."""
-        now = time.monotonic()
         found = {}
         with self._lock:
             for key in keys:
-                entry = self._entries.get((identity, key))
-                if entry is not None and now < entry[1]:
-                    found[key] = entry[0]
+                tag_type = self._entries.get((identity, key))
+                if tag_type is not None:
+                    found[key] = tag_type
         return found
 
     def add(self, identity: Identity, types: dict[str, TagType]) -> None:
         """Remember tag types, by tag key."""
-        now = time.monotonic()
-        expires_at = now + self.ttl
         with self._lock:
             for key, tag_type in types.items():
                 self._entries.pop((identity, key), None)  # moves a known tag to the end
-                self._entries[(identity, key)] = (tag_type, expires_at)
-            while self._entries:
-                oldest = next(iter(self._entries))
-                if len(self._entries) <= self.max_size and now < self._entries[oldest][1]:
-                    break
-                del self._entries[oldest]
+                self._entries[(identity, key)] = tag_type
+            while len(self._entries) > self.max_size:
+                del self._entries[next(iter(self._entries))]
 
     def reject(self, identity: Identity) -> bool:
         """Remember that a look-up was rejected; return False if that was known already."""
@@ -142,5 +132,6 @@ class TagTypeStore:
 
 
 # One store per process: an application may create a client per call, which must not repeat
-# the look-up each time. A definition hardly ever changes, so it is kept for a day
-TAG_TYPES = TagTypeStore(max_size=100_000, ttl=24 * 3600)
+# the look-up each time. clear_cache() forgets the types, for a tag that was deleted and made
+# again with another definition
+TAG_TYPES = TagTypeStore(max_size=100_000)

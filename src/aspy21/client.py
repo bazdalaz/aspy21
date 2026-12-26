@@ -1005,11 +1005,12 @@ class AspenClient:
             The definition of a tag decides the type of its values in RAW, INT and SNAPSHOT
             reads. IP_AnalogDef: numbers. IP_TextDef and IP_DiscreteDef: strings, also when
             the server sends digits or a JSON number (2 becomes "2"). The definitions are read
-            with one extra request for all tags not known yet, and remembered for 24 hours by
-            all clients in the process with the same server, datasource and credentials. If
-            the server rejects that request, a warning is logged, the types of those tags are
-            decided from their values (see below), the result is not cached, and the request
-            is not sent again for 10 minutes. Aggregates are numbers and need no definitions.
+            with one extra request for all tags not known yet, and remembered until the
+            process ends by all its clients with the same server, datasource and credentials;
+            clear_cache() forgets them. If the server rejects that request, a warning is
+            logged, the types of those tags are decided from their values (see below), the
+            result is not cached, and the request is not sent again for 10 minutes. Aggregates
+            are numbers and need no definitions.
 
             Values are stripped, as IP.21 pads them ("    52.8"). Nulls are missing. So are
             "", "nan" (any case) and a run of "?" ("????????", sent for a value IP.21 cannot
