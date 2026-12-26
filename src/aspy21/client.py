@@ -275,7 +275,7 @@ def _unique_tags(tags: list[str]) -> list[str]:
 
 
 def _reject_long_names(tags: list[str]) -> None:
-    """Raise ValueError for a name longer than IP.21 can return in full.
+    """Raise ValueError for a name longer than the width that queries select names with.
 
     Its rows would come back under a cut name, which matches no requested tag or a wrong one.
     """

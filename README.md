@@ -717,7 +717,7 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `tags` | list[str] | required | Tag names to retrieve: a list or any other iterable of non-empty strings, such as a pandas Index. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given. A tag listed twice (in any case) is read once, under its first spelling. A single string is rejected (type checkers expect a list) |
+| `tags` | list[str] | required | Tag names to retrieve: a list or any other iterable of non-empty strings, such as a pandas Index. Case does not matter (`tag1.pv` reads `TAG1.PV`); results use the names as given. A tag listed twice (in any case) is read once, under its first spelling. Names can have up to 256 characters. A single string is rejected (type checkers expect a list) |
 | `start` | str\|None | None | Start timestamp (ISO format). With neither `start` nor `end`, current values are read (SNAPSHOT) |
 | `end` | str\|None | None | End timestamp (ISO format). Defaults to the current time when only `start` is given |
 | `interval` | int\|None | None | Seconds between interpolated values (INT), or the length of each aggregate period (AVG, MIN, MAX, RNG) |
@@ -735,8 +735,9 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 - Analog tags have numbers, text and discrete tags stripped `str` values, in both formats. See [Value Types](#value-types).
 
 **Raises**: `ValueError` (no tags; tags given as a string or holding anything but non-empty
-strings; an unknown `read_type`, `include` or `output`; no `datasource`; the DataFrame column
-clash described in [Reading Several Tags](#reading-several-tags)), `AspenSqlError` (IP.21 rejected the
+strings; a tag name longer than 256 characters; an unknown `read_type`, `include` or
+`output`; no `datasource`; the DataFrame column clash
+described in [Reading Several Tags](#reading-several-tags)), `AspenSqlError` (IP.21 rejected the
 query), `httpx.HTTPStatusError` and `httpx.RequestError` (after any retries). See
 [Error Handling](#error-handling).
 
