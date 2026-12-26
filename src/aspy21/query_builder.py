@@ -78,14 +78,23 @@ def effective_pattern(pattern: str) -> str:
     return f"*{pattern}*"
 
 
+# Marks a literal % or _ in a LIKE pattern. IP.21 accepts it in LIKE ... ESCAPE
+_LIKE_ESCAPE = "!"
+
+
+def _needs_escape(pattern: str) -> bool:
+    """Whether a search pattern holds a character that LIKE would take as a wildcard."""
+    return "%" in pattern or "_" in pattern
+
+
 def like_pattern(pattern: str) -> str:
     """Translate a search pattern into a SQL LIKE pattern.
 
-    ``*`` becomes ``%`` and ``?`` becomes ``_``. Literal ``%`` and ``_`` are left as they
-    are: LIKE then treats them as wildcards and matches a superset of what the pattern
-    means, so callers filter the rows with ``pattern_matcher()``. This avoids ``ESCAPE``,
-    whose support in SQLplus is unverified. The result still has to be quoted with
-    ``sql_literal()``.
+    ``*`` becomes ``%`` and ``?`` becomes ``_``. In a pattern with a literal ``%`` or
+    ``_``, these and ``!`` itself are escaped with ``!``, and the condition needs
+    ``ESCAPE '!'``, which IP.21 supports: ``like_condition()`` adds it. Any other pattern
+    has nothing to escape, so a ``!`` in it is left as it is. The result still has to be
+    quoted with ``sql_literal()``.
 
     Args:
         pattern: Search pattern as given by the caller
@@ -93,7 +102,30 @@ def like_pattern(pattern: str) -> str:
     Returns:
         LIKE pattern (unquoted)
     """
-    return effective_pattern(pattern).replace("*", "%").replace("?", "_")
+    text = effective_pattern(pattern)
+    if _needs_escape(text):
+        # The escape character first, so the ones added for % and _ are not doubled
+        for char in (_LIKE_ESCAPE, "%", "_"):
+            text = text.replace(char, _LIKE_ESCAPE + char)
+    return text.replace("*", "%").replace("?", "_")
+
+
+def like_condition(column: str, pattern: str) -> str:
+    """Build the SQL condition that a column matches a search pattern.
+
+    ``ESCAPE`` is added only when the pattern holds a literal ``%`` or ``_``.
+
+    Args:
+        column: Column name or alias, used as given (never user input)
+        pattern: Search pattern as given by the caller
+
+    Returns:
+        SQL condition, with the pattern as a quoted literal
+    """
+    condition = f"{column} like {sql_literal(like_pattern(pattern))}"
+    if _needs_escape(pattern):
+        condition += f" escape {sql_literal(_LIKE_ESCAPE)}"
+    return condition
 
 
 def pattern_matcher(pattern: str, *, case_sensitive: bool = False) -> Callable[[str | None], bool]:
@@ -364,11 +396,10 @@ class SqlSearchQueryBuilder(QueryBuilder):
         Returns:
             XML query string for SQL endpoint
         """
-        # LIKE matches a superset when a pattern holds a literal % or _; the caller
-        # filters the rows with pattern_matcher() for the exact result
-        where_clauses = [f"d like {sql_literal(like_pattern(description))}"]
+        # The caller still filters the rows with pattern_matcher(), which is the exact rule
+        where_clauses = [like_condition("d", description)]
         if tag_pattern != "*":
-            where_clauses.append(f"name like {sql_literal(like_pattern(tag_pattern))}")
+            where_clauses.append(like_condition("name", tag_pattern))
 
         where_clause = " and ".join(where_clauses)
 

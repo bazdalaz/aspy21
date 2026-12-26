@@ -1402,7 +1402,7 @@ def test_search_browse_filters_by_pattern(mock_api, pattern, case_sensitive, exp
 
 
 def test_search_sql_drops_rows_that_only_like_matched(mock_api):
-    """Literal _ and % reach LIKE as wildcards; the client drops the extra rows."""
+    """The client filter is the exact rule, also if LIKE returned more."""
     route = mock_api.post(f"{BASE_URL}/SQL").mock(
         return_value=_sql_search_response(
             ("FIC_101", "Valve 50% open"),
@@ -1415,8 +1415,8 @@ def test_search_sql_drops_rows_that_only_like_matched(mock_api):
         assert c.search("FIC_101", description="50%") == ["FIC_101"]
 
     body = route.calls.last.request.content.decode()
-    assert "d like '%50%%'" in body
-    assert "name like '%FIC_101%'" in body
+    assert "d like '%50!%%' escape '!'" in body
+    assert "name like '%FIC!_101%' escape '!'" in body
 
 
 @pytest.mark.parametrize(
@@ -1707,11 +1707,13 @@ def test_search_question_mark_asks_browse_for_full_cap(mock_api):
     ("tag", "description", "m"),
     [
         ("FIC*", "flow", 5),  # exact LIKE: the server limit is the limit
-        ("FIC_1*", "flow", 10000),  # literal _ in the tag: LIKE matches a superset
-        ("FIC*", "50%", 10000),  # literal % in the description
+        ("FIC_1*", "flow", 5),  # literal _ and % are escaped, so LIKE is exact too
+        ("FIC*", "50%", 5),
+        ("*", "FIC_1", 5),
+        ("FIC_1", "flow", 10000),  # substring of the name: the exact match comes first
     ],
 )
-def test_search_sql_asks_for_full_cap_when_like_is_a_superset(mock_api, tag, description, m):
+def test_search_sql_asks_for_full_cap_only_for_a_name_substring(mock_api, tag, description, m):
     route = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=_sql_search_response())
 
     with _search_client() as c:

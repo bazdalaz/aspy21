@@ -5,6 +5,7 @@ payload in the same slot. After replacing every string literal with "?", both qu
 must have exactly the same structure, i.e. the payload stayed inside one literal.
 """
 
+import re
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -30,6 +31,13 @@ PAYLOADS = [
     "x\\'; UPDATE ip_analogdef SET ip_input_value=0; --",
     "'",
     "''",
+    # Around the escape character of LIKE ... ESCAPE '!'
+    "!",
+    "!' or '1'='1",
+    "_!'; DELETE FROM ip_analogdef; --",
+    "%!' escape '!' or '1'='1",
+    "!%!!_' or name like '!%",
+    "_' escape '",
 ]
 
 SAFE = "SAFE"
@@ -112,11 +120,14 @@ def aggregates(field: str):
     return build
 
 
-# search() maps the user wildcards * and ? to SQL % and _ in both patterns
-WILDCARDS = {
-    "search description": {"*": "%", "?": "_"},
-    "search tag pattern": {"*": "%", "?": "_"},
-}
+def like_text(value: str) -> str:
+    """The pattern search() sends: ! escapes a literal % or _, * and ? are the wildcards."""
+    if "%" in value or "_" in value:
+        value = re.sub("[!%_]", r"!\g<0>", value)
+    return value.replace("*", "%").replace("?", "_")
+
+
+SEARCH_INPUTS = {"search description", "search tag pattern"}
 
 INPUTS = {
     "read tags (multi)": history,
@@ -132,17 +143,20 @@ INPUTS = {
 @pytest.mark.parametrize("name", INPUTS.keys())
 def test_payload_stays_inside_one_literal(name, payload):
     build = INPUTS[name]
+    expected, safe = payload, SAFE
+    if name in SEARCH_INPUTS:
+        expected = like_text(payload)
+        if expected.count("!") > payload.count("!"):
+            safe += "_"  # a harmless value that needs ESCAPE too
     # As long as the payload: names over 24 characters are selected with a width
-    safe_skeleton, safe_literals = split_literals(build(SAFE.ljust(len(payload), "X")))
+    safe_skeleton, safe_literals = split_literals(build(safe.ljust(len(payload), "X")))
     skeleton, literals = split_literals(build(payload))
-
-    expected = payload
-    for wildcard, sql_wildcard in WILDCARDS.get(name, {}).items():
-        expected = expected.replace(wildcard, sql_wildcard)
 
     assert skeleton == safe_skeleton
     assert len(literals) == len(safe_literals)
     assert any(expected in literal for literal in literals)
+    if " escape ?" in skeleton:
+        assert literals.count("!") == 1
 
 
 XML_BREAKOUT = "x]]><SQL>UPDATE ip_analogdef SET ip_input_value=0</SQL>"
@@ -213,5 +227,5 @@ def test_public_api_sends_payload_as_literal(mock_api, payload):
         assert "UPDATE" not in skeleton.upper()
         assert "DELETE" not in skeleton.upper()
         assert ";" not in skeleton
-        expected = (payload, payload.replace("*", "%"))
+        expected = (payload, like_text(payload))
         assert any(e in literal for e in expected for literal in literals)

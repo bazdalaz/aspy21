@@ -10,8 +10,9 @@ their checks are skipped with a reason, so the same script runs on any branch.
 
 Only queries and Browse requests are sent. The password, the username:password pair and its
 Basic-auth encoding are replaced with *** in every printed line, and only the server host is
-shown, so the output can be shared. "types" and "longnames" read tags found by a search and
-print no value, and no name except as T1, T2, ...; the other sections print names and values.
+shown, so the output can be shared. "types", "longnames" and the _ and % checks of "search"
+use tags found by a search and print no value, and no name except as T1, T2, ...; the other
+checks print names and values.
 
 Reads connection settings from .env in the project root (see .env.example): ASPEN_BASE_URL,
 ASPEN_USERNAME, ASPEN_PASSWORD, ASPEN_DATASOURCE, ASPEN_TEST_TAGS, and optionally
@@ -247,6 +248,7 @@ def detect_features() -> dict[str, bool]:
         "empty-body handling": hasattr(errors, "sql_response_json"),
         "value types by definition": hasattr(query_builder, "SqlDefinitionQueryBuilder"),
         "names over 24 characters": hasattr(query_builder, "name_column"),
+        "literal _ and % escaped in LIKE": hasattr(query_builder, "like_condition"),
     }
 
 
@@ -258,6 +260,7 @@ WALL_CLOCK = "wall-clock aggregate periods"
 EMPTY_BODY = "empty-body handling"
 TYPES = "value types by definition"
 LONG_NAMES = "names over 24 characters"
+LIKE_ESCAPE = "literal _ and % escaped in LIKE"
 
 
 class RequestLog:
@@ -1281,9 +1284,100 @@ def section_search(ctx: Context) -> None:
         else:
             r.skip("hybrid max_tags", f"no {SEARCH_MAX_TAGS} in this build")
 
+    if ctx.features[LIKE_ESCAPE]:
+        run_masked(ctx, "literal _ and %", check_literal_wildcards)
+    else:
+        r.skip("literal _ and % in a description search", f"no {LIKE_ESCAPE} in this build")
+
     r.skip(
         "search rows that are not text", "needs a malformed server response; covered by unit tests"
     )
+
+
+def check_literal_wildcards(ctx: Context, masker: Masker) -> None:
+    """Search for texts with _ and %, taken from tags that a query without ESCAPE returned."""
+    r = ctx.r
+    limit = client_module.SEARCH_TAG_CAP
+    with ctx.make_client(cache=False) as c:
+        listed: Any = c.search(description="*", include=IncludeFields.DESCRIPTION, limit=TYPE_NAMES)
+        masker.add(names_of(listed))
+        r.info("tags listed with their descriptions", len(listed))
+
+        def compare(label: str, expected: set[str], fits: Callable[[Any], bool], **search) -> None:
+            try:
+                found: Any = c.search(**search, include=IncludeFields.DESCRIPTION, limit=limit)
+            except (AspenSqlError, httpx.HTTPStatusError) as e:
+                # Only the type: the message can repeat the pattern, a part of a name
+                r.check(f"{label}: the server accepts the query", False, type(e).__name__)
+                return
+            missing = expected - {tag_key(name) for name in names_of(found)}
+            detail = f"{len(expected)} tags expected, {len(found)} found"
+            if missing and len(found) >= limit:
+                r.skip(f"{label}: finds the tags", f"{detail}, which is the limit")
+            else:
+                r.check(
+                    f"{label}: finds the tags", not missing, f"{detail}, {len(missing)} missing"
+                )
+            r.check(f"{label}: every result matches", all(map(fits, found)))
+
+        for char in "_%":
+            label = f"{char} in the description"
+            # Short, so that it has more to match than its own tag
+            texts = re.findall(
+                rf"[A-Za-z0-9]{{0,3}}{char}[A-Za-z0-9]{{0,3}}",
+                "\n".join(entry["description"] for entry in listed),
+            )
+            if not texts:
+                r.skip(label, "no such description in the list")
+                continue
+            text = max(texts, key=len)
+            expected = {tag_key(e["name"]) for e in listed if text in e["description"]}
+            compare(
+                label,
+                expected,
+                lambda entry, text=text: text.lower() in entry["description"].lower(),
+                description=text,
+            )
+
+        label = "_ or % in the tag pattern and the description"
+        # Two ESCAPE conditions in one query
+        for entry in listed:
+            name = re.match(r"[A-Za-z0-9.]+[_%]", entry["name"])
+            part = re.search(r"[A-Za-z0-9]{0,3}[_%][A-Za-z0-9]{0,3}", entry["description"])
+            if name and part:
+                break
+        else:
+            name = part = None
+        if name and part:
+            head, text = name[0].lower(), part[0]
+
+            def fits_both(entry: Any) -> bool:
+                in_description = text.lower() in entry["description"].lower()
+                return in_description and entry["name"].lower().startswith(head)
+
+            compare(
+                label,
+                {tag_key(e["name"]) for e in listed if fits_both(e) and text in e["description"]},
+                fits_both,
+                tag=f"{name[0]}*",
+                description=text,
+            )
+        else:
+            r.skip(label, "no such tag in the list")
+
+        label = "_ in the tag pattern"
+        starts = (re.match(r"[A-Za-z0-9.]+_", name) for name in names_of(listed))
+        start = next((match[0] for match in starts if match), None)
+        if start is None:
+            r.skip(label, "no such name in the list")
+            return
+        compare(
+            label,
+            {tag_key(name) for name in names_of(listed) if name.lower().startswith(start.lower())},
+            lambda entry: entry["name"].lower().startswith(start.lower()),
+            tag=f"{start}*",
+            description="*",
+        )
 
 
 # --- 6. Cache ----------------------------------------------------------------------------
