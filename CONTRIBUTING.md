@@ -10,6 +10,7 @@ Thank you for your interest in contributing to aspy21! This guide will help you 
 - [Making Changes](#making-changes)
 - [Testing](#testing)
 - [Code Quality](#code-quality)
+- [Documentation](#documentation)
 - [Submitting Changes](#submitting-changes)
 - [Release Process](#release-process)
 
@@ -216,6 +217,31 @@ All contributions must:
 - Include docstrings for public APIs
 - Update relevant documentation
 
+## Documentation
+
+The [website](https://bazdalaz.github.io/aspy21/) is built with [Zensical](https://zensical.org/)
+from the Markdown files in `website/`, the docstrings (API reference) and `CHANGELOG.md`. The
+settings are in `mkdocs.yml`. It needs Python 3.12 or newer.
+
+```bash
+just docs        # build into site/, stop on broken links, check the result
+just docs-serve  # preview on http://localhost:8000/aspy21/, updated as you edit
+```
+
+Without `just`:
+
+```bash
+uv run --only-group docs zensical build --clean --strict
+uv run --only-group docs python scripts/check_site.py
+```
+
+- Pages belong in `website/`; list a new one under `nav` in `mkdocs.yml`
+- The README is also the page on PyPI: keep it short and use absolute links
+- The tests check the code examples of the README, the website and the docstrings
+- In docstrings, leave a blank line before a list, and put `>>>` code in an `Examples:` section
+
+Pull requests build the website, and a push to `main` publishes it.
+
 ## Submitting Changes
 
 ### Commit Messages
@@ -319,7 +345,7 @@ updates to the file; to update it by hand, run `just lock-build` and commit the 
 
 ## Getting Help
 
-- Check our [documentation](README.md)
+- Check our [documentation](https://bazdalaz.github.io/aspy21/)
 - Report bugs and ask questions in [Issues](https://github.com/bazdalaz/aspy21/issues)
 - Contact maintainers (see [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md))
 
