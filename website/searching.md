@@ -104,5 +104,5 @@ These rules hold for `tag` and `description`:
 - The limit of 10,000 tags under [Exact matches](#exact-matches) also applies when the server
   matches more than the pattern and the client filters: a tag-name pattern with `?` (the Browse
   endpoint only knows `*`, so `?` is sent as `*`), and a tag pattern with letters and
-  `case_sensitive=True` (the server ignores case). The client keeps the right names, but only
+  `case_sensitive=True` (the server may ignore case). The client keeps the right names, but only
   among the first 10,000 (or `limit`, if larger) the server returned
