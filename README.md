@@ -495,6 +495,7 @@ from aspy21 import AspenClient, CacheConfig
 config = CacheConfig(
     enabled=True,
     max_size=500,           # Limit to 500 cached entries
+    max_bytes=256 * 1024**2,  # Limit to about 256 MiB of memory
     historical_after=600,   # Cache reads that ended more than 10 minutes ago
     ttl_historical=7200,    # 2 hours for RAW and INT reads
     ttl_search=1800,        # 30 minutes for search results
@@ -511,8 +512,8 @@ with AspenClient(
     pass
 ```
 
-`max_size` must be an int of at least 1, and TTLs and `historical_after` ints of at least 0;
-other values raise `ValueError`. To turn caching off, use `enabled=False`.
+`max_size` and `max_bytes` must be ints of at least 1 (`max_bytes` can also be `None`), and
+TTLs and `historical_after` ints of at least 0; other values raise `ValueError`. To turn caching off, use `enabled=False`.
 
 #### Share Cache Across Clients
 
@@ -547,7 +548,7 @@ stored in the cache: keys hold a keyed digest of the tuple.
 
 ```python
 stats = client.get_cache_stats()
-print(f"Cache size: {stats['size']} entries")
+print(f"Cache size: {stats['size']} entries, about {stats['bytes'] / 1024**2:.1f} MiB")
 print(f"Hit rate: {stats['hit_rate_percent']}%")
 print(f"Hits: {stats['hits']}, Misses: {stats['misses']}")
 ```
@@ -616,10 +617,13 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 - Can be safely used in multi-threaded applications
 
 **Memory Management:**
-- The least recently used entry is evicted when `max_size` is reached
+- `max_size` (default 1000) limits the number of entries, and `max_bytes` (default 512 MiB)
+  the memory they take together. The least recently used entries are evicted to stay within
+  both. `max_bytes=None` turns the memory limit off
+- A result larger than `max_bytes` is returned but not cached
+- Sizes are estimates: large results are measured from a sample. As a guide, 100,000 JSON
+  records take about 28 MB, and the same values in a DataFrame of 6 tags about 1 MB
 - Automatic cleanup of expired entries
-- `max_size` (default 1000) counts entries, not memory. A JSON result of 100,000 rows takes
-  roughly 20 MB or more, so lower `max_size` when caching large reads
 
 ---
 

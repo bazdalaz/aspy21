@@ -51,6 +51,18 @@ def _to_datetimes(values: list) -> pd.DatetimeIndex | list:
         return [pd.to_datetime(value) for value in values]
 
 
+def _time_index(values: list) -> pd.Index:
+    """Return response timestamps as the index of a tag's frame, named "time".
+
+    The index is built apart from the value columns: a tag can be named "time" as well.
+    """
+    times = _to_datetimes(values)
+    if isinstance(times, pd.DatetimeIndex):
+        return times.rename("time")
+    # Parsed one by one: a Series picks the dtype, as it does for a DataFrame column
+    return pd.Index(pd.Series(times), name="time")
+
+
 def _record_list(response: object, kind: str) -> list:
     """Return response as a list of records (response="Record"), else raise AspenSqlError.
 
@@ -236,7 +248,6 @@ class SqlHistoryResponseParser(ResponseParser):
 
             # Build DataFrame from records
             columns: dict[str | StatusKey, Any] = {
-                "time": _to_datetimes([record["ts"] for record in records]),
                 tag_name: [record["value"] for record in records],
             }
             # Include status if present in response (NaN for records without one)
@@ -245,7 +256,7 @@ class SqlHistoryResponseParser(ResponseParser):
                     record.get("status", float("nan")) for record in records
                 ]
 
-            df = pd.DataFrame(columns).set_index("time")
+            df = pd.DataFrame(columns, index=_time_index([record["ts"] for record in records]))
             if max_rows > 0:
                 df = df.iloc[:max_rows]
             frames.append(df)
@@ -474,8 +485,7 @@ class SqlAggregatesResponseParser(ResponseParser):
                 )
 
             if values:
-                df = pd.DataFrame({"time": _to_datetimes(timestamps), tag_name: values})
-                df = df.set_index("time")
+                df = pd.DataFrame({tag_name: values}, index=_time_index(timestamps))
                 frames.append(df)
                 logger.debug(f"Parsed {len(df)} aggregate records for tag {tag_name}")
             else:

@@ -779,7 +779,9 @@ class AspenClient:
         """Get cache statistics.
 
         Returns:
-            Dictionary with cache stats (hits, misses, hit_rate, size) or None if cache disabled
+            Dictionary with cache stats, or None if cache disabled: ``enabled``, ``size`` and
+            ``max_size`` (number of entries), ``bytes`` (their estimated memory) and
+            ``max_bytes``, ``hits``, ``misses``, ``total_requests`` and ``hit_rate_percent``
         """
         return self._cache.get_stats() if self._cache else None
 
