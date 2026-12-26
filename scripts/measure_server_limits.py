@@ -17,7 +17,8 @@ requests, 500,000 rows per request. What stops the growth:
     - an IP.21 error or a request slower than --stop-after stops that read type in "tags"
       and the section elsewhere (in "types" an IP.21 error is a result). A slow Browse
       request does not: it only delays the list of tag names
-    - an HTTP error status stops the section
+    - an HTTP error status, or a response that is not from IP.21 (a login or maintenance
+      page), stops the section
     - a timeout (also HTTP 408, 502, 503, 504) or a failed connection stops the run, as the
       query may still be running, and so does a refused login
     - "parallel" is skipped after an error, except an IP.21 error in "tags" or "types", and
@@ -43,6 +44,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import math
 import os
 import re
@@ -271,7 +273,10 @@ def records_of(payload: object) -> list[dict[str, Any]]:
     if payload is None or is_no_data_result(payload):
         return []
     if isinstance(payload, list):
-        return [record for record in payload if isinstance(record, dict)]
+        records = [record for record in payload if isinstance(record, dict)]
+        if payload and not records:
+            raise AspenError("unexpected response structure") from TypeError("no records")
+        return records
     try:
         result = payload["data"][0]  # type: ignore[index]
         columns = {column["i"]: column["n"] for column in result["cols"]}
@@ -364,12 +369,21 @@ class Masker:
     def __init__(self, secrets: Iterable[str | None] = ()) -> None:
         self.secrets = {secret for secret in secrets if secret}
         self.numbers: dict[str, int] = {}
+        # Spellings that ignoring case does not match with the tag key: "Maße" is "MASSE"
+        self.spellings: dict[str, str] = {}
+        for secret in self.secrets:
+            self._add_spellings(secret)
         self._pattern: re.Pattern[str] | None = None
 
     def add(self, names: Iterable[str]) -> None:
         for name in names:
             self.numbers.setdefault(tag_key(name), len(self.numbers) + 1)
+            self._add_spellings(name)
         self._pattern = None
+
+    def _add_spellings(self, name: str) -> None:
+        if not name.isascii():
+            self.spellings |= {name: tag_key(name), name.lower(): tag_key(name)}
 
     def tag(self, name: str) -> str:
         self.add([name])
@@ -380,6 +394,8 @@ class Masker:
         replace = {tag_key(secret): "***" for secret in self.secrets}
         for key, number in self.numbers.items():
             replace.setdefault(key, f"T{number}")
+        for spelling, key in self.spellings.items():
+            replace.setdefault(spelling, replace[key])
         for key in list(replace):
             replace.setdefault(key.replace("'", "''"), replace[key])  # as quoted in SQL
         if replace:
@@ -463,7 +479,9 @@ class Result:
     payload: Any = None
     records: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
-    failure: str = ""  # "", "server" (IP.21 error), "http" or "connection"
+    # "", "server" (an error IP.21 reports), "body" (not an IP.21 response, e.g. a login or
+    # maintenance page), "http" or "connection"
+    failure: str = ""
 
     @property
     def ok(self) -> bool:
@@ -593,10 +611,11 @@ class Runner:
             else:
                 result.payload = browse_entries(response)
         except Exception as e:
-            result.failure = "server"
-            # A chained error quotes the response, which can hold anything
-            known = isinstance(e, AspenError) and e.__cause__ is None
-            result.error = self.masker.error(str(e)) if known else "unexpected response"
+            # An error with a cause is about the form of the response, and may quote it
+            if isinstance(e, AspenError) and e.__cause__ is None:
+                result.failure, result.error = "server", self.masker.error(str(e))
+            else:
+                result.failure, result.error = "body", "unexpected response"
 
 
 def browse_entries(response: httpx.Response) -> list[tuple[str, str]]:
@@ -1192,6 +1211,7 @@ def find_sources(ctx: Context, found: TypeFindings, entries: list[tuple[str, str
 
     line(PROBE_WIDTHS, "probe", "seconds", "rows", "filled", "result")
     tables: dict[str, set[str]] = {}
+    answered: dict[str, set[str]] = defaultdict(set)  # table -> tags it is known for
 
     def look_up(names: list[str], table: str) -> None:
         sql = f"SELECT name FROM {table} WHERE name IN ({name_list(names)})"
@@ -1201,6 +1221,7 @@ def find_sources(ctx: Context, found: TypeFindings, entries: list[tuple[str, str
         result = probe(ctx, f"{table}, {len(names)} names", request)
         if result.ok:
             tables.setdefault(table, set()).update(tag_key(r.get("name")) for r in result.records)
+            answered[table].update(map(tag_key, names))
 
     for table in DEFINITIONS:
         look_up(found.names, table)
@@ -1220,6 +1241,8 @@ def find_sources(ctx: Context, found: TypeFindings, entries: list[tuple[str, str
         new = [name for name in names if tag_key(name) not in known]
         ctx.masker.add(new)
         added += new
+        tables[table].update(map(tag_key, names))
+        answered[table].update(map(tag_key, names))
         note = result.error or f"{len(new)} tags added to the sample"
         line(PROBE_WIDTHS, f"{table}, any names", result.seconds, len(names), len(names), note)
     if added:
@@ -1228,16 +1251,19 @@ def find_sources(ctx: Context, found: TypeFindings, entries: list[tuple[str, str
         found.names += added
 
     if tables:
-        found.sources["definition table"] = {
-            key: "+".join(table for table in tables if key in tables[table]) or "(none)"
-            for key in map(tag_key, found.names)
-        }
-        in_tables = Counter(
-            sum(key in members for members in tables.values()) for key in map(tag_key, found.names)
+        labels = {}
+        for key in map(tag_key, found.names):
+            holding = [table for table in DEFINITIONS if key in tables.get(table, ())]
+            complete = all(key in answered[table] for table in DEFINITIONS)
+            labels[key] = "+".join(holding) or ("(none)" if complete else "(unknown)")
+        found.sources["definition table"] = labels
+        counts = Counter(labels.values())
+        several = sum(number for label, number in counts.items() if "+" in label)
+        unknown = f", unknown: {counts['(unknown)']} (a look-up failed)"
+        say(
+            f"  in no definition table: {counts['(none)']} tags, in several: {several}"
+            + (unknown if counts["(unknown)"] else "")
         )
-        several = sum(number for n, number in in_tables.items() if n > 1)
-        unread = "" if len(tables) == len(DEFINITIONS) else f" ({len(tables)} tables could be read)"
-        say(f"  in no definition table: {in_tables[0]} tags, in several: {several}{unread}")
 
     names = found.names
     sql = f"SELECT name, definition FROM all_records WHERE name IN ({name_list(names)})"
@@ -1862,6 +1888,9 @@ def connection_secrets(base_url: str, datasource: str, *others: str | None) -> s
 
 
 def main() -> int:
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        # A character that a redirected output cannot hold must not end the run
+        sys.stdout.reconfigure(errors="replace")
     options, dry_run = parse_args()
     load_dotenv(Path(__file__).resolve().parent.parent / ".env")
     names = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]

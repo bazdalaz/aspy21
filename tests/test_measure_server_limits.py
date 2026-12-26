@@ -1,6 +1,7 @@
 """Planning, caps, stop rules and name masking of scripts/measure_server_limits.py."""
 
 import importlib.util
+import io
 import itertools
 import json
 import re
@@ -809,3 +810,138 @@ def test_wide_numbers_that_cannot_be_read(capsys):
     assert "no number could be read" in out
     assert "graph limits," not in out
     assert "types: done" in out
+
+
+# --- Responses that are not from IP.21
+
+
+BODIES = ["<html>login</html>", '{"message": "maintenance"}', '["maintenance"]', "3"]
+
+
+@pytest.mark.parametrize("body", BODIES)
+def test_foreign_response_ends_the_section(body, capsys):
+    ctx = context(
+        lambda sql: httpx.Response(200, text=body),
+        sections=("tags", "types", "parallel"),
+        max_tags=500,
+    )
+    _, out = run(ctx, capsys)
+    # Browse and one read in tags; Browse for the 4 test tags and one look-up in types
+    assert ctx.runner.sent == 2 + 5
+    assert "fails alone" not in out
+    assert "tags: stopped" in out
+    assert "types: stopped (unexpected response)" in out
+    assert "parallel: skipped (an earlier section stopped on an error)" in out
+
+
+@pytest.mark.parametrize("body", BODIES)
+def test_foreign_browse_response_ends_the_section(body, capsys):
+    ctx = context(one_row, sections=("types",))
+    ctx.runner.http = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)),
+        event_hooks=ctx.runner.http.event_hooks,
+    )
+    _, out = run(ctx, capsys)
+    assert ctx.runner.sent == 1
+    assert "types: stopped (unexpected response)" in out
+
+
+def test_foreign_response_ends_the_search(capsys):
+    calls = 0
+
+    def handler(sql):
+        nonlocal calls
+        if "history" not in sql:
+            return one_row(sql)
+        calls += 1
+        answers = {3: SQL_ERROR, 4: httpx.Response(200, text="<html>login</html>")}
+        return answers.get(calls, one_row(sql))
+
+    _, out = run(context(handler, sections=("tags",), max_tags=500), capsys)
+    assert calls == 4
+    assert "search incomplete: unexpected response" in out
+    assert "fails alone" not in out
+
+
+# --- Definition tables
+
+
+def definitions(tables, fails):
+    """Answer look-ups from tables; fails(table, sql) tells which ones report an error."""
+
+    def handler(sql):
+        table = next((name for name in m.DEFINITIONS if f"FROM {name}" in sql), "")
+        if not table or fails(table, sql):
+            return SQL_ERROR
+        names = tables[table]
+        return [{"name": n} for n in names if "WHERE" not in sql or f"'{n}'" in sql]
+
+    return handler
+
+
+def find_sources(handler, names):
+    ctx = context(handler, tags=names)
+    found = m.TypeFindings(names=list(names))
+    m.find_sources(ctx, found, [(name, "map") for name in names])
+    return found.sources.get("definition table")
+
+
+TABLES = {"IP_ANALOGDEF": ["A"], "IP_DISCRETEDEF": ["D"], "IP_TEXTDEF": ["X1", "X2"]}
+
+
+def test_added_tags_keep_their_table_when_the_second_look_up_fails(capsys):
+    labels = find_sources(
+        definitions(TABLES, lambda table, sql: table == "IP_TEXTDEF" and "'X1'" in sql),
+        ["A", "D"],
+    )
+    assert labels == {
+        "A": "IP_ANALOGDEF",
+        "D": "IP_DISCRETEDEF",
+        "X1": "IP_TEXTDEF",
+        "X2": "IP_TEXTDEF",
+    }
+    assert "in no definition table: 0 tags, in several: 0\n" in capsys.readouterr().out
+
+
+def test_tags_are_unknown_where_a_look_up_failed(capsys):
+    labels = find_sources(
+        definitions(TABLES, lambda table, sql: table == "IP_TEXTDEF"), ["A", "D", "OTHER"]
+    )
+    assert labels == {"A": "IP_ANALOGDEF", "D": "IP_DISCRETEDEF", "OTHER": "(unknown)"}
+    out = capsys.readouterr().out
+    assert "in no definition table: 0 tags, in several: 0, unknown: 1 (a look-up failed)" in out
+
+
+def test_tags_in_no_table_and_in_several(capsys):
+    tables = {**TABLES, "IP_TEXTDEF": ["A", "X1"]}
+    labels = find_sources(definitions(tables, lambda table, sql: False), ["A", "D", "OTHER"])
+    assert labels == {"A": "IP_ANALOGDEF+IP_TEXTDEF", "D": "IP_DISCRETEDEF", "OTHER": "(none)"}
+    assert "in no definition table: 1 tags, in several: 1\n" in capsys.readouterr().out
+
+
+# --- Characters outside ASCII
+
+
+@pytest.mark.parametrize("text", ["Ma\u00dfe", "MA\u00dfE", "ma\u00dfe", "MASSE", "masse"])
+def test_masker_matches_names_that_grow_in_uppercase(text):
+    masker = m.Masker()
+    masker.add(["Ma\u00dfe"])
+    assert masker.text(f"bad {text} here") == "bad T1 here"
+    assert masker.error(f"bad {text} here") == "bad T1 here"
+    assert m.Masker(["Ma\u00dfe"]).error(f"no {text} here") == "no *** here"
+
+
+def test_masker_matches_a_second_spelling_and_quotes():
+    masker = m.Masker()
+    masker.add(["MASSE", "Ma\u00dfe", "O'Ma\u00df"])
+    assert masker.text("Ma\u00dfe and 'O''Ma\u00df'") == "T1 and 'T2'"
+
+
+def test_output_replaces_characters_it_cannot_encode(monkeypatch):
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    monkeypatch.setattr(sys, "argv", [SCRIPT.name, "--dry-run"])
+    monkeypatch.setattr(m, "load_dotenv", lambda path: None)
+    assert m.main() == 0
+    m.say("a \u2265 b")
+    assert raw.getvalue().rstrip().endswith(b"a ? b")
