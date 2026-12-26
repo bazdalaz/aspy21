@@ -5,9 +5,17 @@ from __future__ import annotations
 import logging
 import urllib.parse
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from .errors import AspenBrowseError, AspenSqlError, is_no_data_result, sql_response_json
+import httpx
+
+from .errors import (
+    AspenBrowseError,
+    AspenError,
+    AspenSqlError,
+    is_no_data_result,
+    sql_response_json,
+)
 from .query_builder import (
     MAX_NAME_LENGTH,
     SqlDescriptionQueryBuilder,
@@ -17,9 +25,6 @@ from .query_builder import (
 )
 from .retry import send
 from .utils import chunked, tag_key
-
-if TYPE_CHECKING:
-    import httpx
 
 # These requests are part of search(): their messages carry the name of the client
 logger = logging.getLogger("aspy21.client")
@@ -65,7 +70,72 @@ class SearchServer:
         )
 
 
-def exact_first(found: list[FoundTag], tag: str, *, case_sensitive: bool) -> list[FoundTag]:
+def find_tags(
+    server: SearchServer,
+    tag: str,
+    description: str | None,
+    *,
+    limit: int,
+    case_sensitive: bool,
+) -> list[FoundTag]:
+    """Return the first limit tags that match the patterns, exact matches of tag first.
+
+    Args:
+        server: Server to ask
+        tag: Tag name pattern
+        description: Description pattern: searches through SQL instead of Browse
+        limit: Most tags to return
+        case_sensitive: Match the tag name pattern case-sensitively
+
+    Raises:
+        AspenBrowseError: If a search by name fails (see browse_tags())
+        AspenSqlError: If a search by description fails (see search_by_description())
+    """
+    # A pattern without wildcards is a substring search: ask for the full cap so an
+    # exact match is not cut off by other matches, put exact matches first, then cut
+    substring = "*" not in tag and "?" not in tag
+    # When the server matches a superset of the pattern, the client filter can drop
+    # rows the server counted, so ask for the full cap and cut on the client: a ? sent
+    # to Browse as *, and letters compared with case_sensitive, because Browse ignores
+    # case and LIKE may. Otherwise SQL LIKE gets the exact pattern
+    drops_case = case_sensitive and any(c.lower() != c.upper() for c in tag)
+    wide = substring or drops_case or ("?" in tag and not description)
+    max_results = max(SEARCH_TAG_CAP, limit) if wide else limit
+
+    if description:
+        found = search_by_description(
+            server, description, tag, max_results=max_results, case_sensitive=case_sensitive
+        )
+    else:
+        found = browse_tags(server, tag, max_results=max_results, case_sensitive=case_sensitive)
+    if substring:
+        found = _exact_first(found, tag, case_sensitive=case_sensitive)
+    return found[:limit]
+
+
+def add_descriptions(server: SearchServer, found: list[FoundTag]) -> tuple[list[FoundTag], bool]:
+    """Fetch the descriptions that are missing from the tags found.
+
+    The search itself worked, so a failed description query (no SQL rights, an HTTP error
+    status, an IP.21 error) leaves the descriptions empty; connection errors still propagate.
+
+    Returns:
+        The tags with their descriptions, and False if the query failed
+    """
+    missing = [name for name, description in found if not description]
+    if not missing:
+        return found, True
+    complete = True
+    try:
+        fetched = fetch_descriptions(server, missing)
+    except (AspenError, httpx.HTTPStatusError) as e:
+        logger.warning(f"Tag descriptions unavailable: {type(e).__name__}: {e}")
+        fetched = {}
+        complete = False
+    return [(name, text or fetched.get(tag_key(name), "")) for name, text in found], complete
+
+
+def _exact_first(found: list[FoundTag], tag: str, *, case_sensitive: bool) -> list[FoundTag]:
     """Move results whose name equals tag to the front, keeping the order otherwise."""
 
     def is_exact(name: str) -> bool:

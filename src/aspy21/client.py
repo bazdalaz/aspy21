@@ -30,18 +30,11 @@ from .auth import (
     _split_url_credentials,
 )
 from .cache import AspenCache, CacheConfig
-from .errors import AspenError, AspenSqlError, is_no_data_result, sql_response_json
+from .errors import AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
 from .retry import RETRY_STATUS_CODES, send
-from .search import (
-    SEARCH_TAG_CAP,
-    SearchServer,
-    browse_tags,
-    exact_first,
-    fetch_descriptions,
-    search_by_description,
-)
+from .search import SEARCH_TAG_CAP, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
     check_timezone,
@@ -1140,6 +1133,112 @@ class AspenClient:
         """Return where search() sends a request now, with the auth of the call."""
         return SearchServer(self._client, self.base_url, self.datasource, self.retries, auth)
 
+    def _check_search_args(
+        self,
+        *,
+        start: str | None,
+        end: str | None,
+        interval: float | None,
+        read_type: ReaderType,
+        limit: float,
+        max_tags: float | None,
+    ) -> tuple[int, int | None]:
+        """Check search arguments before the cache lookup and any request.
+
+        Returns:
+            limit and max_tags as ints
+
+        Raises:
+            ValueError: If datasource is not set or an argument is invalid (see search())
+        """
+        if not self.datasource:
+            raise ValueError(
+                "Datasource is required for search. "
+                "Please set datasource when creating AspenClient: "
+                "AspenClient(base_url=..., datasource='your_datasource')"
+            )
+
+        limit = _coerce_limit(limit)
+        max_tags = _coerce_max_tags(max_tags)
+        if start is None:
+            if end is not None:
+                raise ValueError("end requires start; give start to read data for the tags")
+            if max_tags is not None:
+                raise ValueError(
+                    "max_tags applies to hybrid mode (with start); use limit to cap a search"
+                )
+        else:
+            # Hybrid mode: check the read arguments before searching. Only for checking:
+            # the read resolves them again (an omitted end becomes the time of the read,
+            # and an aggregate's period is worked out from that end, not this one)
+            self._resolve_read_args(
+                start=start, end=end, interval=interval, limit=limit, read_type=read_type
+            )
+        return limit, max_tags
+
+    def _list_tags(
+        self,
+        tag: str,
+        description: str | None,
+        *,
+        case_sensitive: bool,
+        limit: int,
+        with_descriptions: bool,
+        call_auth: tuple[Auth, str | None],
+    ) -> list[dict] | list[str]:
+        """search() without start: the tags found, from the cache if they are in it."""
+
+        # The key params are built once and used for the lookup and the store (see read())
+        def build_cache_key_params() -> dict:
+            return {
+                "tag": tag,
+                "description": description,
+                "need_descriptions": with_descriptions,
+                "case_sensitive": case_sensitive,
+                "limit": limit,
+                **self._client_cache_identity(call_auth),
+            }
+
+        cache_key_params: dict | None = None
+        if self._cache:
+            cache_key_params = build_cache_key_params()
+            cached_result = self._cache.get("search", **cache_key_params)
+            if cached_result is not None:
+                logger.debug("Cache hit for search")
+                return cached_result
+
+        found = find_tags(
+            self._search_server(call_auth[0]),
+            tag,
+            description,
+            limit=limit,
+            case_sensitive=case_sensitive,
+        )
+        complete = True
+        if with_descriptions and not description:
+            # Browse returns no descriptions
+            found, complete = add_descriptions(self._search_server(call_auth[0]), found)
+
+        result: list[dict] | list[str]
+        if with_descriptions:
+            result = [{"name": name, "description": text} for name, text in found]
+        else:
+            result = [name for name, _ in found]
+
+        # Cache search results (metadata doesn't change often). Empty results are not
+        # cached: the tags may be created shortly
+        if self._cache and cache_key_params is not None and result:
+            if not complete:
+                logger.debug("Not caching search results: tag descriptions unavailable")
+            elif build_cache_key_params() != cache_key_params:
+                logger.debug(
+                    "Not caching search results: base_url or datasource changed during the search"
+                )
+            else:
+                self._cache.set("search", result, **cache_key_params)
+                logger.debug("Cached search results")
+        return result
+
     @overload
     def search(
         self,
@@ -1377,32 +1476,14 @@ class AspenClient:
         include = IncludeFields(include)
         output = OutputFormat(output)
 
-        if not self.datasource:
-            raise ValueError(
-                "Datasource is required for search. "
-                "Please set datasource when creating AspenClient: "
-                "AspenClient(base_url=..., datasource='your_datasource')"
-            )
-
-        limit = _coerce_limit(limit)
-        max_tags = _coerce_max_tags(max_tags)
-        if start is None:
-            if end is not None:
-                raise ValueError("end requires start; give start to read data for the tags")
-            if max_tags is not None:
-                raise ValueError(
-                    "max_tags applies to hybrid mode (with start); use limit to cap a search"
-                )
-        else:
-            # Hybrid mode: check the read arguments before searching. Only for checking:
-            # the read resolves them again (an omitted end becomes the time of the read,
-            # and an aggregate's period is worked out from that end, not this one)
-            self._resolve_read_args(
-                start=start, end=end, interval=interval, limit=limit, read_type=read_type
-            )
-
-        # Determine if we need descriptions for search results
-        need_descriptions = include in (IncludeFields.DESCRIPTION, IncludeFields.ALL)
+        limit, max_tags = self._check_search_args(
+            start=start,
+            end=end,
+            interval=interval,
+            read_type=read_type,
+            limit=limit,
+            max_tags=max_tags,
+        )
 
         logger.info(
             f"Searching tags: pattern={tag}, description={description}, "
@@ -1412,109 +1493,28 @@ class AspenClient:
         # The auth is read once for the search requests and the cache key (see read())
         call_auth = self._call_auth()
 
-        # Try cache for search-only mode (hybrid mode caching is handled by read()). The
-        # key params are built once and used for the lookup and the store (see read())
-        def build_cache_key_params() -> dict:
-            return {
-                "tag": tag,
-                "description": description,
-                "need_descriptions": need_descriptions,
-                "case_sensitive": case_sensitive,
-                "limit": limit,
-                **self._client_cache_identity(call_auth),
-            }
-
-        cache_key_params: dict | None = None
-        if self._cache and start is None:
-            cache_key_params = build_cache_key_params()
-            cached_result = self._cache.get("search", **cache_key_params)
-            if cached_result is not None:
-                logger.debug("Cache hit for search")
-                return cached_result
-
-        # In hybrid mode limit is rows per tag; max_tags caps the tags read
-        tag_limit = limit if start is None else (max_tags or SEARCH_TAG_CAP)
-        # A pattern without wildcards is a substring search: ask for the full cap so an
-        # exact match is not cut off by other matches, put exact matches first, then cut
-        substring = "*" not in tag and "?" not in tag
-        # When the server matches a superset of the pattern, the client filter can drop
-        # rows the server counted, so ask for the full cap and cut on the client: a ? sent
-        # to Browse as *, and letters compared with case_sensitive, because Browse ignores
-        # case and LIKE may. Otherwise SQL LIKE gets the exact pattern
-        wide = max(SEARCH_TAG_CAP, tag_limit)
-        drops_case = case_sensitive and any(c.lower() != c.upper() for c in tag)
-        sql_limit = wide if substring or drops_case else tag_limit
-        browse_limit = wide if substring or drops_case or "?" in tag else tag_limit
-
-        # Step 1: Search for tags
-        # If description is provided, use SQL endpoint for efficient server-side search
-        if description:
-            found = search_by_description(
-                self._search_server(call_auth[0]),
-                description,
-                tag,
-                max_results=sql_limit,
-                case_sensitive=case_sensitive,
-            )
-        else:
-            found = browse_tags(
-                self._search_server(call_auth[0]),
-                tag,
-                max_results=browse_limit,
-                case_sensitive=case_sensitive,
-            )
-
-        if substring:
-            found = exact_first(found, tag, case_sensitive=case_sensitive)
-        found = found[:tag_limit]
-
-        # Browse returns no descriptions: fetch them for the returned tags. Not in hybrid
-        # mode, where only the names are used and read() fetches the descriptions. The
-        # search itself worked, so a failed description query (no SQL rights, an HTTP
-        # error status, an IP.21 error) leaves the descriptions empty and is not cached;
-        # connection errors still propagate
-        descriptions_failed = False
-        if not description and need_descriptions and start is None:
-            missing = [name for name, text in found if not text]
-            if missing:
-                try:
-                    texts = fetch_descriptions(self._search_server(call_auth[0]), missing)
-                except (AspenError, httpx.HTTPStatusError) as e:
-                    logger.warning(f"Tag descriptions unavailable: {type(e).__name__}: {e}")
-                    texts = {}
-                    descriptions_failed = True
-                found = [(name, text or texts.get(tag_key(name), "")) for name, text in found]
-
-        # Step 2: If no start time, return search results (search-only mode)
         if start is None:
-            search_results: list[dict] | list[str]
-            if need_descriptions:
-                search_results = [{"name": name, "description": text} for name, text in found]
-            else:
-                search_results = [name for name, _ in found]
-            # Cache search results (metadata doesn't change often). Empty results are not
-            # cached: the tags may be created shortly
-            if self._cache and cache_key_params is not None and search_results:
-                if descriptions_failed:
-                    logger.debug("Not caching search results: tag descriptions unavailable")
-                elif build_cache_key_params() != cache_key_params:
-                    logger.debug(
-                        "Not caching search results: base_url or datasource changed "
-                        "during the search"
-                    )
-                else:
-                    self._cache.set("search", search_results, **cache_key_params)
-                    logger.debug("Cached search results")
+            return self._list_tags(
+                tag,
+                description,
+                case_sensitive=case_sensitive,
+                limit=limit,
+                with_descriptions=include in (IncludeFields.DESCRIPTION, IncludeFields.ALL),
+                call_auth=call_auth,
+            )
 
-            return search_results
-
-        # Step 3: Hybrid mode - extract tag names and read data
+        # Hybrid mode: limit is rows per tag; max_tags caps the tags read. read() caches
+        # the data and gets the descriptions
+        found = find_tags(
+            self._search_server(call_auth[0]),
+            tag,
+            description,
+            limit=max_tags or SEARCH_TAG_CAP,
+            case_sensitive=case_sensitive,
+        )
         if not found:
             logger.info("No tags found, returning empty result")
-            # Return appropriate empty structure based on output format
-            if output == OutputFormat.DATAFRAME:
-                return pd.DataFrame()
-            return []
+            return pd.DataFrame() if output == OutputFormat.DATAFRAME else []
 
         logger.info(f"Reading data for {len(found)} tags")
 
