@@ -438,10 +438,14 @@ class RequestLog:
     def __init__(self, client: AspenClient) -> None:
         self.hooks = client._client.event_hooks["request"]
         self.limits: list[str] = []
+        self.definitions = 0
 
     def __call__(self, request: httpx.Request) -> None:
         if request.url.path.endswith("/SQL"):
             root = ET.fromstring(request.content.decode())
+            if root.get("g") == "aspy21_definitions":
+                self.definitions += 1  # asks for tag types, not for data
+                return
             self.limits.append(root.get("m", "none"))
 
     def __enter__(self) -> Self:
@@ -510,6 +514,8 @@ def check_re_read_rounds(client: AspenClient, test_tag: str, n_tags: int, hours:
             f"{seconds:.1f} s, {sum(got.values())} values"
         )
         print(f"  [INFO] m per request: {log.limits}")
+        if log.definitions:
+            print(f"  [INFO] {log.definitions} more request(s) for tag definitions")
         paths = [m for m in messages.messages if m.startswith("Re-read:")]
         print(f"  [INFO] path: {paths or ['one query (limit not reached)']}")
         for tag in sample:

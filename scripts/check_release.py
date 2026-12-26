@@ -1,16 +1,17 @@
 """Release check: read-only live check of the whole library against an IP.21 server.
 
 Runs the client through every public feature: construction and settings, every reader
-type, time zones, row limits and re-reads, search, the cache, errors and retries, and a
-timed large read. Prints one line per check, grouped by section, then a summary; exits
-with 1 if any check failed.
+type, time zones, row limits and re-reads, search, the cache, errors and retries, value
+types by tag definition, and a timed large read. Prints one line per check, grouped by
+section, then a summary; exits with 1 if any check failed.
 
 Features that some versions of the library lack are detected from the installed code and
 their checks are skipped with a reason, so the same script runs on any branch.
 
 Only queries and Browse requests are sent. The password, the username:password pair and its
 Basic-auth encoding are replaced with *** in every printed line, and only the server host is
-shown, so the output can be shared.
+shown, so the output can be shared. The other sections print tag names and values; "types"
+reads tags found by a search and prints them as T1, T2, ..., without any value.
 
 Reads connection settings from .env in the project root (see .env.example): ASPEN_BASE_URL,
 ASPEN_USERNAME, ASPEN_PASSWORD, ASPEN_DATASOURCE, ASPEN_TEST_TAGS, and optionally
@@ -52,6 +53,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 import aspy21
+import aspy21.client as client_module
 from aspy21 import (
     AspenBrowseError,
     AspenCache,
@@ -67,9 +69,13 @@ from aspy21 import (
     query_builder,
 )
 from aspy21.readers import base_reader
-from aspy21.utils import server_now
+from aspy21.utils import server_now, tag_key
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from measure_server_limits import Masker, connection_secrets, sendable  # noqa: E402
+
 NO_SUCH_TAG = "ASPY21_NO_SUCH_TAG_7Q"
 NO_SUCH_DATASOURCE = "aspy21_no_such_datasource"
 PLACEHOLDER_URL = "http://placeholder.invalid/ProcessData/AtProcessDataREST.dll"
@@ -82,6 +88,7 @@ SECTIONS = (
     "search",
     "cache",
     "errors",
+    "types",
     "perf",
 )
 SLOW_SECTIONS = ("perf",)
@@ -237,6 +244,7 @@ def detect_features() -> dict[str, bool]:
         "re-reads in rounds": hasattr(base_reader, "_round_row_limit"),
         "wall-clock aggregate periods": hasattr(query_builder, "wall_clock_period"),
         "empty-body handling": hasattr(errors, "sql_response_json"),
+        "value types by definition": hasattr(query_builder, "SqlDefinitionQueryBuilder"),
     }
 
 
@@ -246,6 +254,7 @@ AGG_LIMIT = "aggregate row limit, response=Record"
 ROUNDS = "re-reads in rounds"
 WALL_CLOCK = "wall-clock aggregate periods"
 EMPTY_BODY = "empty-body handling"
+TYPES = "value types by definition"
 
 
 class RequestLog:
@@ -260,6 +269,7 @@ class RequestLog:
             try:
                 root = ET.fromstring(request.content.decode("utf-8", "replace"))
                 entry["envelope"] = root.tag
+                entry["kind"] = root.get("g", "none")
                 entry["m"] = root.get("m", "none")
                 entry["response"] = root.get("response", "none")
                 period = re.search(r"period\s*=\s*(\d+)", "".join(root.itertext()))
@@ -373,6 +383,18 @@ def counts(df: pd.DataFrame, tags: list[str]) -> dict[str, int]:
     return {tag: int(df[tag].count()) if tag in df.columns else 0 for tag in tags}
 
 
+def row_counts(df: pd.DataFrame, tags: list[str]) -> dict[str, int]:
+    """Rows per tag of a read with include=STATUS, rows with a missing value included.
+
+    A row limit counts rows, and a row can hold a missing value, such as a run of ? or >.
+    """
+    result = {}
+    for tag in tags:
+        columns = [name for name in (tag, f"{tag}_status") if name in df.columns]
+        result[tag] = int(df[columns].notna().any(axis=1).sum()) if columns else 0
+    return result
+
+
 def wall_clock(index: pd.Index) -> list[pd.Timestamp]:
     """Server local wall-clock times, whether the index is naive or timezone-aware."""
     times = pd.DatetimeIndex(index)
@@ -399,6 +421,24 @@ def ci_in(name: str, names: list[str]) -> bool:
 
 def names_of(results: list[Any]) -> list[str]:
     return [r["name"] if isinstance(r, dict) else str(r) for r in results]
+
+
+def lookups(requests: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The requests for tag definitions, which a read sends for tags it does not know yet."""
+    return [r for r in requests if r.get("kind") == "aspy21_definitions"]
+
+
+def data_requests(requests: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The requests without the ones for tag definitions."""
+    return [r for r in requests if r.get("kind") != "aspy21_definitions"]
+
+
+def request_count(requests: list[dict[str, str]]) -> str:
+    """How many requests were sent, the ones for tag definitions apart."""
+    extra = len(lookups(requests))
+    return f"{len(data_requests(requests))} request(s)" + (
+        f" and {extra} for definitions" if extra else ""
+    )
 
 
 def m_values(requests: list[dict[str, str]]) -> list[str]:
@@ -611,13 +651,13 @@ def section_reads(ctx: Context) -> None:
         r.check("RAW returns values", counts(df, [tag])[tag] > 0, f"{len(df)} rows")
         r.check("RAW index sorted", df.index.is_monotonic_increasing)
         limited = ctx.read([tag], limit=5)
-        n = counts(limited, [tag])[tag]
+        n = len(limited)
         r.check("RAW limit=5 returns at most 5 rows", n <= 5, f"{n} rows")
-        if counts(df, [tag])[tag] > 5:
+        if len(df) > 5:
             r.check("RAW limit=5 returns 5 rows", n == 5, f"{n} rows")
             r.check(
                 "RAW limit=5 returns the first 5 values",
-                series(limited, tag) == series(df, tag)[:5],
+                series(limited, tag) == series(df.iloc[:5], tag),
             )
         as_float = ctx.read([tag], limit=5.0)
         r.check("limit=5.0 gives the same result as limit=5", as_float.equals(limited))
@@ -692,7 +732,7 @@ def section_reads(ctx: Context) -> None:
             list(dup.columns),
         )
         r.check("duplicates: same rows as one name", series(dup, tag) == series(alone, tag))
-        r.info("requests for the duplicated read", len(sent))
+        r.info("requests for the duplicated read", request_count(sent))
         other_case = tag.swapcase()
         df = ctx.read([other_case])
         r.check(
@@ -913,8 +953,9 @@ def section_rowlimits(ctx: Context) -> None:
     tags = ctx.s.tags
 
     with r.guard("reference counts"):
-        reference = counts(ctx.read(tags), tags)
-        r.info("values per tag, no limit", reference)
+        with_status = {"include": IncludeFields.STATUS}
+        reference = row_counts(ctx.read(tags, **with_status), tags)
+        r.info("rows per tag, no limit", reference)
     dense = [t for t in tags if reference.get(t, 0) > limit]
 
     with r.guard("raw response for no data"):
@@ -941,9 +982,9 @@ def section_rowlimits(ctx: Context) -> None:
         else:
             for order in (dense, dense[::-1]):
                 with ctx.log.capture() as sent:
-                    df = ctx.read(order, limit=limit)
-                got = counts(df, order)
-                r.info(f"{len(sent)} request(s), m per request", m_values(sent))
+                    df = ctx.read(order, limit=limit, **with_status)
+                got = row_counts(df, order)
+                r.info(f"{request_count(sent)}, m per request", m_values(data_requests(sent)))
                 short = [t for t in order if got[t] != limit]
                 r.check(f"every tag gets {limit} rows ({order[0]} first)", not short, got)
             compare_with_alone(ctx, "RAW", dense, df, limit=limit)
@@ -966,7 +1007,8 @@ def section_rowlimits(ctx: Context) -> None:
             with ctx.log.capture() as sent, LogCapture() as warnings:
                 df = ctx.read(agg_tags, limit=limit, **agg_read)
             got = counts(df, agg_tags)
-            r.info(f"{len(sent)} request(s), m per request", m_values(sent))
+            r.info(f"{request_count(sent)}, m per request", m_values(sent))
+            r.check("aggregates ask for no definitions", not lookups(sent), request_count(sent))
             r.check(f"every tag gets {limit} rows", set(got.values()) == {limit}, got)
             limit_warnings = [m for m in warnings.messages if "row limit" in m]
             if ctx.features[AGG_LIMIT]:
@@ -1066,8 +1108,8 @@ def read_many(
         r.info(f"{label}: the server rejected the read", f"{type(e).__name__}: {e}")
         return None
     got = counts(df, tags)
-    r.info(label, f"{len(sent)} request(s), {seconds:.1f}s, {sum(got.values())} values")
-    r.info("m per request", m_values(sent))
+    r.info(label, f"{request_count(sent)}, {seconds:.1f}s, {sum(got.values())} values")
+    r.info("m per request", m_values(data_requests(sent)))
     r.check(
         f"{read_type}: no tag above {limit} rows", max(got.values()) <= limit, max(got.values())
     )
@@ -1244,8 +1286,28 @@ def section_search(ctx: Context) -> None:
 # --- 6. Cache ----------------------------------------------------------------------------
 
 
+def known_tag(ctx: Context) -> str | None:
+    """The first test tag whose definition the server returns; the first tag without the feature."""
+    if not ctx.features[TYPES]:
+        return ctx.tag
+    try:
+        types, _ = read_definitions(ctx, ctx.s.tags)
+    except (AspenError, httpx.HTTPError):
+        return None
+    return next((tag for tag in ctx.s.tags if tag_key(tag) in types), None)
+
+
 def section_cache(ctx: Context) -> None:
-    r, tag, s = ctx.r, ctx.tag, ctx.s
+    r, s = ctx.r, ctx.s
+    # A read is cached only when the definition of its tags is known
+    known = known_tag(ctx)
+    tag = known or ctx.tag
+    if known is None:
+        r.check(
+            "a test tag has a known definition, needed for a read to be cached",
+            False,
+            "none has: the checks that need a cached read fail as well",
+        )
     # End well before historical_after (1 h by default) so the reads are cacheable
     end = pd.Timestamp(ctx.end) - pd.Timedelta(hours=1)
     span = {"start": str(end - pd.Timedelta(hours=1)), "end": str(end)}
@@ -1256,7 +1318,7 @@ def section_cache(ctx: Context) -> None:
             df1 = ctx.read([tag], client=c, **span)
         with log.capture() as second:
             df2 = ctx.read([tag], client=c, **span)
-        r.check("first read goes to the server", len(first) > 0, f"{len(first)} requests")
+        r.check("first read goes to the server", bool(data_requests(first)), request_count(first))
         r.check("second read is served from the cache", len(second) == 0, f"{len(second)} requests")
         r.check("cached result equals the first", df1.equals(df2))
         r.info("cache stats", c.get_cache_stats())
@@ -1285,7 +1347,7 @@ def section_cache(ctx: Context) -> None:
             r.check("invalidate_cache(tags=[other case]) removes entries", removed > 0, removed)
             with log.capture() as sent:
                 ctx.read([tag], client=c, **span)
-            r.check("next read goes to the server", len(sent) > 0, f"{len(sent)} requests")
+            r.check("next read goes to the server", bool(data_requests(sent)), request_count(sent))
             r.check(
                 "clear_cache() empties the cache",
                 c.clear_cache() >= 0 and c.get_cache_stats()["size"] == 0,
@@ -1302,13 +1364,13 @@ def section_cache(ctx: Context) -> None:
                 ctx.read([tag], client=c, **recent)
             r.check(
                 "a read ending now is not cached (2 reads, 2 trips)",
-                len(sent) >= 2,
-                f"{len(sent)} requests",
+                len(data_requests(sent)) >= 2,
+                request_count(sent),
             )
             with log.capture() as sent:
                 c.read([tag])
                 c.read([tag])
-            r.check("SNAPSHOT is not cached", len(sent) >= 2, f"{len(sent)} requests")
+            r.check("SNAPSHOT is not cached", len(data_requests(sent)) >= 2, request_count(sent))
 
         with r.guard("search cache"):
             with log.capture() as sent:
@@ -1343,8 +1405,8 @@ def section_cache(ctx: Context) -> None:
                 ctx.read([tag], client=c3, **span)
             r.check(
                 "another auth identity (an httpx.BasicAuth object) does not",
-                len(sent) > 0,
-                f"{len(sent)} requests",
+                bool(data_requests(sent)),
+                request_count(sent),
             )
             r.info(
                 "second identity",
@@ -1449,27 +1511,355 @@ def section_errors(ctx: Context) -> None:
                     )
 
 
-# --- 8. Performance ----------------------------------------------------------------------
+# --- 8. Value types ----------------------------------------------------------------------
+
+DEFINITION_KINDS = {
+    "IP_ANALOGDEF": "analog",
+    "IP_TEXTDEF": "text",
+    "IP_DISCRETEDEF": "discrete",
+}
+TYPE_NAMES = 5000  # names whose definitions are read, in one request
+TYPE_SAMPLE = 40  # tags read per kind
+PROBE_REQUESTS = 40  # most requests spent on finding tags whose history cannot be read
+_NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+_OVERFLOW = re.compile(r">+|<+")
+_LEADING_ZERO = re.compile(r"[+-]?0\d+(\.\d*)?")
+
+
+def definition_kinds(records: list[Any]) -> dict[str, str]:
+    """The kind of each tag in a definition response by tag key: "none" without a definition."""
+    kinds = {}
+    for record in records:
+        if isinstance(record, dict) and record.get("name"):
+            definition = str(record.get("definition") or "").strip().upper()
+            kind = DEFINITION_KINDS.get(definition, "other") if definition else "none"
+            kinds[tag_key(record["name"])] = kind
+    return kinds
+
+
+def read_definitions(ctx: Context, names: list[str]) -> tuple[dict[str, str], float]:
+    """Kinds by tag key of the tags with a definition, and the seconds the request took.
+
+    One request, with the query the library sends.
+    """
+    builder = query_builder.SqlDefinitionQueryBuilder()  # type: ignore[attr-defined]
+    xml = builder.build(tags=names, datasource=ctx.s.datasource)
+    started = time.perf_counter()
+    records = errors.sql_response_json(post_xml(ctx, xml))
+    seconds = time.perf_counter() - started
+    kinds = definition_kinds(records) if isinstance(records, list) else {}
+    return {key: kind for key, kind in kinds.items() if kind != "none"}, seconds
+
+
+def spread(items: list[str], count: int) -> list[str]:
+    """Up to count items, evenly spread: neighbours in name order are often alike."""
+    count = min(count, len(items))
+    return [items[i * len(items) // count] for i in range(count)]
+
+
+def tag_values(result: Any, tags: list[str]) -> dict[str, list[Any]]:
+    """The values of each tag that are not missing, from either output format."""
+    if isinstance(result, pd.DataFrame):
+        return {t: result[t].dropna().tolist() if t in result.columns else [] for t in tags}
+    values: dict[str, list[Any]] = {t: [] for t in tags}
+    for record in result:
+        if record["value"] is not None and record["tag"] in values:
+            values[record["tag"]].append(record["value"])
+    return values
+
+
+def is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_overflow(value: object) -> bool:
+    """True for a run of > or <, which stands for a value the server cannot show."""
+    return isinstance(value, str) and bool(_OVERFLOW.fullmatch(value.strip()))
+
+
+def analog_state(values: list[Any]) -> str:
+    """What an analog tag returned: "numbers", "overflow", "other text" or "wrong type".
+
+    Other text from the server makes all values of the tag text; without any, a number as
+    text is an error of the library.
+    """
+    texts = [v for v in values if not is_number(v)]
+    if not texts:
+        return "numbers"
+    if any(not isinstance(v, str) for v in texts):
+        return "wrong type"
+    rest = [v for v in texts if not is_overflow(v)]
+    if any(v.strip().strip("?") and not _NUMBER.fullmatch(v.strip()) for v in rest):
+        return "other text"
+    return "wrong type" if rest else "overflow"
+
+
+def leading_zero_tags(records: list[Any], keys: set[str]) -> set[str]:
+    """Keys of the tags that sent a number with a leading zero before another digit ("007")."""
+    found = set()
+    for record in records:
+        if not isinstance(record, dict) or tag_key(record.get("name")) not in keys:
+            continue
+        value = record.get("value", record.get("name->ip_input_value"))
+        if isinstance(value, str) and _LEADING_ZERO.fullmatch(value.strip()):
+            found.add(tag_key(record["name"]))
+    return found
+
+
+def readable_tags(
+    tags: list[str], read: Callable[[list[str]], object], max_requests: int
+) -> tuple[list[str], int, int]:
+    """Drop the tags whose history cannot be read: one of them fails the whole request.
+
+    A failing group is split in halves until the tags that fail alone are found.
+
+    Returns:
+        The tags to use, in order, how many failed, and how many were left out untested
+        because max_requests were sent
+    """
+    good: list[str] = []
+    failed = untested = 0
+    groups = [tags] if tags else []
+    while groups:
+        group = groups.pop(0)
+        if max_requests <= 0:
+            untested += len(group)
+            continue
+        max_requests -= 1
+        try:
+            read(group)
+        except AspenSqlError:
+            if len(group) == 1:
+                failed += 1
+            else:
+                half = len(group) // 2
+                groups[:0] = [group[:half], group[half:]]
+        else:
+            good += group
+    return good, failed, untested
+
+
+class ReplyLog:
+    """httpx response hook: keeps the records of SQL replies while `keep` is set."""
+
+    def __init__(self, client: AspenClient) -> None:
+        self.keep = False
+        self.records: list[Any] = []
+        client._client.event_hooks["response"].append(self)
+
+    def __call__(self, response: httpx.Response) -> None:
+        if self.keep and response.request.method == "POST":
+            response.read()
+            try:
+                payload = response.json()
+            except ValueError:  # an empty body: no data
+                return
+            self.records += payload if isinstance(payload, list) else []
+
+
+def section_types(ctx: Context) -> None:
+    """Checks on tags found by a search: nothing printed may name them or show a value."""
+    r, s = ctx.r, ctx.s
+    if not ctx.features[TYPES]:
+        r.skip("value types", f"no {TYPES} in this build")
+        return
+    masker = Masker(connection_secrets(s.base_url, s.datasource, s.username, s.password))
+    masker.add(s.tags)
+    try:
+        # The library's own log messages name tags: captured, not printed
+        with LogCapture():
+            check_types(ctx, masker)
+    except Exception as e:
+        r.check("types stopped", False, f"{type(e).__name__}: {masker.error(str(e))}")
+
+
+def check_types(ctx: Context, masker: Masker) -> None:
+    r = ctx.r
+
+    def labels(tags: list[str]) -> str:
+        shown = ", ".join(masker.tag(t) for t in tags[:20])
+        return shown + (f" and {len(tags) - 20} more" if len(tags) > 20 else "")
+
+    started = time.perf_counter()
+    found = names_of(ctx.client.search("*", limit=TYPE_NAMES))
+    seconds = time.perf_counter() - started
+    names = sendable([*ctx.s.tags, *found])[:TYPE_NAMES]
+    masker.add(names)
+    r.info("Browse *", f"{len(found)} names in {seconds:.1f}s")
+
+    try:
+        kinds, seconds = read_definitions(ctx, names)
+    except (AspenError, httpx.HTTPStatusError) as e:
+        if isinstance(e, httpx.HTTPStatusError):
+            message = f"HTTP {e.response.status_code}"
+        else:
+            message = f"{type(e).__name__}: {masker.error(str(e))}"
+        r.check("the server answers the definition request", False, message)
+        r.skip("types of values", "they are decided from the values without definitions")
+        return
+    count = Counter(kinds.values())
+    r.check(
+        "the server answers the definition request",
+        any(count[kind] for kind in DEFINITION_KINDS.values()),
+        f"{len(names)} names, {len(kinds)} with a definition, {seconds:.2f}s, one request",
+    )
+    order = (*DEFINITION_KINDS.values(), "other")
+    r.info("tags per definition", ", ".join(f"{count[k]} {k}" for k in order))
+    unknown = [t for t in names if tag_key(t) not in kinds]
+    if unknown:
+        r.info("names without a definition", f"{len(unknown)}: {labels(unknown)}")
+
+    by_kind = {
+        kind: spread([t for t in names if kinds.get(tag_key(t)) == kind], TYPE_SAMPLE)
+        for kind in DEFINITION_KINDS.values()
+    }
+    # An hour earlier than the other sections, so that the reads can be cached
+    end = pd.Timestamp(ctx.end) - pd.Timedelta(hours=1)
+    start = end - pd.Timedelta(hours=ctx.args.hours)
+    span: dict[str, Any] = {"start": str(start), "end": str(end), "read_type": ReaderType.RAW}
+
+    with ctx.make_client(cache=False) as c:
+        sample, failed, untested = readable_tags(
+            [t for tags in by_kind.values() for t in tags],
+            lambda tags: c.read(tags, **span),
+            PROBE_REQUESTS,
+        )
+    if failed or untested:
+        r.info("sampled tags left out", f"{failed} unreadable history, {untested} not tested")
+    by_kind = {kind: [t for t in tags if t in set(sample)] for kind, tags in by_kind.items()}
+    r.info("tags read", ", ".join(f"{len(tags)} {kind}" for kind, tags in by_kind.items()))
+    if not sample:
+        r.skip("types of values", "no tag to read")
+        return
+    for kind, tags in by_kind.items():
+        if not tags:
+            r.skip(f"{kind} tags", "none in the sample")
+
+    analog = by_kind["analog"]
+    with ctx.make_client(cache=False) as c:
+        c.clear_cache()  # forgets the definitions, so that the first read asks for them
+        log, replies = RequestLog.attach(c), ReplyLog(c)
+        results: dict[tuple[str, OutputFormat], Any] = {}
+        with log.capture() as first:
+            for name, params in (("SNAPSHOT", {}), ("RAW", span)):
+                for output in OutputFormat:
+                    replies.keep = True
+                    results[name, output] = c.read(sample, output=output, **params)
+                    replies.keep = False
+        zeros = leading_zero_tags(replies.records, {tag_key(t) for t in analog})
+        asked = len(lookups(first))
+        r.check("definitions of all tags are read in one request", asked == 1, f"{asked} requests")
+
+        for (name, output), result in results.items():
+            check_read_types(ctx, f"{name} {output}", name, tag_values(result, sample), by_kind)
+        if analog:
+            values = tag_values(results["SNAPSHOT", OutputFormat.JSON], analog)
+            shown = [t for t in analog if any(map(is_overflow, values[t]))]
+            r.info("analog tags with a run of > or < in the snapshot", f"{len(shown)}")
+            r.info(
+                "analog tags that send a leading zero (007), now a number",
+                f"{len(zeros)} of {len(analog)}",
+            )
+
+        with log.capture() as again:
+            c.read(sample)
+            c.read(sample, **span)
+        r.check("a second read asks for no definitions", not lookups(again), request_count(again))
+    with ctx.make_client(cache=False) as other:
+        log = RequestLog.attach(other)
+        with log.capture() as sent:
+            other.read(sample)
+            other.read(sample, **span)
+        ok = not lookups(sent) and len(data_requests(sent)) >= 2
+        r.check("nor does a new client with cache=False", ok, request_count(sent))
+
+    with ctx.make_client(cache=True) as cached, ctx.make_client(cache=False) as plain:
+        log = RequestLog.attach(cached)
+        for output in OutputFormat:
+            reference = plain.read(sample, output=output, **span)
+            if len(reference) == 0:
+                r.skip(f"{output}: cached read", "no values in the range")
+                continue
+            stored = cached.read(sample, output=output, **span)
+            with log.capture() as sent:
+                hit = cached.read(sample, output=output, **span)
+            r.check(f"{output}: a repeated read is cached", not sent, request_count(sent))
+            r.check(
+                f"{output}: same result with and without the cache",
+                same_result(reference, stored) and same_result(reference, hit),
+            )
+
+
+def same_result(a: Any, b: Any) -> bool:
+    """True for equal values of equal types (1 == 1.0, but they are not the same result)."""
+    if isinstance(a, pd.DataFrame):
+        return isinstance(b, pd.DataFrame) and a.equals(b) and list(a.dtypes) == list(b.dtypes)
+    return a == b and all(type(x["value"]) is type(y["value"]) for x, y in zip(a, b, strict=True))
+
+
+def check_read_types(
+    ctx: Context,
+    label: str,
+    read: str,
+    values: dict[str, list[Any]],
+    by_kind: dict[str, list[str]],
+) -> None:
+    """Check the types of one read; counts only, no tag and no value in the output."""
+    r = ctx.r
+    for kind in ("text", "discrete"):
+        with_values = [t for t in by_kind[kind] if values[t]]
+        if not with_values:
+            continue
+        wrong = [t for t in with_values if not all(type(v) is str for v in values[t])]
+        r.check(
+            f"{label}: values of {kind} tags are text",
+            not wrong,
+            f"{len(with_values)} tags with values, {len(wrong)} wrong",
+        )
+    analog = [t for t in by_kind["analog"] if values[t]]
+    if not analog:
+        return
+    states = Counter(analog_state(values[t]) for t in analog)
+    r.check(
+        f"{label}: values of analog tags are numbers",
+        not states["wrong type"],
+        f"{len(analog)} tags with values, {states['wrong type']} wrong",
+    )
+    if states["other text"]:
+        r.info(f"{label}: analog tags with other text", f"{states['other text']}, all values text")
+    if read == "RAW":
+        shown = sum(any(map(is_overflow, values[t])) for t in analog)
+        r.check(f"{label}: no analog value is a run of > or <", not shown, f"{shown} tags")
+
+
+# --- 9. Performance ----------------------------------------------------------------------
 
 
 @contextmanager
 def server_timer() -> Iterator[list[float]]:
-    """Add the time of each reader request, body included, to the yielded list."""
+    """Add the time of each request, body included, to the yielded list."""
     seconds: list[float] = []
-    original = base_reader.send
 
-    def timed_send(*args: Any, **kwargs: Any) -> Any:
-        started = time.perf_counter()
-        try:
-            return original(*args, **kwargs)
-        finally:
-            seconds.append(time.perf_counter() - started)
+    def timed(original: Callable[..., Any]) -> Callable[..., Any]:
+        def timed_send(*args: Any, **kwargs: Any) -> Any:
+            started = time.perf_counter()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                seconds.append(time.perf_counter() - started)
 
-    base_reader.send = timed_send  # type: ignore[assignment]
+        return timed_send
+
+    # Readers send the data requests, the client the ones for definitions
+    modules = (base_reader, client_module)
+    originals = [module.send for module in modules]
+    for module, original in zip(modules, originals, strict=True):
+        module.send = timed(original)  # type: ignore[assignment]
     try:
         yield seconds
     finally:
-        base_reader.send = original  # type: ignore[assignment]
+        for module, original in zip(modules, originals, strict=True):
+            module.send = original  # type: ignore[assignment]
 
 
 def section_perf(ctx: Context) -> None:
@@ -1551,6 +1941,7 @@ SECTION_FUNCTIONS: dict[str, tuple[str, Callable[[Context], None]]] = {
     "search": ("Search", section_search),
     "cache": ("Cache", section_cache),
     "errors": ("Errors and retries", section_errors),
+    "types": ("Value types by definition", section_types),
     "perf": ("Performance", section_perf),
 }
 

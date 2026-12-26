@@ -22,7 +22,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from aspy21 import AspenClient, OutputFormat, ReaderType, configure_logging
+from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType, configure_logging
 from aspy21.utils import server_now
 
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -44,7 +44,11 @@ def counts(
     limit: int = 100_000,
     interval: int | None = None,
 ) -> dict[str, int]:
-    """Read RAW data and return the number of values per tag."""
+    """Read RAW data and return the number of rows per tag.
+
+    The limit counts rows, and a row can hold a missing value, such as a run of ? or >: such
+    a row still has a status.
+    """
     df = client.read(
         tags,
         start=span[0],
@@ -52,9 +56,14 @@ def counts(
         interval=interval,
         read_type=ReaderType.RAW,
         limit=limit,
+        include=IncludeFields.STATUS,
         output=OutputFormat.DATAFRAME,
     )
-    return {tag: int(df[tag].count()) if tag in df.columns else 0 for tag in tags}
+    rows = {}
+    for tag in tags:
+        columns = [name for name in (tag, f"{tag}_status") if name in df.columns]
+        rows[tag] = int(df[columns].notna().any(axis=1).sum()) if columns else 0
+    return rows
 
 
 def main() -> None:
