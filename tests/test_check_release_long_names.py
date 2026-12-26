@@ -84,10 +84,26 @@ def test_long_names_are_read(run, server):
 
     assert code == 0, out
     assert "names longer than 24 characters: 2 of 4" in out
-    assert "2 tags read, 2 sent, 2 in the result" in out
+    assert "2 tags read, 2 sent with a value, 0 missing" in out
     assert "1 unreadable and 0 empty before the one read" in out
     assert "[PASS] RAW: the values are in the result: 1 rows sent" in out
     assert "[PASS] AVG: the values are in the result: 1 rows sent" in out
+
+
+def test_tags_without_a_current_value_are_no_failure(run, server):
+    server.values[LONG][0] = None
+
+    code, out = run(server)
+
+    assert code == 0, out
+    assert "2 tags read, 1 sent with a value, 0 missing" in out
+
+    server.values[OTHER][0] = None
+
+    code, out = run(server)
+
+    assert code == 0, out
+    assert "[SKIP] SNAPSHOT of long names: no current value of 2 tags" in out
 
 
 def test_skipped_without_a_long_name(run, server):

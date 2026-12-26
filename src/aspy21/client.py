@@ -1457,6 +1457,7 @@ class AspenClient:
             results = []
             invalid_rows = []
             blank_descriptions = 0
+            full_width = 0
             for row in rows:
                 # fld is an array of {"i": index, "v": value}: name, then description
                 fields = row.get("fld") if isinstance(row, dict) else None
@@ -1481,6 +1482,7 @@ class AspenClient:
 
                 if not (name_matches(tag_name) and description_matches(tag_desc)):
                     continue
+                full_width += len(tag_name) >= MAX_NAME_LENGTH
 
                 if return_desc:
                     results.append({"name": tag_name, "description": tag_desc})
@@ -1493,6 +1495,13 @@ class AspenClient:
                 blank_descriptions,
                 example=invalid_rows[0] if invalid_rows else None,
             )
+
+            if full_width:
+                # A longer name comes back cut to this length; the reply does not tell which
+                logger.warning(
+                    f"{full_width} tag name(s) found have {MAX_NAME_LENGTH} characters, the most "
+                    "a search by description returns; longer names are cut"
+                )
 
             logger.info(f"Found {len(results)} matching tags via SQL")
             return results[:max_results]
@@ -1781,9 +1790,9 @@ class AspenClient:
                 if limit is not a whole number of at least 1; if end is given without start; in
                 hybrid mode, for the invalid read arguments listed in read(). Raised before
                 any request, except when a status or description column of a DataFrame
-                would have the name of another tag found, or a tag found has a name longer
-                than 256 characters: that is only known after the search, and raised before
-                the data is read
+                would have the name of another tag found, or a tag found by name (without
+                description) has a name longer than 256 characters: that is only known after
+                the search, and raised before the data is read
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
             AspenSqlError: If IP.21 reports an error for a description search or the read,

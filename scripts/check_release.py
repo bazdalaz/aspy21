@@ -1905,21 +1905,25 @@ def check_long_names(ctx: Context, masker: Masker) -> None:
         replies = ReplyLog(c)
         replies.keep = True
 
-        def read(tags: list[str], column: str, **params: Any) -> tuple[int, list[dict]]:
-            """The number of rows with a value that the server sent, and the result."""
+        def read(tags: list[str], column: str, **params: Any) -> tuple[list[dict], list[dict]]:
+            """The rows with a value that the server sent, and the result."""
             replies.records = []
             # With the status, a value that cannot be shown keeps its record
             result = c.read(tags, include=IncludeFields.STATUS, output=OutputFormat.JSON, **params)
             rows = [x for x in replies.records if isinstance(x, dict) and x.get(column) is not None]
-            return len(rows), result
+            return rows, result
 
         sent, result = read(names, "name->ip_input_value")
-        tags = {record["tag"] for record in result}
-        r.check(
-            "SNAPSHOT: every tag the server sends is in the result",
-            sent > 0 and len(tags) == sent and tags <= set(names),
-            f"{len(names)} tags read, {sent} sent, {len(tags)} in the result",
-        )
+        if sent:
+            keys = {tag_key(row.get("name")) for row in sent}
+            missing = keys - {tag_key(record["tag"]) for record in result}
+            r.check(
+                "SNAPSHOT: every tag with a value is in the result",
+                not missing,
+                f"{len(names)} tags read, {len(sent)} sent with a value, {len(missing)} missing",
+            )
+        else:
+            r.skip("SNAPSHOT of long names", f"no current value of {len(names)} tags")
 
         unreadable = empty = 0
         for tag in names:
@@ -1939,7 +1943,7 @@ def check_long_names(ctx: Context, masker: Masker) -> None:
             r.skip("RAW and AVG of a long name", f"{len(names)} tags tried: {reason}")
             return
         r.info("tags tried", f"{unreadable} unreadable and {empty} empty before the one read")
-        r.check("RAW: the values are in the result", bool(result), f"{sent} rows sent")
+        r.check("RAW: the values are in the result", bool(result), f"{len(sent)} rows sent")
 
         try:
             sent, result = read([tag], "avg", read_type=ReaderType.AVG, interval=600, **span)
@@ -1950,7 +1954,7 @@ def check_long_names(ctx: Context, masker: Masker) -> None:
                 r.skip("AVG of a long name", "the server has no averages of the tag")
             return
         if sent:
-            r.check("AVG: the values are in the result", bool(result), f"{sent} rows sent")
+            r.check("AVG: the values are in the result", bool(result), f"{len(sent)} rows sent")
         else:
             r.skip("AVG of a long name", "the server sent no averages")
 

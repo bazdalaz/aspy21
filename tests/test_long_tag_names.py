@@ -347,6 +347,17 @@ class TestNamesTooLong:
         ]
         assert "longer than 256 characters" in caplog.text
 
+    def test_search_by_description_warns_that_a_name_may_be_cut(self, server, caplog):
+        server.add(LONG, 1.5)
+        with new_client() as client:
+            client.search(description="about")
+            assert "are cut" not in caplog.text
+
+            server.add(self.TOO_LONG, 2.5)
+            assert client.search(description="about") == [LONG, self.LONGEST]
+
+        assert "1 tag name(s) found have 256 characters" in caplog.text
+
 
 HISTORY = {"start": RANGE["start"], "end": RANGE["end"], "datasource": "IP21"}
 
