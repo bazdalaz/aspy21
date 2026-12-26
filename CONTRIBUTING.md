@@ -312,6 +312,11 @@ The version comes from the git tag (setuptools-scm); there is no version to edit
    them to PyPI from the `pypi` environment. Pushing the tag publishes the release (after the
    tests pass); a version cannot be uploaded to PyPI twice
 
+The build tools (setuptools, setuptools-scm, wheel and what they depend on) are pinned with
+hashes in `requirements-build.txt`, used by the release workflow and by `just build`. Source
+builds by users keep the open ranges in `pyproject.toml`. Dependabot is expected to propose
+updates to the file; to update it by hand, run `just lock-build` and commit the result.
+
 ## Getting Help
 
 - Check our [documentation](README.md)

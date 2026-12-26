@@ -56,9 +56,13 @@ clean:
     rm -rf build/ dist/ *.egg-info/ .pytest_cache/ .ruff_cache/ .mypy_cache/ htmlcov/ .coverage
     find . -type d -name __pycache__ -exec rm -rf {} +
 
-# Build distribution packages
+# Build distribution packages with the build tools pinned in requirements-build.txt
 build: clean
-    uv build
+    uv build --build-constraints requirements-build.txt --require-hashes
+
+# Update the pinned build tools and their hashes to the newest releases
+lock-build:
+    uv pip compile --generate-hashes --universal --python-version 3.11 --upgrade requirements-build.in -o requirements-build.txt
 
 # Build and check distribution
 build-check: build

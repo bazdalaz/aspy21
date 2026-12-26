@@ -1,0 +1,6 @@
+# What the release build installs to run the build backend: the names in
+# [build-system].requires of pyproject.toml, which keeps the open ranges for source builds.
+# After a change here or there, run `just lock-build`.
+setuptools
+setuptools-scm
+wheel
