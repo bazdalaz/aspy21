@@ -11,6 +11,7 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from ..tag_descriptions import TagDescriptions
 from ..tag_types import TagType
 from .response_parser import StatusKey
 
@@ -546,7 +547,7 @@ class DataFrameFormatter(OutputFormatter):
                 out = pd.concat([out, added], axis=1)
                 out.attrs = attrs
             # Preserve metadata
-            out.attrs["tag_descriptions"] = tag_descriptions
+            out.attrs["tag_descriptions"] = TagDescriptions(tag_descriptions)
 
         # Reorder columns: tag -> description -> status (for each tag in order)
         if self.include_status or self.with_description:
