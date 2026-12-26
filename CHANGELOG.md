@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- When IP.21 cannot read the history of a tag (`Cannot read disk history`), the `AspenSqlError`
+  of a RAW, INT or aggregate read with several tags also says that one or more of them may have
+  unreadable history. If only some of the tags were being read again after a row limit, it names
+  them. The server does not say which tag it is. README shows how to read tags one by one and
+  collect the failures
+
 ### Fixed
 - Tags with names longer than 24 characters are read. IP.21 cuts the names in SQL replies to 24
   characters, so the rows matched no requested tag and `read()` returned nothing for them
