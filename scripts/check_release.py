@@ -2120,9 +2120,9 @@ def section_perf(ctx: Context) -> None:
 
 
 def run_existing(r: Report) -> None:
-    scripts = sorted(
-        p for p in (ROOT / "scripts").glob("check_*.py") if p.name != Path(__file__).name
-    )
+    # check_site.py checks the built website, not the server, and fails without site/
+    left_out = {Path(__file__).name, "check_site.py"}
+    scripts = sorted(p for p in (ROOT / "scripts").glob("check_*.py") if p.name not in left_out)
     smoke = ROOT / "scripts" / "smoke_test.py"
     if smoke.exists():
         scripts.insert(0, smoke)
@@ -2181,7 +2181,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--run-existing",
         action="store_true",
-        help="also run smoke_test.py and the other check_*.py scripts",
+        help="also run smoke_test.py and the other check_*.py scripts that use the server",
     )
     parser.add_argument(
         "--hours", type=float, default=1.0, help="time range of the reads (default 1)"
