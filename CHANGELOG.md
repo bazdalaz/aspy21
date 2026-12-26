@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Tags with names longer than 24 characters are read. IP.21 cuts the names in SQL replies to 24
+  characters, so the rows matched no requested tag and `read()` returned nothing for them
+- A tag whose name is the first 24 characters of a longer name in the same read got the values
+  of the longer one
+- `search()` by description returns whole names instead of their first 24 characters, and a
+  search by name finds the descriptions of tags with longer names
+- A tag name longer than 256 characters, the width the names are read with, raises `ValueError`
+  in `read()` and in a search by name with `start`. Without `start`, that search returns the tag
+  with an empty description and logs a warning. A search by description cuts such a name to 256
+  characters, and logs a warning when it finds a name of that length
+
 ## [0.5.0] - 2026-12-26
 
 ### Changed

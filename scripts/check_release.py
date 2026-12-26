@@ -2,16 +2,16 @@
 
 Runs the client through every public feature: construction and settings, every reader
 type, time zones, row limits and re-reads, search, the cache, errors and retries, value
-types by tag definition, and a timed large read. Prints one line per check, grouped by
-section, then a summary; exits with 1 if any check failed.
+types by tag definition, long tag names, and a timed large read. Prints one line per check,
+grouped by section, then a summary; exits with 1 if any check failed.
 
 Features that some versions of the library lack are detected from the installed code and
 their checks are skipped with a reason, so the same script runs on any branch.
 
 Only queries and Browse requests are sent. The password, the username:password pair and its
 Basic-auth encoding are replaced with *** in every printed line, and only the server host is
-shown, so the output can be shared. The other sections print tag names and values; "types"
-reads tags found by a search and prints them as T1, T2, ..., without any value.
+shown, so the output can be shared. "types" and "longnames" read tags found by a search and
+print no value, and no name except as T1, T2, ...; the other sections print names and values.
 
 Reads connection settings from .env in the project root (see .env.example): ASPEN_BASE_URL,
 ASPEN_USERNAME, ASPEN_PASSWORD, ASPEN_DATASOURCE, ASPEN_TEST_TAGS, and optionally
@@ -89,6 +89,7 @@ SECTIONS = (
     "cache",
     "errors",
     "types",
+    "longnames",
     "perf",
 )
 SLOW_SECTIONS = ("perf",)
@@ -245,6 +246,7 @@ def detect_features() -> dict[str, bool]:
         "wall-clock aggregate periods": hasattr(query_builder, "wall_clock_period"),
         "empty-body handling": hasattr(errors, "sql_response_json"),
         "value types by definition": hasattr(query_builder, "SqlDefinitionQueryBuilder"),
+        "names over 24 characters": hasattr(query_builder, "name_column"),
     }
 
 
@@ -255,6 +257,7 @@ ROUNDS = "re-reads in rounds"
 WALL_CLOCK = "wall-clock aggregate periods"
 EMPTY_BODY = "empty-body handling"
 TYPES = "value types by definition"
+LONG_NAMES = "names over 24 characters"
 
 
 class RequestLog:
@@ -1668,20 +1671,24 @@ class ReplyLog:
             self.records += payload if isinstance(payload, list) else []
 
 
-def section_types(ctx: Context) -> None:
-    """Checks on tags found by a search: nothing printed may name them or show a value."""
+def run_masked(ctx: Context, name: str, check: Callable[[Context, Masker], None]) -> None:
+    """Run checks on tags found by a search: nothing printed may name them or show a value."""
     r, s = ctx.r, ctx.s
-    if not ctx.features[TYPES]:
-        r.skip("value types", f"no {TYPES} in this build")
-        return
     masker = Masker(connection_secrets(s.base_url, s.datasource, s.username, s.password))
     masker.add(s.tags)
     try:
         # The library's own log messages name tags: captured, not printed
         with LogCapture():
-            check_types(ctx, masker)
+            check(ctx, masker)
     except Exception as e:
-        r.check("types stopped", False, f"{type(e).__name__}: {masker.error(str(e))}")
+        r.check(f"{name} stopped", False, f"{type(e).__name__}: {masker.error(str(e))}")
+
+
+def section_types(ctx: Context) -> None:
+    if not ctx.features[TYPES]:
+        ctx.r.skip("value types", f"no {TYPES} in this build")
+        return
+    run_masked(ctx, "types", check_types)
 
 
 def check_types(ctx: Context, masker: Masker) -> None:
@@ -1844,7 +1851,115 @@ def check_read_types(
         r.check(f"{label}: no analog value is a run of > or <", not shown, f"{shown} tags")
 
 
-# --- 9. Performance ----------------------------------------------------------------------
+# --- 9. Long tag names -------------------------------------------------------------------
+
+LONG_NAME_TAGS = 20  # tags tried, as the history of many cannot be read
+LONG_NAME_HOURS = 4.0  # shortest time range: the tags may have few values
+
+
+def section_longnames(ctx: Context) -> None:
+    if not ctx.features[LONG_NAMES]:
+        ctx.r.skip("long tag names", f"no {LONG_NAMES} in this build")
+        return
+    run_masked(ctx, "longnames", check_long_names)
+
+
+def works_without_width(ctx: Context, tag: str, read_type: ReaderType, span: dict) -> bool:
+    """Whether the server accepts the query of a failed read once the name has no width.
+
+    Tells a rejected width, an error of the library, from history that cannot be read.
+    """
+    aggregate = read_type in AGGREGATES
+    builder: Any = (
+        query_builder.SqlAggregatesQueryBuilder()
+        if aggregate
+        else query_builder.SqlHistoryQueryBuilder()
+    )
+    xml = builder.build([tag], datasource=ctx.s.datasource, read_type=read_type, **span)
+    try:
+        errors.sql_response_json(post_xml(ctx, re.sub(r"name width \d+", "name", xml)))
+    except AspenSqlError:
+        return False
+    return True
+
+
+def check_long_names(ctx: Context, masker: Masker) -> None:
+    """Read tags whose names IP.21 cuts in SQL replies; rows sent must reach the result."""
+    r = ctx.r
+    found = names_of(ctx.client.search("*", limit=TYPE_NAMES))
+    masker.add(found)
+    shortest = query_builder.DEFAULT_NAME_WIDTH  # type: ignore[attr-defined]
+    longest = query_builder.MAX_NAME_LENGTH  # type: ignore[attr-defined]
+    names = sendable(name for name in found if shortest < len(name) <= longest)
+    r.info("names longer than 24 characters", f"{len(names)} of {len(found)}")
+    if not names:
+        r.skip("reads of a long name", "Browse found none")
+        return
+    names = spread(names, LONG_NAME_TAGS)
+
+    end = pd.Timestamp(ctx.end)
+    start = end - pd.Timedelta(hours=max(ctx.args.hours, LONG_NAME_HOURS))
+    span = {"start": str(start), "end": str(end)}
+
+    with ctx.make_client(cache=False) as c:
+        replies = ReplyLog(c)
+        replies.keep = True
+
+        def read(tags: list[str], column: str, **params: Any) -> tuple[list[dict], list[dict]]:
+            """The rows with a value that the server sent, and the result."""
+            replies.records = []
+            # With the status, a value that cannot be shown keeps its record
+            result = c.read(tags, include=IncludeFields.STATUS, output=OutputFormat.JSON, **params)
+            rows = [x for x in replies.records if isinstance(x, dict) and x.get(column) is not None]
+            return rows, result
+
+        sent, result = read(names, "name->ip_input_value")
+        if sent:
+            keys = {tag_key(row.get("name")) for row in sent}
+            missing = keys - {tag_key(record["tag"]) for record in result}
+            r.check(
+                "SNAPSHOT: every tag with a value is in the result",
+                not missing,
+                f"{len(names)} tags read, {len(sent)} sent with a value, {len(missing)} missing",
+            )
+        else:
+            r.skip("SNAPSHOT of long names", f"no current value of {len(names)} tags")
+
+        unreadable = empty = 0
+        for tag in names:
+            try:
+                sent, result = read([tag], "value", read_type=ReaderType.RAW, limit=1000, **span)
+            except AspenSqlError:
+                if works_without_width(ctx, tag, ReaderType.RAW, span):
+                    r.check("RAW: the server accepts the width of the name", False)
+                    return
+                unreadable += 1
+                continue
+            if sent:
+                break
+            empty += 1
+        else:
+            reason = f"{unreadable} with unreadable history, {empty} without values"
+            r.skip("RAW and AVG of a long name", f"{len(names)} tags tried: {reason}")
+            return
+        r.info("tags tried", f"{unreadable} unreadable and {empty} empty before the one read")
+        r.check("RAW: the values are in the result", bool(result), f"{len(sent)} rows sent")
+
+        try:
+            sent, result = read([tag], "avg", read_type=ReaderType.AVG, interval=600, **span)
+        except AspenSqlError:
+            if works_without_width(ctx, tag, ReaderType.AVG, {**span, "interval": 600}):
+                r.check("AVG: the server accepts the width of the name", False)
+            else:
+                r.skip("AVG of a long name", "the server has no averages of the tag")
+            return
+        if sent:
+            r.check("AVG: the values are in the result", bool(result), f"{len(sent)} rows sent")
+        else:
+            r.skip("AVG of a long name", "the server sent no averages")
+
+
+# --- 10. Performance ---------------------------------------------------------------------
 
 
 @contextmanager
@@ -1954,6 +2069,7 @@ SECTION_FUNCTIONS: dict[str, tuple[str, Callable[[Context], None]]] = {
     "cache": ("Cache", section_cache),
     "errors": ("Errors and retries", section_errors),
     "types": ("Value types by definition", section_types),
+    "longnames": ("Tag names over 24 characters", section_longnames),
     "perf": ("Performance", section_perf),
 }
 

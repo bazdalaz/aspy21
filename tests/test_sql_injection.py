@@ -132,7 +132,8 @@ INPUTS = {
 @pytest.mark.parametrize("name", INPUTS.keys())
 def test_payload_stays_inside_one_literal(name, payload):
     build = INPUTS[name]
-    safe_skeleton, safe_literals = split_literals(build(SAFE))
+    # As long as the payload: names over 24 characters are selected with a width
+    safe_skeleton, safe_literals = split_literals(build(SAFE.ljust(len(payload), "X")))
     skeleton, literals = split_literals(build(payload))
 
     expected = payload

@@ -29,6 +29,7 @@ from .errors import (
 )
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import (
+    MAX_NAME_LENGTH,
     SqlDefinitionQueryBuilder,
     SqlDescriptionQueryBuilder,
     SqlSearchQueryBuilder,
@@ -271,6 +272,19 @@ def _unique_tags(tags: list[str]) -> list[str]:
     if len(unique) < len(tags):
         logger.debug(f"Repeated tags read once: {len(tags)} names, {len(unique)} tags")
     return unique
+
+
+def _reject_long_names(tags: list[str]) -> None:
+    """Raise ValueError for a name longer than the width that queries select names with.
+
+    Its rows would come back under a cut name, which matches no requested tag or a wrong one.
+    """
+    for tag in tags:
+        if len(tag) > MAX_NAME_LENGTH:
+            raise ValueError(
+                f"Tag names can have at most {MAX_NAME_LENGTH} characters, "
+                f"got {len(tag)}: {tag[:40]!r}..."
+            )
 
 
 def _reject_column_clash(tags: list[str], *, status: bool, description: bool) -> None:
@@ -1055,7 +1069,7 @@ class AspenClient:
 
         Raises:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
-                non-empty strings; if datasource is not set; if read_type,
+                non-empty strings of at most 256 characters; if datasource is not set; if read_type,
                 include or output is not a value of its enum (plain strings such as "RAW"
                 are accepted); if end is given without start, or start or end with
                 read_type=SNAPSHOT; if end is before start, or an aggregate read without
@@ -1127,6 +1141,7 @@ class AspenClient:
         if not tags:
             raise ValueError("At least one tag is required")
         tags = _unique_tags(tags)
+        _reject_long_names(tags)
 
         # Convert include enum to boolean flags for internal use
         include_status = include in (IncludeFields.STATUS, IncludeFields.ALL)
@@ -1442,6 +1457,7 @@ class AspenClient:
             results = []
             invalid_rows = []
             blank_descriptions = 0
+            full_width = 0
             for row in rows:
                 # fld is an array of {"i": index, "v": value}: name, then description
                 fields = row.get("fld") if isinstance(row, dict) else None
@@ -1466,6 +1482,7 @@ class AspenClient:
 
                 if not (name_matches(tag_name) and description_matches(tag_desc)):
                     continue
+                full_width += len(tag_name) >= MAX_NAME_LENGTH
 
                 if return_desc:
                     results.append({"name": tag_name, "description": tag_desc})
@@ -1478,6 +1495,13 @@ class AspenClient:
                 blank_descriptions,
                 example=invalid_rows[0] if invalid_rows else None,
             )
+
+            if full_width:
+                # A longer name comes back cut to this length; the reply does not tell which
+                logger.warning(
+                    f"{full_width} tag name(s) found have {MAX_NAME_LENGTH} characters, the most "
+                    "a search by description returns; longer names are cut"
+                )
 
             logger.info(f"Found {len(results)} matching tags via SQL")
             return results[:max_results]
@@ -1492,7 +1516,7 @@ class AspenClient:
         Browse entries carry no description, so search() fetches them through the SQL
         endpoint: one query per DESCRIPTION_CHUNK names. A tag the server does not return
         is missing from the result, and so is a tag whose name holds "]]>" (it cannot be
-        sent inside the query's CDATA section).
+        sent inside the query's CDATA section) or is longer than MAX_NAME_LENGTH.
 
         Args:
             names: Tag names
@@ -1512,6 +1536,14 @@ class AspenClient:
         if unsendable:
             logger.debug(f"Not querying descriptions of {len(unsendable)} tag(s) with ']]>'")
             names = [name for name in names if "]]>" not in name]
+        # The row of such a name would come back under a cut name, which can be another tag's
+        too_long = sum(len(name) > MAX_NAME_LENGTH for name in names)
+        if too_long:
+            logger.warning(
+                f"No descriptions for {too_long} tag(s) with names longer than "
+                f"{MAX_NAME_LENGTH} characters"
+            )
+            names = [name for name in names if len(name) <= MAX_NAME_LENGTH]
         builder = SqlDescriptionQueryBuilder()
         sql_url = f"{self.base_url}/SQL"
         invalid_rows: list[object] = []
@@ -1758,8 +1790,9 @@ class AspenClient:
                 if limit is not a whole number of at least 1; if end is given without start; in
                 hybrid mode, for the invalid read arguments listed in read(). Raised before
                 any request, except when a status or description column of a DataFrame
-                would have the name of another tag found: that is only known after the
-                search, and raised before the data is read
+                would have the name of another tag found, or a tag found by name (without
+                description) has a name longer than 256 characters: that is only known after
+                the search, and raised before the data is read
             AspenBrowseError: If the Browse endpoint (tag-only search) reports an error or
                 returns an unexpected response (a ValueError subclass)
             AspenSqlError: If IP.21 reports an error for a description search or the read,

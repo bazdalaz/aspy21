@@ -1,7 +1,15 @@
+import re
+
 import pytest
 import respx
 
 from aspy21.tag_types import TAG_TYPES, TagType, TagTypeStore
+
+
+def reply_name(name: str, query: str) -> str:
+    """The name as IP.21 returns it: cut to 24 characters unless the query sets a width."""
+    width = re.search(r"select (?:ts, )?name width (\d+)", query, re.IGNORECASE)
+    return name[: int(width[1]) if width else 24]
 
 
 @pytest.fixture
