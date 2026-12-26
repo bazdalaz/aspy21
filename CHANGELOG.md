@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
 ### Added
 - Documentation website: <https://bazdalaz.github.io/aspy21/>. The README is a short overview now
 
@@ -21,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the client dropped. These searches now ask for `limit` tags instead of at least 10,000, unless
   the tag pattern has no wildcards or `case_sensitive=True` needs them (see Fixed), and the extra
   rows no longer count towards that cap
+- A tag name longer than 256 characters, the width the names are read with, raises `ValueError`
+  in `read()` and in a search by name with `start`. Without `start`, that search returns the tag
+  with an empty description and logs a warning. A search by description cuts such a name to 256
+  characters, and logs a warning when it finds a name of that length
+- `df.attrs["tag_descriptions"]` is now a subclass of `dict`: code that accepts only the exact
+  type, such as `yaml.safe_dump`, needs `dict(df.attrs["tag_descriptions"])`
 
 ### Fixed
 - `search(..., case_sensitive=True)` with a small `limit` or `max_tags` could return too few tags
@@ -32,14 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the longer one
 - `search()` by description returns whole names instead of their first 24 characters, and a
   search by name finds the descriptions of tags with longer names
-- A tag name longer than 256 characters, the width the names are read with, raises `ValueError`
-  in `read()` and in a search by name with `start`. Without `start`, that search returns the tag
-  with an empty description and logs a warning. A search by description cuts such a name to 256
-  characters, and logs a warning when it finds a name of that length
 - Taking columns from a DataFrame read with DESCRIPTION or ALL is fast again for thousands of
   tags. pandas copies `df.attrs` for every column, which took seconds in all with 3,000 tags.
-  `df.attrs["tag_descriptions"]` is now a subclass of `dict`: code that accepts only the exact
-  type, such as `yaml.safe_dump`, needs `dict(df.attrs["tag_descriptions"])`
 
 ## [0.5.0] - 2026-12-26
 
@@ -712,7 +714,8 @@ pip install aspy21
 
 This is the first stable release. The API is considered stable and follows semantic versioning. Breaking changes will only occur in major version updates (e.g., 1.0.0).
 
-[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/bazdalaz/aspy21/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/bazdalaz/aspy21/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/bazdalaz/aspy21/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/bazdalaz/aspy21/compare/v0.2.1...v0.3.0

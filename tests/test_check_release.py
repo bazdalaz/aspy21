@@ -6,6 +6,7 @@ an exception escaping main(), a leaked password or a missing summary are not.
 
 import importlib.util
 import logging
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
@@ -274,3 +275,19 @@ def test_1990_aggregate_read_is_skipped_without_an_aggregate_tag(
     check_release.main(["--env-file", str(env), "--section", "reads"])
     out = capsys.readouterr().out
     assert "SKIP" in out and "AVG over 1990" in out
+
+
+def test_run_existing_leaves_out_the_website_check(check_release, monkeypatch):
+    run = []
+
+    def fake_run(command, **kwargs):
+        run.append(Path(command[1]).name)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(check_release.subprocess, "run", fake_run)
+
+    check_release.run_existing(check_release.Report([]))
+
+    others = {p.name for p in SCRIPT.parent.glob("check_*.py")}
+    others -= {"check_release.py", "check_site.py"}
+    assert sorted(run) == sorted(others | {"smoke_test.py"})
