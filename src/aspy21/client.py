@@ -3,45 +3,41 @@
 from __future__ import annotations
 
 import functools
-import hashlib
-import hmac
 import json
 import logging
-import math
-import numbers
 import os
-import secrets
-import threading
-import uuid
-import weakref
 from typing import TYPE_CHECKING, Literal, overload
 
 import httpx
 import pandas as pd
 
+from .arguments import (
+    _coerce_interval,
+    _coerce_limit,
+    _coerce_max_tags,
+    _reject_column_clash,
+    _reject_long_names,
+    _reject_str_tags,
+    _tag_list,
+    _unique_tags,
+)
+from .auth import (
+    _NO_AUTH,
+    _auth_identity,
+    _basic_identity,
+    _object_token,
+    _origin,
+    _split_url_credentials,
+)
 from .cache import AspenCache, CacheConfig
-from .errors import (
-    AspenBrowseError,
-    AspenError,
-    AspenSqlError,
-    is_no_data_result,
-    sql_response_json,
-)
+from .errors import AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
-from .query_builder import (
-    MAX_NAME_LENGTH,
-    SqlDefinitionQueryBuilder,
-    SqlDescriptionQueryBuilder,
-    SqlSearchQueryBuilder,
-    effective_pattern,
-    pattern_matcher,
-    wall_clock_period,
-)
+from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
 from .retry import RETRY_STATUS_CODES, send
+from .search import SEARCH_TAG_CAP, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
     check_timezone,
-    chunked,
     localize_server_index,
     server_now,
     tag_key,
@@ -67,79 +63,6 @@ _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
 _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG)
 
 
-def _whole_number(value: object) -> int | None:
-    """Return value as an int if it is a whole number, else None.
-
-    Integers (numpy integers included) and finite whole-number floats (numpy floats
-    included, e.g. 600.0 from timedelta.total_seconds()) are accepted; bools are not.
-    """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    if isinstance(value, numbers.Real):
-        number = float(value)
-        if math.isfinite(number) and number.is_integer():
-            return int(number)
-    return None
-
-
-def _coerce_interval(interval: object) -> int | None:
-    """Return interval as an int; raise ValueError unless it is None or a positive whole number."""
-    if interval is None:
-        return None
-    number = _whole_number(interval)
-    if number is None or number <= 0:
-        raise ValueError(f"interval must be a positive whole number (seconds), got {interval!r}")
-    return number
-
-
-# Most tags one search asks the server for: Browse's default maximum
-SEARCH_TAG_CAP = 10_000
-# Tag names per SQL query when fetching descriptions for tags found through Browse
-DESCRIPTION_CHUNK = 500
-
-
-def _exact_first(results: list, tag: str, *, case_sensitive: bool) -> list:
-    """Move results whose name equals tag to the front, keeping the order otherwise."""
-
-    def is_exact(result: object) -> bool:
-        name = result["name"] if isinstance(result, dict) else result
-        return name == tag if case_sensitive else tag_key(name) == tag_key(tag)
-
-    return sorted(results, key=lambda result: not is_exact(result))
-
-
-def _warn_unexpected(
-    kind: str, skipped: int, blank_descriptions: int, *, example: object = None
-) -> None:
-    """Log one warning for search results with a name or description that is not text."""
-    if skipped or blank_descriptions:
-        logger.warning(
-            f"Unexpected {kind}s: skipped {skipped} without a text name, "
-            f"read {blank_descriptions} non-text description(s) as empty"
-            + (f", e.g. {example}" if example is not None else "")
-        )
-
-
-def _coerce_max_tags(max_tags: object) -> int | None:
-    """Return max_tags as an int or None; raise ValueError unless None or a whole number >= 1."""
-    if max_tags is None:
-        return None
-    number = _whole_number(max_tags)
-    if number is None or number < 1:
-        raise ValueError(f"max_tags must be a whole number of at least 1, got {max_tags!r}")
-    return number
-
-
-def _coerce_limit(limit: object) -> int:
-    """Return limit as an int; raise ValueError unless it is a whole number of at least 1."""
-    number = _whole_number(limit)
-    if number is None or number < 1:
-        raise ValueError(f"limit must be a whole number of at least 1, got {limit!r}")
-    return number
-
-
 @functools.cache
 def _default_ssl_context() -> ssl.SSLContext:
     """Return the certificate-checking SSL context shared by all clients.
@@ -149,162 +72,6 @@ def _default_ssl_context() -> ssl.SSLContext:
     first client is created.
     """
     return httpx.create_ssl_context()
-
-
-# Sent by a call when the client has no auth: an explicit "no credentials", so auth
-# that another thread sets on a shared http_client during the call is not used
-_NO_AUTH = httpx.Auth()
-
-# Key for the credential digests in cache keys. Random per process: the cache lives in
-# memory, and a keyed digest stored in entry params cannot be cracked offline
-_CREDENTIALS_KEY = secrets.token_bytes(32)
-
-# One random token per Auth object or provided http_client, used in cache keys. Keyed by
-# id() and checked against a weak reference, so objects that compare equal still get
-# different tokens and a later object reusing a freed id does not inherit one
-_object_tokens: dict[int, tuple[weakref.ref[object], str]] = {}
-_object_tokens_lock = threading.Lock()
-
-
-def _forget_object_token(key: int, ref: weakref.ref[object]) -> None:
-    """Drop the token of a collected object (weakref callback, so no lock: see below)."""
-    # Called during garbage collection, possibly while this thread holds the lock;
-    # _object_token() checks the reference, so a stale entry is harmless anyway
-    entry = _object_tokens.get(key)
-    if entry is not None and entry[0] is ref:
-        _object_tokens.pop(key, None)
-
-
-def _object_token(obj: object) -> str:
-    """Return the cache identity token of an Auth object or http_client."""
-    key = id(obj)
-    with _object_tokens_lock:
-        entry = _object_tokens.get(key)
-        if entry is not None and entry[0]() is obj:
-            return entry[1]
-        token = f"object:{uuid.uuid4().hex}"
-        try:
-            ref = weakref.ref(obj, functools.partial(_forget_object_token, key))
-        except TypeError:
-            # Cannot be weakly referenced: entries are not shared with other clients
-            return token
-        _object_tokens[key] = (ref, token)
-        return token
-
-
-def _basic_identity(user: str, password: str) -> str:
-    """Return a keyed SHA-256 digest of basic auth credentials, never the password."""
-    data = json.dumps([str(user), str(password)]).encode()
-    return "basic:" + hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
-
-
-def _auth_identity(auth: Auth | tuple[str, str] | None) -> str | None:
-    """Return the cache identity of an auth argument: a digest or an object token."""
-    if auth is None:
-        return None
-    if isinstance(auth, tuple):
-        return _basic_identity(*auth)
-    return _object_token(auth)
-
-
-def _split_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
-    """Split credentials in base_url (http://user:pass@host/...) off the URL.
-
-    Returns the URL without them and the (user, password) tuple, or None if there are
-    none, so the password never reaches log messages or cache keys.
-    """
-    url = httpx.URL(base_url)
-    if not url.userinfo:
-        return base_url, None
-    stripped = str(url.copy_with(username=None, password=None))
-    return stripped, (url.username, url.password)
-
-
-def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
-    """Return the scheme, host and port of a URL, with the default port filled in."""
-    default_ports = {"http": 80, "https": 443}
-    return (url.scheme, url.host, url.port or default_ports.get(url.scheme))
-
-
-def _reject_str_tags(tags: object) -> None:
-    """Raise ValueError for a single string, which would be read as one tag per character."""
-    if isinstance(tags, str):
-        # ValueError, like the other argument checks, so callers catch one exception type
-        raise ValueError(  # noqa: TRY004
-            f"tags must be a list of tag names, not a string; use [{tags!r}] for one tag"
-        )
-
-
-def _tag_list(tags: object) -> list[str]:
-    """Return the tags argument of read() as a list of plain strings.
-
-    Any iterable of names is accepted (list, pandas Index, numpy array, generator) and is
-    iterated once.
-
-    Raises:
-        ValueError: If tags is a string or not iterable, or an item is not a non-empty string
-    """
-    _reject_str_tags(tags)
-    try:
-        items = list(tags)  # type: ignore[call-overload]
-    except TypeError as e:
-        kind = type(tags).__name__
-        raise ValueError(f"tags must be a list of tag names, got {kind}") from e
-    for item in items:
-        if not isinstance(item, str) or not item:
-            raise ValueError(f"tags must be non-empty strings, got {item!r}")
-    # str.__str__ turns subclasses such as numpy.str_ into str
-    return [str.__str__(item) for item in items]
-
-
-def _unique_tags(tags: list[str]) -> list[str]:
-    """Return tags without repeats, in order; names differing only in case are one tag.
-
-    The first spelling of a tag is kept.
-    """
-    seen: set[str] = set()
-    unique = []
-    for tag in tags:
-        key = tag_key(tag)
-        if key not in seen:
-            seen.add(key)
-            unique.append(tag)
-    if len(unique) < len(tags):
-        logger.debug(f"Repeated tags read once: {len(tags)} names, {len(unique)} tags")
-    return unique
-
-
-def _reject_long_names(tags: list[str]) -> None:
-    """Raise ValueError for a name longer than the width that queries select names with.
-
-    Its rows would come back under a cut name, which matches no requested tag or a wrong one.
-    """
-    for tag in tags:
-        if len(tag) > MAX_NAME_LENGTH:
-            raise ValueError(
-                f"Tag names can have at most {MAX_NAME_LENGTH} characters, "
-                f"got {len(tag)}: {tag[:40]!r}..."
-            )
-
-
-def _reject_column_clash(tags: list[str], *, status: bool, description: bool) -> None:
-    """Raise ValueError if a tag's status or description column is named like another tag.
-
-    Args:
-        tags: Requested tag names, as they will name the DataFrame columns
-        status: Whether the DataFrame has "<tag>_status" columns
-        description: Whether the DataFrame has "<tag>_description" columns
-    """
-    fields = [name for name, used in (("status", status), ("description", description)) if used]
-    requested = set(tags)
-    for tag in tags:
-        for field in fields:
-            column = f"{tag}_{field}"
-            if column in requested:
-                raise ValueError(
-                    f"The {field} column of tag {tag!r} would have the name of the requested "
-                    f"tag {column!r}; use output=JSON, or read the two tags in separate calls"
-                )
 
 
 def configure_logging(level: str | None = None) -> None:
@@ -1362,255 +1129,115 @@ class AspenClient:
         # A tag without a definition has just returned data, so a later look-up may find it
         return {**types, **found}, len(found) == len(asked)
 
-    def _search_by_sql(
+    def _search_server(self, auth: Auth) -> SearchServer:
+        """Return where search() sends a request now, with the auth of the call."""
+        return SearchServer(self._client, self.base_url, self.datasource, self.retries, auth)
+
+    def _check_search_args(
         self,
-        description: str,
-        tag_pattern: str = "*",
-        max_results: int = 10000,
-        return_desc: bool = True,
-        case_sensitive: bool = False,
-        auth: Auth | None = None,
-    ) -> list[dict[str, str]] | list[str]:
-        """Search for tags by description using SQL endpoint.
-
-        This is an internal method that uses the Aspen SQL endpoint to search
-        by tag description (ip_description field) and optionally by tag name.
-        The SQL WHERE clause filters with LIKE; the rows are then filtered
-        client-side with the exact pattern rule (see ``pattern_matcher()``).
-
-        Args:
-            description: Description pattern (* and ? wildcards; substring match
-                        when it has neither). Matched case-insensitively client-side.
-            tag_pattern: Tag name pattern, same rule. Use "*" for all tags.
-            max_results: Maximum number of results to return (default: 10000)
-            return_desc: Return dicts with name and description instead of names
-            case_sensitive: Match the tag name pattern case-sensitively
-            auth: Auth to send (see _call_auth); the client's current auth if None
+        *,
+        start: str | None,
+        end: str | None,
+        interval: float | None,
+        read_type: ReaderType,
+        limit: float,
+        max_tags: float | None,
+    ) -> tuple[int, int | None]:
+        """Check search arguments before the cache lookup and any request.
 
         Returns:
-            List of dictionaries with 'name' and 'description' keys
+            limit and max_tags as ints
 
         Raises:
-            ValueError: If datasource is not configured
-            AspenSqlError: If IP.21 reports an error, or the response is not JSON or does
-                not have the expected structure
+            ValueError: If datasource is not set or an argument is invalid (see search())
         """
         if not self.datasource:
-            message: str = "Datasource is required for SQL search. "
-            message += "Please set datasource when creating AspenClient: "
-            message += "AspenClient(base_url=..., datasource='your_datasource')"
-            raise ValueError(message)
-        if auth is None:
-            auth = self._call_auth()[0]
+            raise ValueError(
+                "Datasource is required for search. "
+                "Please set datasource when creating AspenClient: "
+                "AspenClient(base_url=..., datasource='your_datasource')"
+            )
 
-        # Build XML query for SQL endpoint
-        builder = SqlSearchQueryBuilder()
-        xml = builder.build(
-            datasource=self.datasource,
-            description=description,
-            tag_pattern=tag_pattern,
-            max_results=max_results,
+        limit = _coerce_limit(limit)
+        max_tags = _coerce_max_tags(max_tags)
+        if start is None:
+            if end is not None:
+                raise ValueError("end requires start; give start to read data for the tags")
+            if max_tags is not None:
+                raise ValueError(
+                    "max_tags applies to hybrid mode (with start); use limit to cap a search"
+                )
+        else:
+            # Hybrid mode: check the read arguments before searching. Only for checking:
+            # the read resolves them again (an omitted end becomes the time of the read,
+            # and an aggregate's period is worked out from that end, not this one)
+            self._resolve_read_args(
+                start=start, end=end, interval=interval, limit=limit, read_type=read_type
+            )
+        return limit, max_tags
+
+    def _list_tags(
+        self,
+        tag: str,
+        description: str | None,
+        *,
+        case_sensitive: bool,
+        limit: int,
+        with_descriptions: bool,
+        call_auth: tuple[Auth, str | None],
+    ) -> list[dict] | list[str]:
+        """search() without start: the tags found, from the cache if they are in it."""
+
+        # The key params are built once and used for the lookup and the store (see read())
+        def build_cache_key_params() -> dict:
+            return {
+                "tag": tag,
+                "description": description,
+                "need_descriptions": with_descriptions,
+                "case_sensitive": case_sensitive,
+                "limit": limit,
+                **self._client_cache_identity(call_auth),
+            }
+
+        cache_key_params: dict | None = None
+        if self._cache:
+            cache_key_params = build_cache_key_params()
+            cached_result = self._cache.get("search", **cache_key_params)
+            if cached_result is not None:
+                logger.debug("Cache hit for search")
+                return cached_result
+
+        found = find_tags(
+            self._search_server(call_auth[0]),
+            tag,
+            description,
+            limit=limit,
+            case_sensitive=case_sensitive,
         )
+        complete = True
+        if with_descriptions and not description:
+            # Browse returns no descriptions
+            found, complete = add_descriptions(self._search_server(call_auth[0]), found)
 
-        logger.debug(f"SQL query XML: {xml}")
+        result: list[dict] | list[str]
+        if with_descriptions:
+            result = [{"name": name, "description": text} for name, text in found]
+        else:
+            result = [name for name, _ in found]
 
-        sql_url = f"{self.base_url}/SQL"
-        logger.info(f"SQL request: POST {sql_url}")
-
-        try:
-            response = send(
-                self._client,
-                "POST",
-                sql_url,
-                retries=self.retries,
-                auth=auth,
-                content=xml,
-                headers={"Content-Type": "text/xml"},
-            )
-            logger.debug(f"Response status: {response.status_code}")
-
-            data = sql_response_json(response)
-            if data is None:
-                logger.warning("SQL search returned an empty response")
-                return []
-            logger.debug(f"SQL response type: {type(data).__name__}")
-            if is_no_data_result(data):
-                logger.info("SQL search returned 0 results")
-                return []
-
-            # Parse SQL response format
-            # Expected: {"data": [{"g": "...", "r": "D", "cols": [...], "rows": [{"fld": [...]}]}]}
-            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-                logger.debug(f"Full response: {data}")
-                raise AspenSqlError(
-                    f"Unexpected SQL search response: no 'data' list in {type(data).__name__}"
+        # Cache search results (metadata doesn't change often). Empty results are not
+        # cached: the tags may be created shortly
+        if self._cache and cache_key_params is not None and result:
+            if not complete:
+                logger.debug("Not caching search results: tag descriptions unavailable")
+            elif build_cache_key_params() != cache_key_params:
+                logger.debug(
+                    "Not caching search results: base_url or datasource changed during the search"
                 )
-
-            data_array = data["data"]
-            if not data_array:
-                logger.info("SQL search returned 0 results")
-                return []
-
-            # Get first result set
-            result_set = data_array[0]
-            if not isinstance(result_set, dict):
-                kind = type(result_set).__name__
-                raise AspenSqlError(f"Unexpected SQL search response: result set is {kind}")
-
-            # Get rows array
-            rows = result_set.get("rows") or []
-            if not rows:
-                logger.info("SQL search returned 0 results")
-                return []
-
-            logger.debug(f"Found {len(rows)} rows in SQL response")
-
-            name_matches = pattern_matcher(tag_pattern, case_sensitive=case_sensitive)
-            description_matches = pattern_matcher(description)
-            results = []
-            invalid_rows = []
-            blank_descriptions = 0
-            full_width = 0
-            for row in rows:
-                # fld is an array of {"i": index, "v": value}: name, then description
-                fields = row.get("fld") if isinstance(row, dict) else None
-                if (
-                    not isinstance(fields, list)
-                    or len(fields) < 2
-                    or not all(isinstance(field, dict) for field in fields[:2])
-                ):
-                    invalid_rows.append(row)
-                    continue
-
-                tag_name = fields[0].get("v")
-                if not isinstance(tag_name, str):
-                    invalid_rows.append(row)
-                    continue
-                tag_desc = fields[1].get("v")
-                if tag_desc is None:
-                    tag_desc = ""
-                elif not isinstance(tag_desc, str):
-                    blank_descriptions += 1
-                    tag_desc = ""
-
-                if not (name_matches(tag_name) and description_matches(tag_desc)):
-                    continue
-                full_width += len(tag_name) >= MAX_NAME_LENGTH
-
-                if return_desc:
-                    results.append({"name": tag_name, "description": tag_desc})
-                else:
-                    results.append(tag_name)
-
-            _warn_unexpected(
-                "search row",
-                len(invalid_rows),
-                blank_descriptions,
-                example=invalid_rows[0] if invalid_rows else None,
-            )
-
-            if full_width:
-                # A longer name comes back cut to this length; the reply does not tell which
-                logger.warning(
-                    f"{full_width} tag name(s) found have {MAX_NAME_LENGTH} characters, the most "
-                    "a search by description returns; longer names are cut"
-                )
-
-            logger.info(f"Found {len(results)} matching tags via SQL")
-            return results[:max_results]
-
-        except Exception as e:
-            logger.debug(f"SQL search failed: {type(e).__name__}: {e}")
-            raise
-
-    def _fetch_descriptions(self, names: list[str], auth: Auth) -> dict[str, str]:
-        """Return the descriptions (ip_description) of tags, keyed by ``tag_key(name)``.
-
-        Browse entries carry no description, so search() fetches them through the SQL
-        endpoint: one query per DESCRIPTION_CHUNK names. A tag the server does not return
-        is missing from the result, and so is a tag whose name holds "]]>" (it cannot be
-        sent inside the query's CDATA section) or is longer than MAX_NAME_LENGTH.
-
-        Args:
-            names: Tag names
-            auth: Auth to send (see _call_auth)
-
-        Returns:
-            Descriptions by tag key; a non-text description is read as ""
-
-        Raises:
-            AspenSqlError: If IP.21 reports an error, or the response is not JSON or does
-                not have the expected structure
-            httpx.HTTPStatusError: If the server answers with an HTTP error status
-        """
-        descriptions: dict[str, str] = {}
-        # A name holding the CDATA terminator cannot be sent in the query; it gets ""
-        unsendable = [name for name in names if "]]>" in name]
-        if unsendable:
-            logger.debug(f"Not querying descriptions of {len(unsendable)} tag(s) with ']]>'")
-            names = [name for name in names if "]]>" not in name]
-        # The row of such a name would come back under a cut name, which can be another tag's
-        too_long = sum(len(name) > MAX_NAME_LENGTH for name in names)
-        if too_long:
-            logger.warning(
-                f"No descriptions for {too_long} tag(s) with names longer than "
-                f"{MAX_NAME_LENGTH} characters"
-            )
-            names = [name for name in names if len(name) <= MAX_NAME_LENGTH]
-        builder = SqlDescriptionQueryBuilder()
-        sql_url = f"{self.base_url}/SQL"
-        invalid_rows: list[object] = []
-        blank_descriptions = 0
-        for chunk in chunked(names, DESCRIPTION_CHUNK):
-            xml = builder.build(tags=chunk, datasource=self.datasource)
-            logger.info(f"SQL request: POST {sql_url} (descriptions of {len(chunk)} tags)")
-            logger.debug(f"SQL query XML: {xml}")
-            response = send(
-                self._client,
-                "POST",
-                sql_url,
-                retries=self.retries,
-                auth=auth,
-                content=xml,
-                headers={"Content-Type": "text/xml"},
-            )
-            data = sql_response_json(response)
-            if data is None or is_no_data_result(data):
-                logger.info("Description query returned no rows")
-                continue
-            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-                raise AspenSqlError(
-                    f"Unexpected description response: no 'data' list in {type(data).__name__}"
-                )
-            if not data["data"]:
-                continue
-            result_set = data["data"][0]
-            if not isinstance(result_set, dict):
-                kind = type(result_set).__name__
-                raise AspenSqlError(f"Unexpected description response: result set is {kind}")
-            for row in result_set.get("rows") or []:
-                # fld is an array of {"i": index, "v": value}: name, then description
-                fields = row.get("fld") if isinstance(row, dict) else None
-                if (
-                    not isinstance(fields, list)
-                    or len(fields) < 2
-                    or not all(isinstance(field, dict) for field in fields[:2])
-                    or not isinstance(fields[0].get("v"), str)
-                ):
-                    invalid_rows.append(row)
-                    continue
-                desc = fields[1].get("v")
-                if desc is not None and not isinstance(desc, str):
-                    blank_descriptions += 1
-                    desc = None
-                descriptions[tag_key(fields[0]["v"])] = desc or ""
-        _warn_unexpected(
-            "description row",
-            len(invalid_rows),
-            blank_descriptions,
-            example=invalid_rows[0] if invalid_rows else None,
-        )
-        return descriptions
+            else:
+                self._cache.set("search", result, **cache_key_params)
+                logger.debug("Cached search results")
+        return result
 
     @overload
     def search(
@@ -1844,39 +1471,19 @@ class AspenClient:
             ... )
             >>> # Returns: DataFrame with time index and TEMP_* columns
         """
-        import urllib.parse
-
         # Plain strings such as "DESCRIPTION" are accepted; unknown values raise ValueError
         read_type = ReaderType(read_type)
         include = IncludeFields(include)
         output = OutputFormat(output)
 
-        if not self.datasource:
-            raise ValueError(
-                "Datasource is required for search. "
-                "Please set datasource when creating AspenClient: "
-                "AspenClient(base_url=..., datasource='your_datasource')"
-            )
-
-        limit = _coerce_limit(limit)
-        max_tags = _coerce_max_tags(max_tags)
-        if start is None:
-            if end is not None:
-                raise ValueError("end requires start; give start to read data for the tags")
-            if max_tags is not None:
-                raise ValueError(
-                    "max_tags applies to hybrid mode (with start); use limit to cap a search"
-                )
-        else:
-            # Hybrid mode: check the read arguments before searching. Only for checking:
-            # the read resolves them again (an omitted end becomes the time of the read,
-            # and an aggregate's period is worked out from that end, not this one)
-            self._resolve_read_args(
-                start=start, end=end, interval=interval, limit=limit, read_type=read_type
-            )
-
-        # Determine if we need descriptions for search results
-        need_descriptions = include in (IncludeFields.DESCRIPTION, IncludeFields.ALL)
+        limit, max_tags = self._check_search_args(
+            start=start,
+            end=end,
+            interval=interval,
+            read_type=read_type,
+            limit=limit,
+            max_tags=max_tags,
+        )
 
         logger.info(
             f"Searching tags: pattern={tag}, description={description}, "
@@ -1886,216 +1493,35 @@ class AspenClient:
         # The auth is read once for the search requests and the cache key (see read())
         call_auth = self._call_auth()
 
-        # Try cache for search-only mode (hybrid mode caching is handled by read()). The
-        # key params are built once and used for the lookup and the store (see read())
-        def build_cache_key_params() -> dict:
-            return {
-                "tag": tag,
-                "description": description,
-                "need_descriptions": need_descriptions,
-                "case_sensitive": case_sensitive,
-                "limit": limit,
-                **self._client_cache_identity(call_auth),
-            }
-
-        cache_key_params: dict | None = None
-        if self._cache and start is None:
-            cache_key_params = build_cache_key_params()
-            cached_result = self._cache.get("search", **cache_key_params)
-            if cached_result is not None:
-                logger.debug("Cache hit for search")
-                return cached_result
-
-        # In hybrid mode limit is rows per tag; max_tags caps the tags read
-        tag_limit = limit if start is None else (max_tags or SEARCH_TAG_CAP)
-        # A pattern without wildcards is a substring search: ask for the full cap so an
-        # exact match is not cut off by other matches, put exact matches first, then cut
-        substring = "*" not in tag and "?" not in tag
-        # When the server matches a superset of the pattern, the client filter can drop
-        # rows the server counted, so ask for the full cap and cut on the client: a ? sent
-        # to Browse as *, and letters compared with case_sensitive, because Browse ignores
-        # case and LIKE may. Otherwise SQL LIKE gets the exact pattern
-        wide = max(SEARCH_TAG_CAP, tag_limit)
-        drops_case = case_sensitive and any(c.lower() != c.upper() for c in tag)
-        sql_limit = wide if substring or drops_case else tag_limit
-        browse_limit = wide if substring or drops_case or "?" in tag else tag_limit
-
-        # Step 1: Search for tags
-        # If description is provided, use SQL endpoint for efficient server-side search
-        if description:
-            search_results = self._search_by_sql(
-                description=description,
-                tag_pattern=tag,
-                max_results=sql_limit,
-                return_desc=need_descriptions,
-                case_sensitive=case_sensitive,
-                auth=call_auth[0],
-            )
-        else:
-            # Use Browse endpoint for tag name search
-            from typing import Any
-
-            results: list[Any] = []
-
-            # Build query parameters
-            params = {
-                "dataSource": self.datasource,
-                # Browse matches neither substrings nor ?: send the pattern wrapped in
-                # *...* when it has no wildcards, with ? widened to *. The server then
-                # returns a superset, and the client filter below keeps the result exact
-                "tag": effective_pattern(tag).replace("?", "*"),
-                "max": browse_limit,
-                "getTrendable": 0,
-            }
-
-            # Construct Browse endpoint URL with manually encoded query string
-            encoded_params = urllib.parse.urlencode(params, safe="*", quote_via=urllib.parse.quote)
-            browse_url = f"{self.base_url}/Browse?{encoded_params}"
-
-            logger.info(f"Browse request: GET {browse_url}")
-            logger.debug(f"Query params: {params}")
-
-            try:
-                response = send(
-                    self._client,
-                    "GET",
-                    browse_url,
-                    retries=self.retries,
-                    auth=call_auth[0],
-                )
-                logger.debug(f"Response status: {response.status_code}")
-
-                try:
-                    data = response.json()
-                except ValueError as e:
-                    message = f"Browse response is not JSON: {response.text[:200]!r}"
-                    raise AspenBrowseError(message) from e
-
-                # Check for API error response
-                if isinstance(data, dict) and isinstance(data.get("data"), dict):
-                    data_obj = data["data"]
-
-                    # Check for error in result
-                    if "result" in data_obj:
-                        result = data_obj["result"]
-                        if isinstance(result, dict) and result.get("er", 0) != 0:
-                            error_msg = result.get("es", "Unknown error")
-                            raise AspenBrowseError(f"Browse API error: {error_msg}")
-
-                    # Check if tags key exists
-                    if "tags" not in data_obj:
-                        logger.warning("No 'tags' key in response - search returned no results")
-                        tags_data = []
-                    else:
-                        tags_data = data_obj["tags"]
-                        if not isinstance(tags_data, list):
-                            raise AspenBrowseError(
-                                f"Unexpected Browse response: 'tags' is {type(tags_data).__name__}"
-                            )
-                else:
-                    # Not an empty result: reporting "no tags" would hide a broken response
-                    raise AspenBrowseError(f"Unexpected Browse response: {str(data)[:200]}")
-
-                name_matches = pattern_matcher(tag, case_sensitive=case_sensitive)
-                invalid = 0
-                blank_descriptions = 0
-                for tag_entry in tags_data:
-                    if not isinstance(tag_entry, dict):
-                        raise AspenBrowseError(
-                            f"Unexpected Browse response: tag entry is {type(tag_entry).__name__}"
-                        )
-                    tag_name = tag_entry.get("t")
-                    if not isinstance(tag_name, str):
-                        invalid += 1
-                        continue
-                    # "m" is the map type, not a description. Browse sends no
-                    # description ("n" is read in case a server does); the rest are
-                    # fetched through SQL below
-                    tag_desc = tag_entry.get("n")
-                    if tag_desc is None:
-                        tag_desc = ""
-                    elif not isinstance(tag_desc, str):
-                        blank_descriptions += 1
-                        tag_desc = ""
-
-                    if not name_matches(tag_name):
-                        continue
-
-                    if need_descriptions:
-                        results.append({"name": tag_name, "description": tag_desc})
-                    else:
-                        results.append(tag_name)
-
-                _warn_unexpected("Browse tag", invalid, blank_descriptions)
-                logger.info(f"Found {len(results)} matching tags")
-                search_results = results
-
-            except Exception as e:
-                logger.debug(f"Browse search failed: {type(e).__name__}: {e}")
-                raise
-
-        if substring:
-            search_results = _exact_first(search_results, tag, case_sensitive=case_sensitive)
-        search_results = search_results[:tag_limit]
-
-        # Browse returns no descriptions: fetch them for the returned tags. Not in hybrid
-        # mode, where only the names are used and read() fetches the descriptions. The
-        # search itself worked, so a failed description query (no SQL rights, an HTTP
-        # error status, an IP.21 error) leaves the descriptions empty and is not cached;
-        # connection errors still propagate
-        descriptions_failed = False
-        if not description and need_descriptions and start is None:
-            entries: list[dict[str, str]] = search_results  # type: ignore[assignment]
-            missing = [entry["name"] for entry in entries if not entry["description"]]
-            if missing:
-                try:
-                    found = self._fetch_descriptions(missing, call_auth[0])
-                except (AspenError, httpx.HTTPStatusError) as e:
-                    logger.warning(f"Tag descriptions unavailable: {type(e).__name__}: {e}")
-                    found = {}
-                    descriptions_failed = True
-                for entry in entries:
-                    if not entry["description"]:
-                        entry["description"] = found.get(tag_key(entry["name"]), "")
-
-        # Step 2: If no start time, return search results (search-only mode)
         if start is None:
-            # Cache search results (metadata doesn't change often). Empty results are not
-            # cached: the tags may be created shortly
-            if self._cache and cache_key_params is not None and search_results:
-                if descriptions_failed:
-                    logger.debug("Not caching search results: tag descriptions unavailable")
-                elif build_cache_key_params() != cache_key_params:
-                    logger.debug(
-                        "Not caching search results: base_url or datasource changed "
-                        "during the search"
-                    )
-                else:
-                    self._cache.set("search", search_results, **cache_key_params)
-                    logger.debug("Cached search results")
+            return self._list_tags(
+                tag,
+                description,
+                case_sensitive=case_sensitive,
+                limit=limit,
+                with_descriptions=include in (IncludeFields.DESCRIPTION, IncludeFields.ALL),
+                call_auth=call_auth,
+            )
 
-            return search_results
-
-        # Step 3: Hybrid mode - extract tag names and read data
-        if not search_results:
+        # Hybrid mode: limit is rows per tag; max_tags caps the tags read. read() caches
+        # the data and gets the descriptions
+        found = find_tags(
+            self._search_server(call_auth[0]),
+            tag,
+            description,
+            limit=max_tags or SEARCH_TAG_CAP,
+            case_sensitive=case_sensitive,
+        )
+        if not found:
             logger.info("No tags found, returning empty result")
-            # Return appropriate empty structure based on output format
-            if output == OutputFormat.DATAFRAME:
-                return pd.DataFrame()
-            return []
+            return pd.DataFrame() if output == OutputFormat.DATAFRAME else []
 
-        # Extract tag names from search results
-        if isinstance(search_results[0], dict):
-            tag_names = [t["name"] for t in search_results]  # type: ignore[index]
-        else:
-            tag_names = search_results  # type: ignore[assignment]
-
-        logger.info(f"Reading data for {len(tag_names)} tags")
+        logger.info(f"Reading data for {len(found)} tags")
 
         # Read the found tags with the same auth as the search, so the rows come from
         # the user whose search found the tags
         return self._read_impl(
-            tags=tag_names,
+            tags=[name for name, _ in found],
             start=start,
             end=end,
             interval=interval,
