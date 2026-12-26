@@ -26,6 +26,9 @@ MARKDOWN = [
         "examples/README.md",
     )
 ]
+# Every page of the website, so that a new one is checked as well
+WEBSITE = sorted((ROOT / "website").rglob("*.md"))
+MARKDOWN += WEBSITE
 ENUMS = (aspy21.IncludeFields, aspy21.OutputFormat, aspy21.ReaderType)
 
 
@@ -96,8 +99,18 @@ def check_example(code: str, where: str) -> None:
 
 def test_markdown_files_have_examples():
     names = [name.split(":")[0] for name, _ in markdown_blocks()]
-    assert names.count("README.md") > 20
+    assert names.count("README.md") >= 4
+    assert "website/index.md" in names
+    assert sum(name.startswith("website/") for name in names) > 30
     assert "examples/README.md" in names
+
+
+def test_readme_has_only_absolute_links():
+    """The README is also the page on PyPI, where relative links are broken."""
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    targets = re.findall(r"\]\(([^)]*)\)", text)
+    assert targets
+    assert [target for target in targets if not target.startswith("https://")] == []
 
 
 @pytest.mark.parametrize(

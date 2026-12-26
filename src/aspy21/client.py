@@ -395,12 +395,14 @@ class AspenClient:
                         timeout, verify_ssl and auth are not applied (a warning is
                         logged if they are passed); configure them on the httpx.Client.
             cache: Cache configuration:
+
                   - None: No caching (default)
                   - True: Enable caching with default config
                   - CacheConfig: Enable caching with custom config
                   - AspenCache: Use existing cache instance
             server_timezone: Time zone of the IP.21 server, e.g. "Europe/Berlin".
                 IP.21 reads and returns timestamps in the server's local time.
+
                 - None: Return naive server-local timestamps (default). Timezone-aware
                   start/end values are converted to this machine's local zone.
                 - Zone name or tzinfo: Return timestamps in that zone, and convert
@@ -426,31 +428,34 @@ class AspenClient:
             ValueError: If retries is negative or server_timezone is not a known zone
             TypeError: If cache is not None, a bool, a CacheConfig or an AspenCache
 
-        Example:
+        Examples:
             Using context manager with authentication:
-                >>> with AspenClient(
-                ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
-                ...     auth=("user", "pass"),
-                ...     datasource="IP21",
-                ... ) as client:
-                ...     data = client.read(
-                ...         ["TAG1"], start="2025-01-01 00:00:00", end="2025-01-02 00:00:00"
-                ...     )
+
+            >>> with AspenClient(
+            ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+            ...     auth=("user", "pass"),
+            ...     datasource="IP21",
+            ... ) as client:
+            ...     data = client.read(
+            ...         ["TAG1"], start="2025-01-01 00:00:00", end="2025-01-02 00:00:00"
+            ...     )
 
             Searching for tags:
-                >>> with AspenClient(
-                ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
-                ...     datasource="IP21",
-                ... ) as client:
-                ...     tags = client.search("TEMP*")
+
+            >>> with AspenClient(
+            ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+            ...     datasource="IP21",
+            ... ) as client:
+            ...     tags = client.search("TEMP*")
 
             With custom HTTP client (timeout, verify_ssl and auth are set on it):
-                >>> http = httpx.Client(timeout=60.0, verify=False, auth=("user", "pass"))
-                >>> aspen = AspenClient(
-                ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
-                ...     datasource="IP21",
-                ...     http_client=http,
-                ... )
+
+            >>> http = httpx.Client(timeout=60.0, verify=False, auth=("user", "pass"))
+            >>> aspen = AspenClient(
+            ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+            ...     datasource="IP21",
+            ...     http_client=http,
+            ... )
         """
         base_url, url_credentials = _split_url_credentials(base_url)
         # Sent by a provided http_client that has no auth of its own, as httpx would
@@ -993,12 +998,14 @@ class AspenClient:
                 its period. Whole seconds, above 0; a float must be a whole number (600.0).
                 Leave it unset for RAW and SNAPSHOT reads.
             read_type: Type of data retrieval (default: INT)
+
                 - RAW: Values as stored in the historian
                 - INT: Interpolated values
                 - SNAPSHOT: Current values (also used when start and end are omitted);
                   takes no start or end
                 - AVG, MIN, MAX, RNG: Aggregates (average, minimum, maximum, max - min)
             include: Field inclusion options (default: NONE)
+
                 - NONE: Include only timestamp and value
                 - STATUS: Include status field. AVG, MIN, MAX and RNG values have none: a
                   warning is logged and no status is added
@@ -1010,6 +1017,7 @@ class AspenClient:
                 again together in further queries. At least 1; a float must be a whole
                 number (100.0).
             output: Output format (default: JSON)
+
                 - JSON: Return as list of dictionaries
                 - DATAFRAME: Return as pandas DataFrame
 
@@ -1051,8 +1059,8 @@ class AspenClient:
 
             If output=DATAFRAME: pandas DataFrame indexed by time ("time"), sorted, with one
                 column per tag that returned data. Tags without a value at a timestamp are
-                NaN there. With include=STATUS or ALL, a "<tag>_status" column follows each
-                tag; with DESCRIPTION or ALL, a "<tag>_description" column. When a tag has
+                NaN there. With include=STATUS or ALL, a ``<tag>_status`` column follows each
+                tag; with DESCRIPTION or ALL, a ``<tag>_description`` column. When a tag has
                 several values at one timestamp (RAW reads), each gets its own row, so the
                 index can repeat. With DESCRIPTION or ALL, df.attrs["tag_descriptions"]
                 maps tag names to descriptions; it is a subclass of dict, so pass
@@ -1060,14 +1068,17 @@ class AspenClient:
                 yaml.safe_dump. If one of these added columns would have
                 the name of another requested tag (tags "PUMP" and "PUMP_status" with
                 STATUS), ValueError is raised: use JSON, or read the tags separately.
+
             If output=JSON: List of dictionaries, one per value, sorted by time:
-                - timestamp: ISO format timestamp string
-                - tag: Tag name
-                - value: Tag value: float for analog tags (int when the server sends
-                  an integer), stripped str for text and discrete tags, None for a missing value
-                  kept for its status (include=STATUS or ALL)
-                - description: Tag description (when include=DESCRIPTION or ALL)
-                - status: Status code (when include=STATUS or ALL)
+
+            - timestamp: ISO format timestamp string
+            - tag: Tag name
+            - value: Tag value: float for analog tags (int when the server sends
+              an integer), stripped str for text and discrete tags, None for a missing value
+              kept for its status (include=STATUS or ALL)
+            - description: Tag description (when include=DESCRIPTION or ALL)
+            - status: Status code (when include=STATUS or ALL)
+
             An empty DataFrame or list when no tag returned data.
 
         Raises:
@@ -1085,7 +1096,7 @@ class AspenClient:
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
 
-        Example:
+        Examples:
             >>> # JSON output (default)
             >>> data = client.read(
             ...     ["TEMP_201"],
@@ -1713,12 +1724,13 @@ class AspenClient:
            Searches for tags, then reads their data for the specified time range.
 
         Pattern rule (tag and description):
-        - '*' matches any number of characters
-        - '?' matches exactly one character
-        - Every other character is literal, including '%' and '_'
-        - A pattern without '*' or '?' matches as a substring ("FIC_101" finds
-          "XFIC_101.PV"); a pattern with wildcards is used as written ("pump*"
-          means starts with "pump", "*pump" ends with it)
+
+        - ``*`` matches any number of characters
+        - ``?`` matches exactly one character
+        - Every other character is literal, including ``%`` and ``_``
+        - A pattern without ``*`` or ``?`` matches as a substring ("FIC_101" finds
+          "XFIC_101.PV"); a pattern with wildcards is used as written (``"pump*"``
+          means starts with "pump", ``"*pump"`` ends with it)
 
         When description parameter is provided, uses the SQL endpoint, filtering
         both tag name and description server-side. Otherwise uses the Browse
@@ -1743,8 +1755,8 @@ class AspenClient:
         max_tags=1 (the exact match comes first).
 
         Args:
-            tag: Tag name pattern with wildcards (e.g., "TEMP*", "?AI_10?", "*" for all tags).
-                 Defaults to "*" (all tags).
+            tag: Tag name pattern with wildcards (e.g., ``"TEMP*"``, ``"?AI_10?"``).
+                 Defaults to ``"*"`` (all tags).
             description: Description pattern to filter by (pattern rule above; a
                          substring match by default). Compared case-insensitively by the
                          client; whether the server's LIKE ignores case is not guaranteed.
@@ -1773,15 +1785,20 @@ class AspenClient:
                     logged and the result is not cached). In hybrid mode, the fields
                     added to the data (see read()).
             output: Output format in hybrid mode (default: JSON).
+
                    - JSON: Return as list of dictionaries
                    - DATAFRAME: Return as pandas DataFrame
 
         Returns:
+            The result depends on the mode.
+
             **Search-only mode (no start):**
+
             - If include=NONE or STATUS: List of tag name strings
             - If include=DESCRIPTION or ALL: List of dicts with 'name' and 'description'
 
             **Hybrid mode (with start):**
+
             - If output=JSON: List of dictionaries with timestamp, tag, value, and optional fields
             - If output=DATAFRAME: pandas DataFrame with time index and tag columns
             - An empty list or DataFrame when no tags match
@@ -1802,7 +1819,7 @@ class AspenClient:
             httpx.HTTPStatusError: For an HTTP error response, after any retries
             httpx.RequestError: For a connection failure or timeout, after any retries
 
-        Example:
+        Examples:
             >>> # Search-only: Find temperature tags (returns tag names)
             >>> tag_names = client.search(tag="TEMP*")
             >>> # Returns: ["TEMP_101", "TEMP_102", ...]

@@ -1,0 +1,91 @@
+# The documentation website, built with Zensical: `just docs`, `just docs-serve`.
+# Zensical reads this file; Material for MkDocs could too.
+site_name: aspy21
+site_description: Python client for Aspen InfoPlus.21 (IP.21)
+site_url: https://bazdalaz.github.io/aspy21/
+# No repo_url: with it, every page asks api.github.com for the numbers of stars and forks
+edit_uri: https://github.com/bazdalaz/aspy21/edit/main/website/
+docs_dir: website
+site_dir: site
+
+nav:
+  - Start: index.md
+  - Connecting: connecting.md
+  - Reading data: reading.md
+  - Searching for tags: searching.md
+  - Caching: caching.md
+  - Time zones: time-zones.md
+  - Errors, retries and logging: errors.md
+  - Async programs: async.md
+  - API reference: api.md
+  - Changelog: changelog.md
+
+theme:
+  name: material
+  font: false  # the fonts of the reader's system, not Google Fonts
+  features:
+    - content.action.edit
+    - content.code.copy
+    - navigation.footer
+    - navigation.top
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/bazdalaz/aspy21
+      name: aspy21 on GitHub
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/aspy21/
+      name: aspy21 on PyPI
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_options:
+              returns_multiple_items: false
+              returns_named_value: false
+              warn_unknown_params: true
+            docstring_section_style: list
+            filters: ["!^_"]
+            heading_level: 3
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_overloads: false
+            show_root_heading: true
+            show_signature_annotations: true
+            show_source: false
+            show_symbol_type_toc: true
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.snippets:
+      # The only file outside website/ that a page can include
+      base_path: [CHANGELOG.md]
+      check_paths: true

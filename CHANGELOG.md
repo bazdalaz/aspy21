@@ -7,12 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Documentation website: <https://bazdalaz.github.io/aspy21/>. The README is a short overview now
+
 ### Changed
 - When IP.21 cannot read the history of a tag (`Cannot read disk history`), the `AspenSqlError`
   of a RAW, INT or aggregate read with several tags also says that one or more of them may have
   unreadable history. If only some of the tags were being read again after a row limit, it names
-  them. The server does not say which tag it is. README shows how to read tags one by one and
-  collect the failures
+  them. The server does not say which tag it is. The documentation shows how to read tags
+  one by one and collect the failures
 - `search()` by description sends a literal `_` or `%` in a pattern to the server as such, with
   `LIKE ... ESCAPE`. Before, the server took them as wildcards and returned more rows, which
   the client dropped. These searches now ask for `limit` tags instead of at least 10,000, unless
