@@ -51,9 +51,18 @@ check: lint format-check typecheck
 # Run all checks and tests
 ci: check test
 
+# Build the documentation website into site/ and check it
+docs:
+    uv run --locked --only-group docs zensical build --clean --strict
+    uv run --locked --only-group docs python scripts/check_site.py
+
+# Preview the documentation website on http://localhost:8000/aspy21/
+docs-serve:
+    uv run --locked --only-group docs zensical serve
+
 # Clean build artifacts and cache
 clean:
-    rm -rf build/ dist/ *.egg-info/ .pytest_cache/ .ruff_cache/ .mypy_cache/ htmlcov/ .coverage
+    rm -rf build/ dist/ site/ .cache/ *.egg-info/ .pytest_cache/ .ruff_cache/ .mypy_cache/ htmlcov/ .coverage
     find . -type d -name __pycache__ -exec rm -rf {} +
 
 # Build distribution packages with the build tools pinned in requirements-build.txt

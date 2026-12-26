@@ -59,9 +59,18 @@ dev = [
   "setuptools-scm>=8",     # for bump_version.py script
   "python-dotenv>=1.0"     # for .env file support
 ]
+# The documentation website: `just docs`. Not installed by default
+docs = [
+  "zensical==0.1.8",       # pinned: before 1.0, any release can change the build
+  "mkdocstrings-python>=2.0"  # API reference from the docstrings
+]
+
+[tool.uv.dependency-groups]
+docs = { requires-python = ">=3.12" }  # one version of each package in uv.lock
 
 [project.urls]
 Homepage = "https://github.com/bazdalaz/aspy21"
+Documentation = "https://bazdalaz.github.io/aspy21/"
 Repository = "https://github.com/bazdalaz/aspy21"
 Issues = "https://github.com/bazdalaz/aspy21/issues"
 
