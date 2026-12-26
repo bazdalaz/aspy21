@@ -1,13 +1,14 @@
 """Planning, caps, stop rules and name masking of scripts/measure_server_limits.py."""
 
 import importlib.util
+import itertools
 import json
+import re
 import sys
 import threading
 import time
 from collections import Counter
 from datetime import datetime, timedelta
-from itertools import pairwise
 from pathlib import Path
 
 import httpx
@@ -153,7 +154,7 @@ def test_split_range_shares_boundaries():
     assert len(pieces) == 5
     assert pieces[0][0] == NOW - timedelta(days=30)
     assert pieces[-1][1] == NOW
-    assert all(a[1] == b[0] for a, b in pairwise(pieces))
+    assert all(a[1] == b[0] for a, b in itertools.pairwise(pieces))
 
 
 def test_drop_boundary_rows():
@@ -579,3 +580,232 @@ def test_failed_browse_still_ends_the_section(section, capsys):
     _, out = run(ctx, capsys)
     assert ctx.runner.sent == 1
     assert f"{section}: stopped (HTTP 500)" in out
+
+
+# --- Search for failing tags
+
+
+def failing_reads(failing=(), max_size=10_000, avg_max=10_000):
+    """Answer reads as a server that fails for some tags, or above a number of tags."""
+    sent = []
+
+    def handler(sql):
+        names = [n.strip("'") for n in re.findall(r"'TAG\d+\.PV'", sql)]
+        is_raw, is_avg = "history" in sql, "aggregates" in sql
+        sent.append(("RAW" if is_raw else "AVG" if is_avg else "", names))
+        limit = max_size if is_raw else avg_max if is_avg else 10_000
+        if (is_raw or is_avg) and (len(names) > limit or set(names) & set(failing)):
+            return SQL_ERROR
+        return one_row(sql)
+
+    return handler, sent
+
+
+def tag(number):
+    return f"TAG{number:04d}.PV"
+
+
+def searched(sent, size):
+    """Return the names of the reads after RAW and AVG failed at size."""
+    first = next(i for i, (read, names) in enumerate(sent) if read == "RAW" and len(names) == size)
+    return [(read, names) for read, names in sent[first + 1 :] if read]
+
+
+@pytest.mark.parametrize("bad", [[500], [999], [731], [510, 999], [500, 501], [998, 999]])
+def test_failing_tags_are_found(bad, capsys):
+    failing = [tag(number) for number in bad]
+    handler, _ = failing_reads(failing)
+    ctx = context(handler, sections=("tags",), max_tags=1000)
+    _, out = run(ctx, capsys)
+    for name in failing:
+        assert f"fails alone: {ctx.masker.tag(name)}: SQL API error: Query too long" in out
+    assert out.count("fails alone") == len(bad)
+    assert "single tags are the cause, not the number of tags" in out
+    assert f"RAW, {1000 - len(bad)} tags without the {len(bad)} failing" in out
+    assert f"AVG, the same {1000 - len(bad)} tags" in out
+    assert not any(name in out for name in failing)
+
+
+def test_two_failing_tags_always_fit_in_the_requests():
+    """Every pair is found with the requests of a search, wherever the two tags are."""
+    names = [tag(number) for number in range(500)]
+    for first, second in itertools.combinations([*range(0, 500, 23), 249, 250, 499], 2):
+        failing = {names[first], names[second]}
+
+        def read(group, failing=failing):
+            return m.Result(m.Request(), failure="server" if failing & set(group) else "")
+
+        finder = m.FailingTags(context(one_row), read)
+        finder.search(names)
+        assert set(finder.failing) == failing
+        assert finder.requests <= m.SEARCH_REQUESTS - m.SEARCH_CHECKS
+
+
+def test_search_requests_stay_small_and_few(capsys):
+    handler, sent = failing_reads([tag(731)])
+    ctx = context(handler, sections=("tags",), max_tags=1000)
+    run(ctx, capsys)
+    # AVG at 1000 follows RAW at 1000; the comparison after the search starts with 500 tags
+    # from the first one on
+    reads = searched(sent, 1000)[1:]
+    end = next(i for i, (_, names) in enumerate(reads) if len(names) == 999)
+    assert end <= m.SEARCH_REQUESTS - m.SEARCH_CHECKS
+    assert all(read == "RAW" and len(names) <= 500 for read, names in reads[:end])
+    assert [read for read, names in reads if len(names) == 999] == ["RAW", "AVG"]
+
+
+def test_number_of_tags_is_the_cause(capsys):
+    handler, _ = failing_reads(max_size=500, avg_max=500)
+    _, out = run(context(handler, sections=("tags",), max_tags=1000), capsys)
+    assert "RAW, 1000 tags again, none failed alone" in out
+    assert "result: the number of tags or their combination is a cause" in out
+    assert "fails alone" not in out
+
+
+def test_group_fails_without_a_failing_tag(capsys):
+    """Tags that only fail together are reported as such."""
+
+    def handler(sql):
+        together = tag(600) in sql and tag(601) in sql
+        return SQL_ERROR if "history" in sql and together else one_row(sql)
+
+    _, out = run(context(handler, sections=("tags",), max_tags=1000), capsys)
+    assert "tags fails, but no single tag found in it does" in out
+    assert "result: the number of tags or their combination is a cause" in out
+
+
+def test_too_many_failing_tags(capsys):
+    handler, _ = failing_reads([tag(number) for number in range(10, 40)])
+    _, out = run(context(handler, sections=("tags",), max_tags=40), capsys)
+    assert "search incomplete: more than 3 tags fail alone" in out
+    assert "result:" not in out
+
+
+def test_spread_failing_tags_can_need_too_many_requests(capsys):
+    handler, _ = failing_reads([tag(510), tag(777), tag(999)])
+    ctx = context(handler, sections=("tags",), max_tags=1000)
+    _, out = run(ctx, capsys)
+    assert f"fails alone: {ctx.masker.tag(tag(510))}:" in out
+    assert "search incomplete: 23 requests were not enough" in out
+
+
+def test_search_runs_out_of_requests(capsys, monkeypatch):
+    monkeypatch.setattr(m, "SEARCH_REQUESTS", 6)
+    handler, _ = failing_reads([tag(999)])
+    _, out = run(context(handler, sections=("tags",), max_tags=1000), capsys)
+    assert "4 requests, " in out
+    assert "search incomplete: 4 requests were not enough" in out
+
+
+def test_no_search_after_a_slow_request(capsys):
+    def handler(sql):
+        time.sleep(0.3 if "history" in sql else 0)
+        return one_row(sql)
+
+    ctx = context(handler, sections=("tags",), max_tags=100, stop_after=0.2)
+    _, out = run(ctx, capsys)
+    assert "stopped growing: RAW at 10 tags" in out
+    assert "is it the number of tags" not in out
+
+
+def test_avg_is_not_read_beyond_its_own_failing_size(capsys):
+    handler, sent = failing_reads([tag(731)], avg_max=50)
+    _, out = run(context(handler, sections=("tags",), max_tags=1000), capsys)
+    assert "single tags are the cause" in out
+    assert max(len(names) for read, names in sent if read == "AVG") == 100
+
+
+def test_http_error_ends_the_search_and_the_section(capsys):
+    calls = 0
+
+    def handler(sql):
+        nonlocal calls
+        if "history" not in sql:
+            return one_row(sql)
+        calls += 1
+        return one_row(sql) if calls < 3 else SQL_ERROR if calls == 3 else httpx.Response(500)
+
+    ctx = context(handler, sections=("tags",), max_tags=500)
+    _, out = run(ctx, capsys)
+    assert calls == 4
+    assert "search incomplete: HTTP 500" in out
+    assert "tags: stopped (HTTP 500)" in out
+
+
+# --- Runs of > and <
+
+
+@pytest.mark.parametrize(
+    ("value", "mark"),
+    [(" >>>> ", ">"), ("<<", "<"), (">", ">"), ("><", ""), (">5", ""), ("", ""), (None, "")],
+)
+def test_overflow_mark(value, mark):
+    assert m.overflow_mark(value) == mark
+
+
+@pytest.mark.parametrize(
+    ("number", "place"), [(11, 0), (-1, 1), (0, 2), (5, 2), (10, 2), (None, 3)]
+)
+def test_limit_place(number, place):
+    assert m.limit_place(number, 0, 10) == m.PLACES[place]
+    assert m.limit_place(number, None, 10) == m.PLACES[3]
+
+
+def wide_handler(reply):
+    """Answer the types section for two analog tags with runs and one normal tag."""
+    values = {"A.PV": [">>>>"] * 3, "B.PV": ["<<<<", ">>>>"], "C.PV": ["1.5", ">>>>"]}
+
+    def handler(sql):
+        if " hi, " in sql or " n FROM" in sql:
+            return reply(sql)
+        if "CAST" in sql or "definition" in sql:
+            return SQL_ERROR
+        if "FROM IP_" in sql:
+            return [{"name": name} for name in values] if "ANALOG" in sql else []
+        return [{"name": n, "ts": "x", "value": v} for n, found in values.items() for v in found]
+
+    return handler
+
+
+def test_wide_numbers_are_placed_by_the_graph_limits(capsys):
+    queries = []
+
+    def reply(sql):
+        queries.append(sql)
+        if " hi, " in sql:
+            if "all_records" in sql:
+                return SQL_ERROR
+            return [{"name": "A.PV", "hi": 100, "lo": 0}, {"name": "B.PV", "hi": "100", "lo": " 0"}]
+        if "AS REAL" in sql:
+            return SQL_ERROR
+        return [
+            {"name": "A.PV", "v": ">>>>", "n": 98765.25},
+            {"name": "A.PV", "v": ">>>>", "n": 42.75},
+            {"name": "B.PV", "v": "<<<<", "n": -98765.25},
+            {"name": "B.PV", "v": ">>>>", "n": ">>>>"},
+        ]
+
+    ctx = context(wide_handler(reply), tags=("A.PV", "B.PV", "C.PV"), sections=("types",))
+    ctx.entries = []
+    _, out = run(ctx, capsys)
+    assert "the value (v) of 2 analog tags" in out
+    assert "v: 3 runs of >, 1 runs of <; n: 3 number, 1 runs of >" in out
+    places = "0 above the high limit, 1 below the low limit, 0 within the limits"
+    assert f"history, runs of <: {places}, 0 limits not known" in out
+    places = "1 above the high limit, 0 below the low limit, 1 within the limits"
+    assert f"history, runs of >: {places}, 0 limits not known" in out
+    assert "current, runs of >" in out
+    assert not any(number in out for number in ("98765", "42.75", "100,"))
+    assert all("C.PV" not in sql for sql in queries)
+    assert any("ip_graph_maximum + 0 hi" in sql for sql in queries)
+
+
+def test_wide_numbers_that_cannot_be_read(capsys):
+    ctx = context(
+        wide_handler(lambda sql: SQL_ERROR), tags=("A.PV", "B.PV", "C.PV"), sections=("types",)
+    )
+    ctx.entries = []
+    _, out = run(ctx, capsys)
+    assert "no number could be read" in out
+    assert "graph limits," not in out
+    assert "types: done" in out

@@ -2,10 +2,12 @@
 
 Sections (--section runs only the ones named):
     tags      how many tags one request can hold, per read type, and whether smaller
-              requests are faster
+              requests are faster. After an IP.21 error of RAW, up to 25 smaller requests
+              look for the tags that cause it
     ranges    how long RAW reads over 1 to 90 days take to start and to finish
     types     which source tells a tag's type (Browse map type, definition tables,
-              definition column), compared with the values of the last day
+              definition column), compared with the values of the last day; whether the
+              numbers behind runs of > or < can be read, and where they lie
     parallel  whether requests sent together run together or wait for each other
 
 Made for a server in use. Only SELECT queries and Browse requests are sent, never repeated
@@ -26,7 +28,8 @@ already sent can run past it. Each section gets a share; unused time goes to the
 The output can be shared: tags are printed as T1, T2, ...; the server, datasource, user and
 values are not printed, and names are replaced in error texts. For analog tags that return
 text, "types" prints the shape of up to 3 values per tag, with every digit as 9 and every
-letter as a ("Bad 12" as "aaa 99"). Ctrl+C keeps the results printed so far.
+letter as a ("Bad 12" as "aaa 99"). Numbers read for runs of > or < are only counted as
+above, below or within the graph limits of their tags. Ctrl+C keeps the results printed so far.
 
 Reads connection settings from .env in the project root (see .env.example).
 
@@ -143,6 +146,24 @@ SAFE_WORDS = frozenset(
         "IP_TEXTDEF",
     ]
 )
+# Search for tags that make a RAW read fail: requests in all, two of them for the last check
+SEARCH_REQUESTS = 25
+SEARCH_CHECKS = 2
+MAX_FAILING_TAGS = 3
+SEARCH_LABEL = "search for failing RAW tags"
+
+WIDE_TAGS = 5
+WIDE_ROWS = 5_000
+WIDE_LABEL = "numbers behind runs of > or <"
+# Ways to read a number that is returned as a run of > or <. The syntax is unverified: an
+# IP.21 error is a result
+NUMBER_FORMS = (
+    "CAST({} AS REAL)",
+    "{} + 0",
+    "CAST({} AS CHAR USING 'F20.6')",
+    "CAST({} AS CHAR FORMAT 'F20.6')",
+)
+
 SHAPE_LENGTH = 20
 SHAPES_PER_TAG = 3
 SHAPE_TAGS = 10
@@ -204,6 +225,7 @@ def plan_types() -> list[str]:
         "INT values of 1 day",
         "SNAPSHOT values",
         "key and label of discrete tags",
+        WIDE_LABEL,
     ]
 
 
@@ -826,6 +848,7 @@ def section_tags(ctx: Context) -> None:
     line(widths, "tags", "read", "sent KB", "seconds", "rows", "tags back", "HTTP", "result")
     worked: dict[str, int] = {}
     stopped: set[str] = set()
+    failed: dict[str, int] = {}  # read type -> size at which IP.21 reported an error
     for size, read in steps:
         if read in stopped:
             continue
@@ -845,10 +868,25 @@ def section_tags(ctx: Context) -> None:
         )
         if reason := ctx.growth_problem(result):
             stopped.add(read)
+            if result.failure == "server":
+                failed[read] = size
             larger = [f"{r} {n}" for n, r in steps if r == read and n > size]
             ctx.stop_growing(f"{read} at {size} tags", reason, larger)
         else:
             worked[read] = size
+
+    if "RAW" in failed:
+
+        def read_names(read: str, tags: list[str]) -> Result:
+            request = ctx.requests.read(read, tags, start, end)
+            return runner.one(request, tolerate=("server", "slow"))
+
+        size = failed["RAW"]
+        # Only at the size where AVG failed too: a larger one would be growing past its stop
+        find_failing_tags(
+            ctx, names[:size], worked.get("RAW", 0), read_names, failed.get("AVG") == size
+        )
+    todo.done(SEARCH_LABEL)
 
     say()
     line(COMPARE_WIDTHS, *COMPARE_HEADER)
@@ -874,8 +912,145 @@ def section_tags(ctx: Context) -> None:
             todo.skip([label], "comparison stopped")
 
 
+class SearchStop(Exception):
+    """Ends the search for failing tags before it is complete."""
+
+
+class FailingTags:
+    """Finds the single tags that make a RAW read fail, by halving failing groups."""
+
+    def __init__(self, ctx: Context, read: Callable[[list[str]], Result]) -> None:
+        self.ctx = ctx
+        self.read = read
+        self.requests = 0
+        self.seconds = 0.0
+        self.failing: dict[str, str] = {}  # tag -> error
+        self.unexplained: list[int] = []  # sizes of failing groups without a failing tag
+
+    def search(self, group: list[str]) -> None:
+        """Read a group; while it fails, find one failing tag and read the rest again.
+
+        Raises:
+            SearchStop: If the search cannot be completed
+        """
+        while group and self._fails(group):
+            name = self._one_failing(group)
+            if name is None:
+                return
+            group = [other for other in group if other != name]
+
+    def _one_failing(self, group: list[str]) -> str | None:
+        """Halve a failing group down to one tag; None if that tag can be read alone."""
+        failed_size = len(group)  # of the smallest request that failed
+        while len(group) > 1:
+            middle = len(group) // 2
+            if self._fails(group[:middle]):
+                group = group[:middle]
+                failed_size = middle
+            else:
+                # The failing tag must be in the other half: no need to read that half
+                group = group[middle:]
+        if failed_size > 1 and not self._fails(group):
+            self.unexplained.append(failed_size)
+            return None
+        if len(self.failing) > MAX_FAILING_TAGS:
+            raise SearchStop(f"more than {MAX_FAILING_TAGS} tags fail alone")
+        return group[0]
+
+    def _fails(self, group: list[str]) -> bool:
+        """Send one read and return whether IP.21 reported an error."""
+        if self.requests >= SEARCH_REQUESTS - SEARCH_CHECKS:
+            raise SearchStop(f"{self.requests} requests were not enough")
+        result = self.read(group)
+        self.requests += 1
+        self.seconds += result.seconds
+        if self.ctx.runner.slow(result):
+            raise SearchStop(self.ctx.runner.slow_reason(result))
+        if result.failure not in ("", "server"):
+            raise SearchStop(result.error)
+        if result.failure and len(group) == 1:
+            self.failing[group[0]] = result.error
+        return bool(result.failure)
+
+
+def find_failing_tags(
+    ctx: Context,
+    names: list[str],
+    worked: int,
+    read: Callable[[str, list[str]], Result],
+    check_avg: bool,
+) -> None:
+    """Tell whether the number of tags or single tags make a RAW read of names fail.
+
+    Args:
+        ctx: Shared state
+        names: The tags of the failing request
+        worked: How many of them, from the first one, could be read in one request
+        read: Sends one read of the given type for the given tags
+        check_avg: Also read AVG once without the failing tags
+    """
+    size = len(names)
+    say()
+    say(
+        f"  RAW of {size} tags failed: is it the number of tags or single tags? "
+        f"Reading tags {worked + 1} to {size} in smaller requests"
+    )
+    finder = FailingTags(ctx, lambda tags: read("RAW", tags))
+    incomplete = "interrupted"
+    try:
+        for group in chunked(names[worked:], worked or max(size // 2, 1)):
+            finder.search(group)
+        incomplete = ""
+    except SearchStop as e:
+        incomplete = str(e)
+    except (SectionStop, RunStop) as e:
+        incomplete = str(e)
+        raise
+    finally:
+        say(f"    {finder.requests} requests, {finder.seconds:.2f} s")
+        for name, error in finder.failing.items():
+            say(f"    fails alone: {ctx.masker.tag(name)}: {error}")
+        for group_size in finder.unexplained:
+            say(f"    a group of {group_size} tags fails, but no single tag found in it does")
+        if incomplete:
+            say(f"    search incomplete: {incomplete}")
+    if incomplete:
+        return
+
+    failing = list(finder.failing)
+    rest = [name for name in names if name not in finder.failing]
+    if not rest:
+        say("    every tag fails alone: the number of tags is not the cause")
+        return
+    left_out = f"without the {len(failing)} failing" if failing else "again, none failed alone"
+    result = read("RAW", rest)
+    say(f"    RAW, {len(rest)} tags {left_out}: {result.seconds:.2f} s, {result.note()}")
+    if result.ok:
+        verdict = (
+            "single tags are the cause, not the number of tags"
+            if failing
+            else "the error did not come back, so neither is shown to be the cause"
+        )
+    elif result.failure == "server":
+        verdict = "the number of tags or their combination is a cause" + (
+            " besides the failing tags" if failing else ""
+        )
+    else:
+        verdict = "not known, the last request failed for another reason"
+    say(f"    result: {verdict}")
+    if ctx.runner.slow(result):
+        say(f"    AVG not read: RAW took {ctx.runner.slow_reason(result)}")
+    elif check_avg:
+        result = read("AVG", rest)
+        say(f"    AVG, the same {len(rest)} tags: {result.seconds:.2f} s, {result.note()}")
+
+
 def tag_labels(steps: Iterable[tuple[int, str]]) -> list[str]:
-    return [f"{read} {size}" for size, read in steps] + [f"{r} in chunks" for r in COMPARED_READS]
+    return [
+        *(f"{read} {size}" for size, read in steps),
+        SEARCH_LABEL,
+        *(f"{read} in chunks" for read in COMPARED_READS),
+    ]
 
 
 def range_labels(options: Options) -> list[str]:
@@ -971,6 +1146,7 @@ def section_types(ctx: Context) -> None:
         print_agreement(ctx, found)
         discrete = print_discrete(ctx, found)
         probe_keys(ctx, discrete)
+        probe_wide_numbers(ctx, found)
     except (SectionStop, RunStop, KeyboardInterrupt):
         # Report what the requests so far have shown
         if "RAW" in found.values and "SNAPSHOT values" in ctx.todo.left:
@@ -985,7 +1161,7 @@ def print_counts(ctx: Context, counts: Counter[str], limit: int = 15) -> None:
         say(f"    ... and {len(counts) - limit} more")
 
 
-PROBE_WIDTHS = (-34, 8, 6, 7, 0)
+PROBE_WIDTHS = (-38, 8, 6, 7, 0)
 
 
 def probe(ctx: Context, label: str, request: Request, column: str = "name") -> Result:
@@ -1299,6 +1475,135 @@ def probe_keys(ctx: Context, discrete: list[str]) -> None:
     say("  a number equal to k is the key (or a label equal to it); a different one is a label")
 
 
+def overflow_mark(value: object) -> str:
+    """Return ">" or "<" for a value that is a run of that character, else ""."""
+    text = str(value).strip()
+    return text[0] if text and text[0] in "<>" and not text.strip(text[0]) else ""
+
+
+def wide_number_tags(found: TypeFindings) -> list[str]:
+    """Return the analog tags whose RAW values are all runs of > or <."""
+    _, analog = tags_defined_as(found, "analog")
+    raw = found.values.get("RAW", {})
+    return [
+        name
+        for name in analog
+        if looks_like(raw.get(tag_key(name))) == "text"
+        and all(overflow_mark(shape) for shape in found.shapes[tag_key(name)])
+    ]
+
+
+def number_of(value: object) -> float | None:
+    return None if value_kind(value) in (None, "text") else float(str(value))
+
+
+def probe_wide_numbers(ctx: Context, found: TypeFindings) -> None:
+    """Try to read the numbers of tags that return runs of > or <, and place them."""
+    names = wide_number_tags(found)[:WIDE_TAGS]
+    if not names:
+        ctx.todo.skip([WIDE_LABEL], "no analog tag with only such values")
+        return
+    where = f"name IN ({name_list(names)})"
+    start, end = ctx.end - timedelta(days=1), ctx.end
+    times = " AND ".join(sql_literal(sql_timestamp(str(t))) for t in (start, end))
+    sources = {
+        "history": (
+            "value",
+            f"FROM history(80) WHERE {where} AND ts BETWEEN {times} AND request=4",
+            WIDE_ROWS,
+            1,
+        ),
+        "current": ("name->ip_input_value", f"FROM all_records WHERE {where}", len(names) + 1, 0),
+    }
+    say()
+    say(f"  the value (v) of {len(names)} analog tags with runs of > or <, read as a number (n):")
+    line(PROBE_WIDTHS, "probe", "seconds", "rows", "n filled", "result")
+    readable: dict[str, list[dict[str, Any]]] = {}
+    working_form = ""
+    for source, (column, rest, rows, days) in sources.items():
+        for form in NUMBER_FORMS:
+            sql = f"SELECT name, {column} v, {form.format(column)} n {rest}"
+            request = ctx.requests.select(sql, rows, tags=len(names), days=days)
+            result = probe(ctx, f"{source}, {form.format('v')}", request, "n")
+            if result.records:
+                say(f"    {describe_wide(result.records)}")
+            numbers = [
+                record
+                for record in result.records
+                if overflow_mark(record.get("v")) and number_of(record.get("n")) is not None
+            ]
+            if numbers and source not in readable:
+                readable[source] = numbers
+                working_form = working_form or form
+    if readable:
+        compare_with_limits(ctx, names, readable, working_form)
+    else:
+        say("  no number could be read, so none is compared with the graph limits")
+    ctx.todo.done(WIDE_LABEL)
+
+
+def describe_wide(records: Sequence[dict[str, Any]]) -> str:
+    """Count the kinds of v and n, and the shapes of the texts in n."""
+    parts = []
+    for column in ("v", "n"):
+        kinds = Counter(
+            f"runs of {mark}"
+            if (mark := overflow_mark(record.get(column)))
+            else value_kind(record.get(column)) or "none"
+            for record in records
+        )
+        parts.append(f"{column}: " + ", ".join(f"{n} {kind}" for kind, n in kinds.most_common()))
+    shapes = Counter(
+        value_shape(r["n"])
+        for r in records
+        if value_kind(r.get("n")) == "text" and not overflow_mark(r["n"])
+    )
+    if shapes:
+        common = shapes.most_common(SHAPES_PER_TAG)
+        parts.append("texts in n: " + ", ".join(f"{n} x '{shape}'" for shape, n in common))
+    return "; ".join(parts)
+
+
+def compare_with_limits(
+    ctx: Context, names: list[str], readable: dict[str, list[dict[str, Any]]], form: str
+) -> None:
+    """Count the numbers above, below and within the graph limits of their tags."""
+    where = f"name IN ({name_list(names)})"
+    limits: dict[str, tuple[float | None, float | None]] = {}
+    for table, prefix in (("all_records", "name->"), ("IP_ANALOGDEF", "")):
+        # Read like the values, or a wide limit would be a run of > as well
+        high = form.format(f"{prefix}ip_graph_maximum")
+        low = form.format(f"{prefix}ip_graph_minimum")
+        sql = f"SELECT name, {high} hi, {low} lo FROM {table} WHERE {where}"
+        request = ctx.requests.select(sql, len(names) + 1, tags=len(names))
+        result = probe(ctx, f"graph limits, {table}", request, "hi")
+        limits = {
+            tag_key(r.get("name")): (number_of(r.get("lo")), number_of(r.get("hi")))
+            for r in result.records
+        }
+        if any(None not in pair for pair in limits.values()):
+            break
+    for source, records in readable.items():
+        places: dict[str, Counter[str]] = defaultdict(Counter)
+        for record in records:
+            number = number_of(record["n"])
+            low, high = limits.get(tag_key(record.get("name")), (None, None))
+            places[overflow_mark(record["v"])][limit_place(number, low, high)] += 1
+        for mark, counts in sorted(places.items()):
+            shown = ", ".join(f"{counts[place]} {place}" for place in PLACES)
+            say(f"    {source}, runs of {mark}: {shown}")
+
+
+PLACES = ("above the high limit", "below the low limit", "within the limits", "limits not known")
+
+
+def limit_place(number: float | None, low: float | None, high: float | None) -> str:
+    """Return where a number lies; a number on a limit is within the limits."""
+    if number is None or low is None or high is None:
+        return PLACES[3]
+    return PLACES[0] if number > high else PLACES[1] if number < low else PLACES[2]
+
+
 def describe_keys(records: Iterable[dict[str, Any]]) -> str:
     """Count the kinds of v and k, and whether numbers in v equal k."""
     kinds: dict[str, Counter[str]] = {"v": Counter(), "k": Counter()}
@@ -1395,6 +1700,10 @@ def print_plan(options: Options, n_test_tags: int) -> None:
         say(f"  Browse {pattern}, up to {options.max_tags} names")
         for size in dict.fromkeys(size for size, _ in plan_tags(options.max_tags, options)):
             say(f"  {size} tags: {', '.join(READS)} (one request each)")
+        say(
+            f"  after an IP.21 error of RAW: up to {SEARCH_REQUESTS} smaller requests to find the "
+            "tags that cause it, the last ones RAW and AVG without them"
+        )
         chunks = " and ".join(map(str, CHUNK_SIZES))
         say(
             f"  {' and '.join(COMPARED_READS)}: the largest size that worked in one request, "
