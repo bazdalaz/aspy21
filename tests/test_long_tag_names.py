@@ -56,6 +56,7 @@ class Server:
     def __init__(self) -> None:
         self.values: dict[str, list[Any]] = {}  # by stored name
         self.definitions: dict[str, str] = {}
+        self.unreadable: set[str] = set()  # tags whose history gives an SQL error
         self.queries: list[str] = []
 
     def add(self, name: str, *values: Any, definition: str = "IP_AnalogDef") -> None:
@@ -84,6 +85,10 @@ class Server:
                 for literal in re.findall(r"'([^']*)'", clause)
             ]
             names = [stored[name.upper()] for name in asked if name.upper() in stored]
+        history = 'g="aspy21_history"' in query or 'g="aspy21_aggregates"' in query
+        if history and self.unreadable.intersection(names):
+            error = {"AtPD_ErrorCode": -1, "AtPD_ErrorString": f"Cannot read {names[0]}"}
+            return httpx.Response(200, json=[error])
         rows = [row for name in names for row in self.rows(name, query)]
         limit = re.search(r' m="(\d+)"', query)
         if limit:
