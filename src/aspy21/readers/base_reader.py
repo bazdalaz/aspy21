@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from ..errors import AspenSqlError
 from ..retry import send
 from ..utils import tag_key
 
@@ -106,6 +107,30 @@ def _round_row_limit(per_tag: float, n_tags: int, max_rows: int) -> int:
     return min(estimate, _ROUND_DENSITY * floor, max(floor, _MAX_ROUND_ROWS))
 
 
+# In the server's error when the history of a tag cannot be read, in lower case. One such
+# tag fails the whole request, and the error does not say which one it is
+_UNREADABLE_HISTORY = "cannot read disk history"
+
+
+def _unreadable_history_hint(asked: list[str], tags: list[str]) -> str:
+    """Say which tags may have caused an unreadable history error.
+
+    Args:
+        asked: Tags of the request that failed: all tags of the read, or the last ones
+            when the row limit cut them short
+        tags: All tags of the read, more than one
+    """
+    if len(asked) == 1:
+        return f"the history of {asked[0]} may be unreadable; read the other tags without it"
+    which = f"{len(tags)} tags"
+    if len(asked) < len(tags):
+        which = f"last {len(asked)} of the {len(tags)} tags"
+    return (
+        f"one or more of the {which} may have unreadable history; "
+        "read them in smaller groups to find out which"
+    )
+
+
 class BaseReader(ABC):
     """Abstract base class for Aspen data readers.
 
@@ -197,6 +222,10 @@ class BaseReader(ABC):
 
         Returns:
             Tuple of (list of DataFrames in tag order, tag descriptions)
+
+        Raises:
+            AspenSqlError: If a query fails. When history cannot be read and there are
+                several tags, the message also says which tags the query held
         """
         # Log as the concrete reader, whose module names the read type
         logger = logging.getLogger(type(self).__module__)
@@ -204,6 +233,14 @@ class BaseReader(ABC):
         tag_descriptions: dict[str, str] = {}
         counts: dict[str, int] = {}
         full_counts: list[int] = []  # record counts of tags returned whole
+
+        def ask(asked: list[str], limit: int) -> object:
+            try:
+                return query(asked, limit)
+            except AspenSqlError as e:
+                if len(tags) == 1 or _UNREADABLE_HISTORY not in str(e).lower():
+                    raise
+                raise AspenSqlError(f"{e} - {_unreadable_history_hint(asked, tags)}") from e
 
         def take(records: object, round_tags: list[str], warn_missing: bool) -> None:
             frames, descriptions, round_counts = parse(records, round_tags, warn_missing)
@@ -219,7 +256,7 @@ class BaseReader(ABC):
         if len(tags) > 1:
             logger.debug(f"Row limit for {len(tags)} tags: {row_limit} ({max_rows} per tag)")
         while remaining:
-            records = query(remaining, row_limit)
+            records = ask(remaining, row_limit)
             names = _record_names(records)
             capped = (
                 len(remaining) > 1
@@ -238,7 +275,7 @@ class BaseReader(ABC):
                 )
                 take(records, remaining, False)
                 for tag in [tag for tag in remaining if counts[tag] < max_rows]:
-                    take(query([tag], max_rows), [tag], True)
+                    take(ask([tag], max_rows), [tag], True)
                 break
 
             take(records, remaining, False)
@@ -273,7 +310,7 @@ class BaseReader(ABC):
             if reason:
                 logger.debug(f"Re-read: {len(next_tags)} tag(s) one per query ({reason})")
                 for tag in next_tags:
-                    take(query([tag], max_rows), [tag], True)
+                    take(ask([tag], max_rows), [tag], True)
                 break
 
             row_limit = _round_row_limit(per_tag, len(next_tags), max_rows)
