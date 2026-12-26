@@ -1301,6 +1301,7 @@ class AspenClient:
         xml = SqlDefinitionQueryBuilder().build(tags=unknown, datasource=datasource)
         logger.debug(f"POST {base_url}/SQL (definitions of {len(unknown)} tags)")
         logger.debug(f"SQL query XML: {xml}")
+        generation = TAG_TYPES.generation
         try:
             response = send(
                 self._client,
@@ -1328,7 +1329,7 @@ class AspenClient:
             return types, False
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
-        TAG_TYPES.add(identity, found)
+        TAG_TYPES.add(identity, found, generation)
         # A tag without a definition has just returned data, so a later look-up may find it
         return {**types, **found}, len(found) == len(asked)
 

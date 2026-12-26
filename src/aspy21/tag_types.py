@@ -83,7 +83,14 @@ class TagTypeStore:
         self.rejection_ttl = rejection_ttl
         self._entries: dict[tuple[Identity, str], TagType] = {}  # by tag key; oldest first
         self._rejected: dict[Identity, float] = {}  # expiry of each rejection
+        self._generation = 0  # number of clear() calls
         self._lock = threading.Lock()
+
+    @property
+    def generation(self) -> int:
+        """Changes with every clear(); read it before a look-up and pass it to add()."""
+        with self._lock:
+            return self._generation
 
     def __len__(self) -> int:
         with self._lock:
@@ -99,9 +106,17 @@ class TagTypeStore:
                     found[key] = tag_type
         return found
 
-    def add(self, identity: Identity, types: dict[str, TagType]) -> None:
-        """Remember tag types, by tag key."""
+    def add(
+        self, identity: Identity, types: dict[str, TagType], generation: int | None = None
+    ) -> None:
+        """Remember tag types, by tag key.
+
+        With a generation, types looked up before the last clear() are not added: they may be
+        the ones it was meant to forget.
+        """
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             for key, tag_type in types.items():
                 self._entries.pop((identity, key), None)  # moves a known tag to the end
                 self._entries[(identity, key)] = tag_type
@@ -127,6 +142,7 @@ class TagTypeStore:
     def clear(self) -> None:
         """Forget every tag and every rejected look-up."""
         with self._lock:
+            self._generation += 1
             self._entries.clear()
             self._rejected.clear()
 

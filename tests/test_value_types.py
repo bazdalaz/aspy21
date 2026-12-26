@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 import respx
 
+import aspy21.client as client_module
 from aspy21 import (
     AspenCache,
     AspenClient,
@@ -534,6 +535,24 @@ class TestLookup:
             client.clear_cache()
             client.read(["T"], **RANGE)
             assert len(server.lookups) == 3
+
+    def test_clear_cache_during_a_lookup(self, server, monkeypatch):
+        """A reply asked for before clear_cache() must not bring the old type back."""
+        server.add("T", "IP_TextDef", ["2"])
+        with new_client() as client:
+
+            def send_and_clear(*args: Any, **kwargs: Any) -> httpx.Response:
+                response = send(*args, **kwargs)
+                client.clear_cache()
+                return response
+
+            send = client_module.send
+            monkeypatch.setattr(client_module, "send", send_and_clear)
+            assert values_of(client.read(["T"], **RANGE), "T") == ["2"]
+            monkeypatch.setattr(client_module, "send", send)
+            server.add("T", "IP_AnalogDef", ["2"])
+
+            assert values_of(client.read(["T"], **RANGE), "T") == [2.0]
 
 
 class TestLookupFailures:
