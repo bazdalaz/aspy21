@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Added
 - `CacheConfig.max_bytes` limits the memory of the cache. The least recently used entries are
   evicted to stay within it, and a result larger than the limit is not cached. Sizes are
@@ -649,7 +651,8 @@ pip install aspy21
 
 This is the first stable release. The API is considered stable and follows semantic versioning. Breaking changes will only occur in major version updates (e.g., 1.0.0).
 
-[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/bazdalaz/aspy21/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/bazdalaz/aspy21/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/bazdalaz/aspy21/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/bazdalaz/aspy21/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/bazdalaz/aspy21/compare/v0.1.0...v0.2.0
