@@ -479,3 +479,103 @@ def test_values_after_a_row_cap_are_read_again():
     m.find_values(ctx, found)
     assert reads[:2] == [["A.PV", "B.PV", "C.PV"], ["C.PV"]]
     assert set(found.values["RAW"]) == {"A.PV", "B.PV", "C.PV"}
+
+
+@pytest.mark.parametrize(
+    ("value", "filled"),
+    [(0, True), (0.0, True), ("0", True), (False, True), (None, False), ("", False), ("  ", False)],
+)
+def test_only_none_and_blank_text_are_empty(value, filled):
+    assert m.has_value(value) is filled
+
+
+def test_probe_counts_zero_as_filled(capsys):
+    rows = [{"name": "A.PV", "K": key} for key in (0, 1, None, " ")]
+    ctx = context(lambda sql: rows)
+    m.probe(ctx, "keys", ctx.requests.select("SELECT name, k FROM t", 9), "k")
+    assert capsys.readouterr().out.split()[-3:] == ["4", "2", "ok"]
+
+
+@pytest.mark.parametrize(
+    ("value", "shape"),
+    [
+        ("Bad 12", "aaa 99"),
+        ("  No  Data\n", "aa aaaa"),
+        ("12.5 \u00b0C", "99.9 \u00b0a"),
+        ("\u00c4\u05d0-\u0663", "aa-9"),
+        ("x" * 50, "a" * 20),
+    ],
+)
+def test_value_shape(value, shape):
+    assert m.value_shape(value) == shape
+
+
+def test_shapes_of_analog_tags_with_text(capsys):
+    """Text of analog tags is shown as shapes; other tags and the values are not."""
+    values = {
+        "A.PV": ["Fault 7", "Fault 8", "Off", "B-1", "secret!", "1.5"],
+        "B.PV": ["1.5", "2"],
+        "C.PV": ["Hidden"],
+    }
+
+    def handler(sql):
+        if "CAST" in sql or "definition" in sql:
+            return SQL_ERROR
+        if "FROM IP_" in sql:
+            names = {"IP_ANALOGDEF": ["A.PV", "B.PV"], "IP_TEXTDEF": ["C.PV"]}
+            return [{"name": n} for table, found in names.items() if table in sql for n in found]
+        return [{"name": n, "ts": "x", "value": v} for n, found in values.items() for v in found]
+
+    ctx = context(handler, tags=tuple(values), sections=("types",), max_tags=3)
+    _, out = run(ctx, capsys)
+    line = next(line for line in out.splitlines() if "values are text" in line)
+    assert line.startswith("    T1: 5 of 6 values are text: 2 x 'aaaaa 9', 1 x ")
+    assert line.endswith("and 1 more shapes")
+    assert out.count("values are text") == 1
+    assert not any(word in out for word in ("Fault", "secret", "Hidden"))
+
+
+def test_at_most_ten_tags_with_shapes(capsys):
+    names = [f"X{i}.PV" for i in range(12)]
+    ctx = context(one_row, tags=names)
+    found = m.TypeFindings(
+        names=names,
+        sources={"definition table": dict.fromkeys(names, "IP_ANALOGDEF")},
+        values={"RAW": {name: Counter(text=1) for name in names}},
+        shapes={name: Counter(aaa=1) for name in names},
+    )
+    m.print_agreement(ctx, found)
+    out = capsys.readouterr().out
+    assert out.count("values are text") == 10
+    assert "... and 2 more tags" in out
+
+
+@pytest.mark.parametrize("section", ["tags", "types"])
+def test_slow_browse_does_not_end_the_section(section, capsys):
+    ctx = context(one_row, sections=(section,), max_tags=10, stop_after=0.25)
+    send = ctx.runner.http._transport.handler
+
+    def slow_browse(request):
+        if request.method == "GET":
+            time.sleep(0.3)
+        return send(request)
+
+    ctx.runner.http = httpx.Client(
+        transport=httpx.MockTransport(slow_browse), event_hooks=ctx.runner.http.event_hooks
+    )
+    _, out = run(ctx, capsys)
+    assert "Browse: 10 tags, 0.3" in out
+    assert f"{section}: done" in out
+    assert ctx.runner.sent > 4
+
+
+@pytest.mark.parametrize("section", ["tags", "types"])
+def test_failed_browse_still_ends_the_section(section, capsys):
+    ctx = context(one_row, sections=(section,))
+    ctx.runner.http = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+        event_hooks=ctx.runner.http.event_hooks,
+    )
+    _, out = run(ctx, capsys)
+    assert ctx.runner.sent == 1
+    assert f"{section}: stopped (HTTP 500)" in out

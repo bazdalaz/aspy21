@@ -13,7 +13,8 @@ after a failure, one at a time (except in "parallel") with a short pause, sizes 
 step by step. Hard caps, whatever the options say: 5,000 tags, 90 days, 4 parallel
 requests, 500,000 rows per request. What stops the growth:
     - an IP.21 error or a request slower than --stop-after stops that read type in "tags"
-      and the section elsewhere (in "types" an IP.21 error is a result)
+      and the section elsewhere (in "types" an IP.21 error is a result). A slow Browse
+      request does not: it only delays the list of tag names
     - an HTTP error status stops the section
     - a timeout (also HTTP 408, 502, 503, 504) or a failed connection stops the run, as the
       query may still be running, and so does a refused login
@@ -23,8 +24,9 @@ requests, 500,000 rows per request. What stops the growth:
 already sent can run past it. Each section gets a share; unused time goes to the next.
 
 The output can be shared: tags are printed as T1, T2, ...; the server, datasource, user and
-values are not printed, and names are replaced in error texts. Ctrl+C keeps the results
-printed so far.
+values are not printed, and names are replaced in error texts. For analog tags that return
+text, "types" prints the shape of up to 3 values per tag, with every digit as 9 and every
+letter as a ("Bad 12" as "aaa 99"). Ctrl+C keeps the results printed so far.
 
 Reads connection settings from .env in the project root (see .env.example).
 
@@ -141,6 +143,9 @@ SAFE_WORDS = frozenset(
         "IP_TEXTDEF",
     ]
 )
+SHAPE_LENGTH = 20
+SHAPES_PER_TAG = 3
+SHAPE_TAGS = 10
 EXPECTED = {"analog": "numeric", "text": "text"}
 
 # Share of the budget used up when each section ends, when all sections run
@@ -300,6 +305,17 @@ def value_kind(value: object) -> str | None:
     if re.fullmatch(r"[+-]?[0-9]+", text):
         return "digits"
     return "numeric text" if _NUMBER.fullmatch(text) else "text"
+
+
+def has_value(value: object) -> bool:
+    """Return False for None and blank text only: 0 is a value."""
+    return value is not None and bool(str(value).strip())
+
+
+def value_shape(value: object) -> str:
+    """Return the form of a value without the value: digits as 9, letters as a."""
+    text = " ".join(str(value).split())[:SHAPE_LENGTH]
+    return "".join("9" if c.isnumeric() else "a" if c.isalpha() else c for c in text)
 
 
 def looks_like(kinds: Counter[str] | None) -> str:
@@ -568,7 +584,10 @@ def browse_entries(response: httpx.Response) -> list[tuple[str, str]]:
     if isinstance(result, dict) and result.get("er", 0) != 0:
         raise AspenError(f"Browse error: {result.get('es')}")
     entries = [entry for entry in data.get("tags", []) if isinstance(entry.get("t"), str)]
-    return [(entry["t"], str(entry.get("m") or "(empty)")) for entry in entries]
+    return [
+        (entry["t"], str(entry["m"]) if has_value(entry.get("m")) else "(empty)")
+        for entry in entries
+    ]
 
 
 # --- Building requests ------------------------------------------------------------------
@@ -712,11 +731,15 @@ class Context:
             return self.runner.slow_reason(result)
         return "row cap reached, so rows are missing" if result.cut else ""
 
-    def browse(self, tolerate: Sequence[str] = ()) -> list[tuple[str, str]]:
-        """Return (name, map type) of up to max_tags tags, asking the server once."""
+    def browse(self) -> list[tuple[str, str]]:
+        """Return (name, map type) of up to max_tags tags, asking the server once.
+
+        A slow answer only delays the list of names, so it does not end the section.
+        """
         if self.entries is None:
             limit = self.options.max_tags
-            result = self.runner.one(self.requests.browse(self.options.pattern, limit), tolerate)
+            request = self.requests.browse(self.options.pattern, limit)
+            result = self.runner.one(request, tolerate=("server", "slow"))
             self.entries = []
             self.browse_error = result.error
             if result.ok:
@@ -792,7 +815,7 @@ def section_tags(ctx: Context) -> None:
     """Grow the number of tags per request, then compare one request with chunks."""
     options, runner, todo = ctx.options, ctx.runner, ctx.todo
     todo.plan(tag_labels(plan_tags(options.max_tags, options)))
-    names = [name for name, _ in ctx.browse(tolerate=("server",))]
+    names = [name for name, _ in ctx.browse()]
     if not names:
         raise SectionStop(ctx.browse_error or "Browse returned no tags")
     steps = plan_tags(len(names), options)
@@ -927,12 +950,13 @@ class TypeFindings:
     names: list[str]
     sources: dict[str, dict[str, str]] = field(default_factory=dict)  # source -> tag -> label
     values: dict[str, dict[str, Counter[str]]] = field(default_factory=dict)  # read -> tag -> kinds
+    shapes: dict[str, Counter[str]] = field(default_factory=dict)  # tag -> RAW text shapes
 
 
 def section_types(ctx: Context) -> None:
     """Compare the sources of a tag's type with what its values look like."""
     ctx.todo.plan(plan_types())
-    entries = ctx.browse(tolerate=("server",))
+    entries = ctx.browse()
     found = TypeFindings(names=[])
     names = sendable([*ctx.test_tags, *sample_names(entries, TYPE_SAMPLE)])
     found.names = names[: ctx.options.max_tags]
@@ -968,7 +992,7 @@ def probe(ctx: Context, label: str, request: Request, column: str = "name") -> R
     """Send a query that may not work; an IP.21 error is a result here."""
     result = ctx.runner.one(request, tolerate=("server",))
     result.records = [{k.lower(): v for k, v in r.items()} for r in result.records]
-    filled = sum(1 for r in result.records if str(r.get(column) or "").strip())
+    filled = sum(has_value(r.get(column)) for r in result.records)
     note = result.note()
     line(PROBE_WIDTHS, label, result.seconds, len(result.records), filled, note)
     return result
@@ -980,9 +1004,12 @@ def find_sources(ctx: Context, found: TypeFindings, entries: list[tuple[str, str
     map_types = {tag_key(name): map_type for name, map_type in entries}
     missing = [n for n in ctx.test_tags if tag_key(n) not in map_types and "*" not in n]
     for name in missing[:MAP_LOOKUPS]:
-        result = ctx.runner.one(requests.browse(name, 1), tolerate=("server",))
+        result = ctx.runner.one(requests.browse(name, 1), tolerate=("server", "slow"))
         if result.ok:
             map_types |= {tag_key(tag): map_type for tag, map_type in result.payload}
+        if ctx.runner.slow(result):
+            say(f"  Browse for one tag: {result.seconds:.2f} s, the other test tags are left out")
+            break
     if map_types:
         found.sources["map type"] = map_types
     todo.done("Browse map types")
@@ -1043,7 +1070,7 @@ def find_sources(ctx: Context, found: TypeFindings, entries: list[tuple[str, str
     labels = {
         tag_key(r.get("name")): str(r["definition"]).strip()
         for r in result.records
-        if str(r.get("definition") or "").strip()
+        if has_value(r.get("definition"))
     }
     if labels:
         found.sources["definition column"] = labels
@@ -1051,7 +1078,10 @@ def find_sources(ctx: Context, found: TypeFindings, entries: list[tuple[str, str
 
 
 def find_values(ctx: Context, found: TypeFindings) -> None:
-    """Read a day of RAW and INT values and the current ones; keep only their kinds."""
+    """Read a day of RAW and INT values and the current ones.
+
+    Keeps only the kinds of the values and, for RAW text values, their shapes.
+    """
     start, end = ctx.end - timedelta(days=1), ctx.end
     plan = (("RAW", "value"), ("INT", "value"), ("SNAPSHOT", "name->ip_input_value"))
     for read, column in plan:
@@ -1079,6 +1109,9 @@ def find_values(ctx: Context, found: TypeFindings) -> None:
                     counts = kinds.setdefault(tag_key(record.get("name")), Counter())
                     if kind := value_kind(record.get(column)):
                         counts[kind] += 1
+                    if kind == "text" and read == "RAW":
+                        shapes = found.shapes.setdefault(tag_key(record.get("name")), Counter())
+                        shapes[value_shape(record.get(column))] += 1
                 if result.cut:
                     # Tags come one after another: read the ones after the cut again
                     left = [name for name in pending if tag_key(name) not in kinds]
@@ -1132,6 +1165,38 @@ def print_agreement(ctx: Context, found: TypeFindings) -> None:
             + (f"; not for {limited(differ)}" if differ else "")
         )
 
+    print_shapes(ctx, found, looks)
+
+
+def tags_defined_as(found: TypeFindings, kind: str) -> tuple[str, list[str]]:
+    """Return the first source that knows tags of this definition, and those tags."""
+    for source in ("definition table", "definition column", "map type"):
+        labels = found.sources.get(source, {})
+        names = [n for n in found.names if definition_class(labels.get(tag_key(n), "")) == kind]
+        if names:
+            return source, names
+    return "", []
+
+
+def print_shapes(ctx: Context, found: TypeFindings, looks: dict[str, str]) -> None:
+    """Print the shapes of the text values that analog tags returned."""
+    _, analog = tags_defined_as(found, "analog")
+    odd = [name for name in analog if looks[tag_key(name)] in ("text", "mixed")]
+    if not odd:
+        return
+    say("  shapes of the text values of analog tags (digits as 9, letters as a):")
+    for name in odd[:SHAPE_TAGS]:
+        shapes = found.shapes[tag_key(name)]
+        total = found.values["RAW"][tag_key(name)].total()
+        shown = [f"{n} x '{shape}'" for shape, n in shapes.most_common(SHAPES_PER_TAG)]
+        more = f" and {len(shapes) - len(shown)} more shapes" if len(shapes) > len(shown) else ""
+        say(
+            f"    {ctx.masker.tag(name)}: {shapes.total()} of {total} values are text: "
+            f"{', '.join(shown)}{more}"
+        )
+    if len(odd) > SHAPE_TAGS:
+        say(f"    ... and {len(odd) - SHAPE_TAGS} more tags")
+
 
 def limited(items: Sequence[str], limit: int = 20) -> str:
     more = f" and {len(items) - limit} more" if len(items) > limit else ""
@@ -1140,16 +1205,8 @@ def limited(items: Sequence[str], limit: int = 20) -> str:
 
 def print_discrete(ctx: Context, found: TypeFindings) -> list[str]:
     """Print the kinds of values discrete tags return; return them, number-like first."""
-    for source in ("definition table", "definition column", "map type"):
-        labels = found.sources.get(source, {})
-        discrete = [
-            name
-            for name in found.names
-            if definition_class(labels.get(tag_key(name), "")) == "discrete"
-        ]
-        if discrete:
-            break
-    else:
+    source, discrete = tags_defined_as(found, "discrete")
+    if not discrete:
         say("  no discrete tags found by any source")
         return []
 
