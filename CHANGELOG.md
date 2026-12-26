@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unreadable history. If only some of the tags were being read again after a row limit, it names
   them. The server does not say which tag it is. README shows how to read tags one by one and
   collect the failures
+- `search()` by description sends a literal `_` or `%` in a pattern to the server as such, with
+  `LIKE ... ESCAPE`. Before, the server took them as wildcards and returned more rows, which
+  the client dropped. These searches now ask for `limit` tags instead of at least 10,000, unless
+  the tag pattern has no wildcards, and the extra rows no longer count towards that cap. All
+  other searches send the same queries as before
 
 ### Fixed
 - Tags with names longer than 24 characters are read. IP.21 cuts the names in SQL replies to 24
