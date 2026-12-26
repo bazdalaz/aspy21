@@ -105,6 +105,21 @@ class TestIsADict:
         pd.testing.assert_frame_equal(loaded, frame)
         assert loaded.attrs == frame.attrs
 
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_pickle_of_a_dict_that_holds_itself(self, protocol):
+        original: Any = TagDescriptions(expected(2))
+        original["self"] = original
+        loaded = pickle.loads(pickle.dumps(original, protocol))
+        assert type(loaded) is dict
+        assert loaded.pop("self") is loaded
+        assert loaded == expected(2)
+
+    def test_shallow_copy(self):
+        original = TagDescriptions(expected(2))
+        copied = copy.copy(original)
+        copied["T1"] = "changed"
+        assert original == expected(2)
+
 
 class TestCopiesAreIndependent:
     @pytest.mark.parametrize("take", [lambda df: df["T1"], lambda df: df.copy()])

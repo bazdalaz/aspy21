@@ -1054,7 +1054,9 @@ class AspenClient:
                 tag; with DESCRIPTION or ALL, a "<tag>_description" column. When a tag has
                 several values at one timestamp (RAW reads), each gets its own row, so the
                 index can repeat. With DESCRIPTION or ALL, df.attrs["tag_descriptions"]
-                maps tag names to descriptions. If one of these added columns would have
+                maps tag names to descriptions; it is a subclass of dict, so pass
+                dict(...) of it to code that accepts only the exact type, such as
+                yaml.safe_dump. If one of these added columns would have
                 the name of another requested tag (tags "PUMP" and "PUMP_status" with
                 STATUS), ValueError is raised: use JSON, or read the tags separately.
             If output=JSON: List of dictionaries, one per value, sorted by time:

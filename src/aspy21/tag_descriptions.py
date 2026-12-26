@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterator
 from typing import Any
 
 _TEXT = frozenset({str})
@@ -29,6 +30,7 @@ class TagDescriptions(dict[str, str]):
             copied[tag] = copy.deepcopy(value, memo)
         return copied
 
-    def __reduce__(self) -> tuple[type[dict], tuple[dict[str, str]]]:
-        # Pickled as a plain dict, so a saved DataFrame can be loaded without aspy21
-        return dict, (dict(self),)
+    def __reduce__(self) -> tuple[type[dict], tuple[()], None, None, Iterator[tuple[str, str]]]:
+        # Pickled as a plain dict, so a saved DataFrame can be loaded without aspy21. The items
+        # come last, to be added to the new dict: a value can refer to this dict
+        return dict, (), None, None, iter(self.items())

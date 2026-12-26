@@ -19,7 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with an empty description and logs a warning. A search by description cuts such a name to 256
   characters, and logs a warning when it finds a name of that length
 - Taking columns from a DataFrame read with DESCRIPTION or ALL is fast again for thousands of
-  tags. pandas copies `df.attrs` for every column, which took seconds in all with 3,000 tags
+  tags. pandas copies `df.attrs` for every column, which took seconds in all with 3,000 tags.
+  `df.attrs["tag_descriptions"]` is now a subclass of `dict`: code that accepts only the exact
+  type, such as `yaml.safe_dump`, needs `dict(df.attrs["tag_descriptions"])`
 
 ## [0.5.0] - 2026-12-26
 
