@@ -423,7 +423,8 @@ asyncio.run(main())
 One client can serve several threads, so calls like this can run at the same time (for
 example with `asyncio.gather`); do not change `base_url`, `datasource` or
 `server_timezone` while they do. Cancelling the await, for example by a timeout, does not
-stop the call: it runs on in its thread.
+stop the call: it runs on in its thread, and leaving the `with` block closes the client
+under it. To limit how long a request may take, set the client's `timeout` instead.
 
 ### Including Status and Descriptions
 
