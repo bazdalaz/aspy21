@@ -348,8 +348,9 @@ class AspenClient:
     """Client for Aspen InfoPlus.21 REST API.
 
     Provides methods to read historical and real-time process data from
-    Aspen IP.21 historian via REST API with automatic batching, retries,
-    and pandas DataFrame output.
+    Aspen IP.21 historian via REST API with retries and pandas DataFrame output.
+    A read() asks for the values of all its tags in one query, and asks for tags again
+    only when the shared row limit cut them short.
 
     Supports context manager protocol for automatic resource cleanup.
 
