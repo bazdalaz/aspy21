@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `clear_cache()`, and `invalidate_cache()` without arguments, also forget the definitions
 
 ### Fixed
-- RAW and INT reads: a JSON integer above 2^53 lost its last digits when the tag also returned
-  a null or a fraction in the same read
+- RAW and INT reads of text and discrete tags: a JSON integer above 2^53 lost its last digits when
+  the tag also returned a null or a fraction in the same read
 
 ## [0.4.0] - 2026-12-26
 

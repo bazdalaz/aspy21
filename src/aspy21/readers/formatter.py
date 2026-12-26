@@ -229,6 +229,26 @@ def _text_column(column: pd.Series, *, history: bool) -> pd.Series:
     return pd.Series(values, index=column.index, name=column.name, dtype=dtype)
 
 
+def _numbers_as_inferred(
+    frames: list[pd.DataFrame], holders: dict[str, list[int]]
+) -> list[pd.DataFrame]:
+    """Give object columns that hold only numbers the dtype pandas gives to their values.
+
+    The parser keeps long integers in an object column, as text tags need every digit.
+    """
+    frames = list(frames)
+    for tag, indexes in holders.items():
+        for i in indexes:
+            column = cast(pd.Series, frames[i][tag])
+            if column.dtype == object and pd.api.types.infer_dtype(column, skipna=True) in (
+                "integer",
+                "mixed-integer-float",
+            ):
+                values = pd.Series(column.tolist(), index=column.index)
+                frames[i] = frames[i].assign(**{tag: values})
+    return frames
+
+
 def _is_number_column(values: pd.Series) -> bool:
     return pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values)
 
@@ -285,6 +305,9 @@ def numeric_tag_values(
     for tag in [tag for tag in holders if types.get(tag) is TagType.TEXT]:
         for i in holders.pop(tag):
             updates[i][tag] = _text_column(cast(pd.Series, frames[i][tag]), history=history)
+
+    if history:
+        frames = _numbers_as_inferred(frames, holders)
 
     # Every other text column of every frame, parsed in one pass per rule
     parsed: dict[tuple[int, str], _Parsed] = {}

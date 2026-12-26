@@ -235,6 +235,21 @@ def test_long_json_integer_keeps_every_digit(server, definition, output, other):
     assert values == ["1234567890123456789", *(["1.5"] if other else [])]
 
 
+@pytest.mark.parametrize("definition", ["IP_AnalogDef", "MyOwnDef", None])
+@pytest.mark.parametrize("others", [[None], [1.5] * 20])
+def test_long_json_integer_of_other_tags_is_a_float(server, caplog, definition, others):
+    """Numbers stay a float column, without a warning about text."""
+    server.add("X", definition, [2**53 + 1, *others])
+
+    df = read(["X"], ReaderType.RAW, DATAFRAME)
+    data = read(["X"], ReaderType.RAW, JSON)
+
+    assert df["X"].dtype == np.float64
+    assert df["X"].isna().sum() == others.count(None)
+    assert [type(value) for value in values_of(data, "X")] == [float] * len(data)
+    assert "returned as text" not in caplog.text
+
+
 @each_text
 def test_column_without_values_has_the_dtype_of_text(server, definition):
     server.add("EMPTY", definition, [None, None])

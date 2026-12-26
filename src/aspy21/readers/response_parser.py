@@ -67,7 +67,8 @@ def _time_index(values: list) -> pd.Index:
 def _value_column(values: list) -> Any:
     """Return the values of a tag for its frame, integers too long for a float kept as such.
 
-    Next to a null or a fraction pandas would turn them into floats and change their digits.
+    Next to a null or a fraction pandas would turn them into floats and change their digits,
+    which matters for a text tag. numeric_tag_values() makes floats of them for other tags.
     """
     if pd.Series(values).dtype == "float64" and any(
         type(value) is int and abs(value) > 2**53 for value in values
