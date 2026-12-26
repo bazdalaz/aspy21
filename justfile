@@ -64,31 +64,6 @@ build: clean
 build-check: build
     uv run twine check dist/*
 
-# Upload to TestPyPI (reads credentials from .env)
-publish-test: build-check
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -f .env ]; then
-        source <(grep -v '^#' .env | grep -E 'PYPI_TEST_' | sed 's/^/export /')
-        export TWINE_USERNAME="${PYPI_TEST_USERNAME}"
-        export TWINE_PASSWORD="${PYPI_TEST_TOKEN}"
-    fi
-    uv run twine upload --repository testpypi dist/*
-
-# Upload to production PyPI (reads credentials from .env)
-publish: build-check
-    #!/usr/bin/env bash
-    set -euo pipefail
-    echo "⚠️  WARNING: Publishing to production PyPI!"
-    echo "Press Ctrl+C to cancel, or Enter to continue..."
-    read
-    if [ -f .env ]; then
-        source <(grep -v '^#' .env | grep -E '^PYPI_USERNAME=|^PYPI_TOKEN=' | sed 's/^/export /')
-        export TWINE_USERNAME="${PYPI_USERNAME}"
-        export TWINE_PASSWORD="${PYPI_TOKEN}"
-    fi
-    uv run twine upload dist/*
-
 # Run pre-commit on all files
 pre-commit:
     uv run pre-commit run --all-files
