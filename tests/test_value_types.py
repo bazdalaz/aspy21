@@ -301,12 +301,39 @@ class TestAnalogTags:
 
     @each_history
     def test_other_text_keeps_the_column_as_text(self, server, read_type, caplog):
-        server.add("TEMP", "IP_AnalogDef", ["1.5"] * 18 + ["Bad", ">>>>"])
+        """Markers are missing all the same, and do not count for the warning."""
+        server.add("TEMP", "IP_AnalogDef", [*["1.5"] * 9, "Bad", ">>>>", "????", ""])
 
         values = values_of(read(["TEMP"], read_type, JSON), "TEMP")
 
-        assert values == ["1.5"] * 18 + ["Bad", ">>>>"]
-        assert "'Bad' is not a number" in caplog.text
+        assert values == ["1.5"] * 9 + ["Bad"]
+        assert "9 of 10 values are numbers, but 'Bad' is not a number" in caplog.text
+
+    @each_output
+    @each_history
+    @pytest.mark.parametrize("marker", [">>>>", " <<<< ", "????", "", "   ", "nan", None])
+    def test_markers_are_missing_next_to_other_text(self, server, read_type, output, marker):
+        server.add("TEMP", "IP_AnalogDef", [" 1.5", marker, "Bad ", "2"], statuses=[0, 8, 0, 0])
+
+        result = read(["TEMP"], read_type, output)
+        with_status = read(["TEMP"], read_type, output, include=IncludeFields.STATUS)
+
+        assert values_of(result, "TEMP") == ["1.5", "Bad", "2"]
+        assert values_of(with_status, "TEMP") == ["1.5", "Bad", "2"]
+        if output is DATAFRAME:
+            assert result["TEMP"].isna().tolist() == [False, True, False, False]
+            assert with_status["TEMP_status"].tolist() == [0, 8, 0, 0]
+        else:
+            assert len(result) == 3
+            assert (with_status[1]["value"], with_status[1]["status"]) == (None, 8)
+
+    @each_history
+    def test_unknown_definition_keeps_markers_next_to_text(self, server, read_type):
+        server.add("X", "MyOwnDef", ["1.5", ">>>>", "", "????", "Bad"])
+
+        values = values_of(read(["X"], read_type, JSON), "X")
+
+        assert values == ["1.5", ">>>>", "", "????", "Bad"]
 
     @pytest.mark.parametrize("storage", ["python", "pyarrow"])
     def test_text_with_a_marker_character_is_not_missing(self, server, storage):

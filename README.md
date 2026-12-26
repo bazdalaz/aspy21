@@ -316,8 +316,9 @@ the record is left out unless `include` adds a status, and `NaN` in a DataFrame.
 | a run of `>` or `<` | RAW and INT: missing; SNAPSHOT: kept as text | kept as text | kept as text |
 
 IP.21 sends a run of `?` for a value it cannot format, such as a bad or unavailable one, and a
-run of `>` or `<` for an analog value it cannot show. If an analog tag returns any other text, all
-its values in that read are text, and a warning is logged when at least 90% of them are numbers.
+run of `>` or `<` for an analog value it cannot show. If an analog tag returns any other text, its
+values in that read are text, also the numbers; missing values stay missing. A warning is logged
+when at least 90% of the values are numbers.
 
 - The definitions are read with one extra request for all tags of a read that are not known yet.
   They are remembered for 24 hours by all clients in the process that use the same server,

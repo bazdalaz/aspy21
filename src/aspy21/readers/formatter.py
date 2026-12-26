@@ -91,6 +91,7 @@ class _Parsed:
         example: str | None,
         numbers: np.ndarray | None,
         stripped: np.ndarray | None,
+        missing: np.ndarray | None = None,
     ):
         self.column = column
         self.present = present
@@ -98,6 +99,7 @@ class _Parsed:
         self.example = example  # a present value that is not a plain decimal
         self._numbers = numbers  # float64, NaN where not a plain decimal (all parsed only)
         self._stripped = stripped  # strings stripped, other values kept (some not parsed)
+        self._missing = missing  # which values are missing also if the tag is text
 
     def numbers(self) -> pd.Series:
         """The values as float64, NaN where missing (only when every value parsed)."""
@@ -111,6 +113,8 @@ class _Parsed:
             values = column.astype("string").str.strip().to_numpy(dtype=object)
         else:
             values = self._stripped
+        if self._missing is not None:
+            values = np.where(self._missing, math.nan, values)
         dtype = column.dtype if pd.api.types.is_string_dtype(column) else object
         return pd.Series(values, index=column.index, name=column.name, dtype=dtype)
 
@@ -121,7 +125,8 @@ def _parse_columns(
     """Parse text columns as numbers, in one vectorized pass over all their values.
 
     Only plain decimals are numbers, unless the tags are known to be analog: then every
-    number is, and in history a run of ">" or "<" is missing.
+    number is, and in history a run of ">" or "<" is missing. Missing values of their history
+    are missing also when other text keeps the tag as text.
 
     The columns are joined into one array, so a wide snapshot frame with thousands of
     one-row columns costs one strip and one match, not one per column.
@@ -190,6 +195,7 @@ def _parse_columns(
                 example,
                 numbers[begin:end] if numbers is not None and complete else None,
                 stripped[begin:end] if stripped is not None and not complete else None,
+                ~present[begin:end] if analog and history else None,
             )
         )
     return results
@@ -238,7 +244,8 @@ def numeric_tag_values(
 
     A tag of type TEXT gets text for every value (see _text_value), also when the server
     sent numbers. For a tag of type ANALOG, every number in text form counts
-    as a number, and in history a run of ">" or "<" is missing; otherwise it follows the
+    as a number. In history a run of ">" or "<" is missing, and missing values are NaN also
+    when other text keeps the column as text. Otherwise it follows the
     rule below, which decides alone for tags of any other or no known type.
 
     Decided per tag, over its value column in every frame that holds it. Values are

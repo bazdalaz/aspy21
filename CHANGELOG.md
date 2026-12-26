@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - RAW and INT reads of analog tags: a run of `>` or `<` (`">>>>"`, a value the server cannot
   show) is missing. Before, one of them made all values of the tag text. SNAPSHOT reads still
   return it as text
+- RAW and INT reads of analog tags that also return other text, such as `"Bad"`: blank values and
+  runs of `?` are missing. Before, they were returned as text
 - Numbers of an analog tag such as `"1E5"` or `"007"` are read as numbers, not as text
 - RAW and INT reads of text and discrete tags keep blank values as `""` and runs of `?` as text,
   also when the read holds nothing else. Before, a read with only such values returned them as

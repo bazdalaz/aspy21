@@ -1018,8 +1018,8 @@ class AspenClient:
             a SNAPSHOT read returns it as text. A missing value is NaN in a DataFrame and has
             no JSON record. With include=STATUS or ALL, a missing value that has a status
             keeps its point: a JSON record with value None and the status, and the status next
-            to the NaN value in a DataFrame. Any other text of an analog tag makes all its
-            values in that read text.
+            to the NaN value in a DataFrame. Any other text of an analog tag makes its
+            values in that read text, also the numbers; missing values stay missing.
 
             For a tag of any other or no known definition the values decide: if all that are
             not missing are plain decimals, they become floats; otherwise the tag gets its
