@@ -30,7 +30,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2 (no floating major tags since v8)
         with:
-          version: "0.14.0"  # the uv that builds a release; Dependabot does not update this
+          version: "0.14.0"  # must match the version in tests.yml; Dependabot does not update it
           enable-cache: false  # a poisoned cache must not reach the published files
 
       - name: Set up Python
