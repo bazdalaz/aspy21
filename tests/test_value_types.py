@@ -18,7 +18,15 @@ import pandas as pd
 import pytest
 import respx
 
-from aspy21 import AspenCache, AspenClient, IncludeFields, OutputFormat, ReaderType, tag_types
+from aspy21 import (
+    AspenCache,
+    AspenClient,
+    AspenSqlError,
+    IncludeFields,
+    OutputFormat,
+    ReaderType,
+    tag_types,
+)
 from aspy21.tag_types import TagType, TagTypeStore, parse_definitions
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -35,6 +43,7 @@ class Server:
         self.values: dict[str, list] = {}
         self.statuses: dict[str, list] = {}
         self.definitions: dict[str, object] = {}
+        self.definition_field = "DEFINITION"  # IP.21 returns this name in capitals
         self.definition_reply: httpx.Response | Exception | None = None
         self.lookups: list[list[str]] = []  # tag names of each definition request
         self.lookup_requests: list[httpx.Request] = []
@@ -61,7 +70,7 @@ class Server:
             if self.definition_reply is not None:
                 return self.definition_reply
             rows = [
-                {"name": name, "definition": definition}
+                {"name": name.lower(), self.definition_field: definition}
                 for name, definition in self.definitions.items()
                 if name.upper() in asked
             ]
@@ -387,6 +396,12 @@ class TestOtherDefinitions:
         server.add("X", definition, ["2"])
         assert values_of(read(["X"], ReaderType.RAW, JSON), "X") == ["2"]
 
+    @pytest.mark.parametrize("field", ["definition", "Definition", "DEFINITION"])
+    def test_field_name_case_does_not_matter(self, server, field):
+        server.definition_field = field
+        server.add("X", "IP_TextDef", ["2"])
+        assert values_of(read(["X"], ReaderType.RAW, JSON), "X") == ["2"]
+
 
 class TestLookup:
     def test_one_request_for_all_new_tags(self, server):
@@ -528,6 +543,7 @@ class TestLookupFailures:
             httpx.Response(200, json=SQL_ERROR),
             httpx.Response(200, text="<html>"),
             httpx.Response(200, json={"rows": 1}),
+            httpx.Response(200, json=[{"name": "a"}, {"name": "b", "DESCRIPTION": "x"}]),
             httpx.Response(500),
             httpx.Response(403),
             httpx.Response(404),
@@ -545,6 +561,18 @@ class TestLookupFailures:
         warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
         assert len(warnings) == 1
         assert "definition" in warnings[0]
+
+    @pytest.mark.parametrize("definition", [None, "", "  "])
+    def test_empty_definitions_are_no_rejection(self, server, caplog, definition):
+        server.add("A", "IP_TextDef", ["1"])
+        server.definition_reply = httpx.Response(
+            200, json=[{"name": "a", "DEFINITION": definition}]
+        )
+        assert values_of(read(["A"], ReaderType.RAW, JSON), "A") == [1.0]
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        server.definition_reply = None
+
+        assert values_of(read(["A"], ReaderType.RAW, JSON), "A") == ["1"]
 
     def test_rejected_lookup_keeps_the_types_already_known(self, server):
         server.add("A", "IP_TextDef", ["1"])
@@ -668,7 +696,7 @@ class TestResultCache:
         [
             httpx.Response(200, content=b""),
             httpx.Response(200, json={"data": []}),
-            httpx.Response(200, json=[{"name": "VALVE"}]),
+            httpx.Response(200, json=[{"name": "valve", "DEFINITION": None}]),
         ],
     )
     def test_not_cached_when_the_reply_lacks_a_tag(self, server, reply):
@@ -769,14 +797,15 @@ class TestStore:
 
 def test_parse_definitions_skips_malformed_rows():
     rows = [
-        {"name": "a", "definition": "IP_AnalogDef"},
-        {"name": "B", "definition": "ip_textdef"},
-        {"name": "C", "definition": "IP_DISCRETEDEF"},
-        {"name": "D", "definition": "Other"},
-        {"name": "E", "definition": None},
-        {"name": "F", "definition": "  "},
-        {"name": None, "definition": "IP_TextDef"},
-        {"definition": "IP_TextDef"},
+        {"name": "a", "DEFINITION": "IP_AnalogDef"},
+        {"NAME": "B", "definition": "ip_textdef"},
+        {"Name": "C", "Definition": "IP_DISCRETEDEF"},
+        {"name": "D", "DEFINITION": "Other"},
+        {"name": "E", "DEFINITION": None},
+        {"name": "F", "DEFINITION": "  "},
+        {"name": None, "DEFINITION": "IP_TextDef"},
+        {"DEFINITION": "IP_TextDef"},
+        {"name": "G"},
         "row",
     ]
     assert parse_definitions(rows) == {
@@ -785,3 +814,12 @@ def test_parse_definitions_skips_malformed_rows():
         "C": TagType.TEXT,
         "D": TagType.OTHER,
     }
+
+
+def test_parse_definitions_without_the_field_is_an_error():
+    """The message names the fields, not their values."""
+    with pytest.raises(AspenSqlError, match=r"no definition field in 2 row\(s\).*DESC, name") as e:
+        parse_definitions([{"name": "secret", "DESC": "hidden"}, "row"])
+    assert "secret" not in str(e.value)
+    assert "hidden" not in str(e.value)
+    assert parse_definitions([]) == {}

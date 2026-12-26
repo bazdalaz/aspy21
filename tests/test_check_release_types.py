@@ -71,12 +71,12 @@ def test_row_counts_include_rows_with_a_missing_value(cr):
 
 def test_definition_kinds(cr):
     records = [
-        {"name": "a", "definition": " ip_analogdef "},
-        {"name": "b", "definition": "IP_TextDef"},
-        {"name": "c", "definition": "IP_DiscreteDef"},
-        {"name": "d", "definition": "MyDef"},
-        {"name": "e", "definition": None},
-        {"definition": "IP_TextDef"},
+        {"name": "a", "DEFINITION": " ip_analogdef "},
+        {"NAME": "b", "definition": "IP_TextDef"},
+        {"Name": "c", "Definition": "IP_DiscreteDef"},
+        {"name": "d", "DEFINITION": "MyDef"},
+        {"name": "e", "DEFINITION": None},
+        {"DEFINITION": "IP_TextDef"},
         "row",
     ]
     assert cr.definition_kinds(records) == {
@@ -197,7 +197,7 @@ class Server:
             if self.reject is not None:
                 return self.reject
             rows = [
-                {"name": n, "definition": DEFINITIONS.get(re.split(r"\d", n)[0], "MyDef")}
+                {"name": n.lower(), "DEFINITION": DEFINITIONS.get(re.split(r"\d", n)[0], "MyDef")}
                 for n in names
             ]
         elif "all_records" in query:
@@ -279,6 +279,27 @@ def test_rejected_definitions_fail_without_naming_anything(run, reply):
     assert out.count("[FAIL]") == 1
     assert_nothing_named(out)
     assert ("HTTP 403" in out) == (reply.status_code == 403)
+
+
+@pytest.mark.parametrize(
+    ("rows", "fields"),
+    [
+        ([{"name": "analog1.pv", "KIND": "SECRETVALUE"}] * 3, "3 rows with the fields KIND, name"),
+        ([{"name": "analog1.pv", "DEFINITION": None}], "1 rows with the fields DEFINITION, name"),
+        ([], "0 rows"),
+    ],
+)
+def test_reply_without_definitions_shows_its_fields(run, rows, fields):
+    server = Server()
+    server.reject = httpx.Response(200, json=rows)
+
+    code, out = run(server)
+
+    assert code == 1
+    line = next(line for line in out.splitlines() if "[FAIL]" in line)
+    assert "0 with a definition" in line
+    assert line.endswith(fields)
+    assert_nothing_named(out)
 
 
 def test_wrong_types_are_found(cr, run, monkeypatch):

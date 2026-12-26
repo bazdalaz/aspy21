@@ -324,9 +324,10 @@ when at least 90% of the values are numbers.
   They are remembered for 24 hours by all clients in the process that use the same server,
   datasource and credentials, also without a cache. `clear_cache()`, or `invalidate_cache()`
   without arguments, forgets them
-- If the server rejects that request, a warning is logged, the types of the unknown tags are
-  decided from the values, and the result is not cached. The request is sent again after 10
-  minutes. A result is also not cached when the server returns no definition for one of its tags.
+- If the server rejects that request, or its reply has no definition field, a warning is logged,
+  the types of the unknown tags are decided from the values, and the result is not cached. The
+  request is sent again after 10 minutes. A result is also not cached when the server returns no
+  definition for one of its tags.
   A connection failure, a timeout, or HTTP 429, 502, 503 or 504 after the retries raises an
   exception, as for the data
 - AVG, MIN, MAX and RNG values are numbers for every tag; no definitions are read

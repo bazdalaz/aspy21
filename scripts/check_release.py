@@ -1291,7 +1291,7 @@ def known_tag(ctx: Context) -> str | None:
     if not ctx.features[TYPES]:
         return ctx.tag
     try:
-        types, _ = read_definitions(ctx, ctx.s.tags)
+        types, _, _ = read_definitions(ctx, ctx.s.tags)
     except (AspenError, httpx.HTTPError):
         return None
     return next((tag for tag in ctx.s.tags if tag_key(tag) in types), None)
@@ -1527,18 +1527,28 @@ _LEADING_ZERO = re.compile(r"[+-]?0\d+(\.\d*)?")
 
 
 def definition_kinds(records: list[Any]) -> dict[str, str]:
-    """The kind of each tag in a definition response by tag key: "none" without a definition."""
+    """The kind of each tag in a definition response by tag key: "none" without a definition.
+
+    Field names match in any case: IP.21 returns "name", but "DEFINITION".
+    """
     kinds = {}
-    for record in records:
-        if isinstance(record, dict) and record.get("name"):
+    for row in records:
+        record = {str(k).lower(): v for k, v in row.items()} if isinstance(row, dict) else {}
+        if record.get("name"):
             definition = str(record.get("definition") or "").strip().upper()
             kind = DEFINITION_KINDS.get(definition, "other") if definition else "none"
             kinds[tag_key(record["name"])] = kind
     return kinds
 
 
-def read_definitions(ctx: Context, names: list[str]) -> tuple[dict[str, str], float]:
-    """Kinds by tag key of the tags with a definition, and the seconds the request took.
+def describe_rows(records: list[Any]) -> str:
+    """The number of rows and the names of their fields, without any value."""
+    fields = sorted({str(field) for row in records if isinstance(row, dict) for field in row})
+    return f"{len(records)} rows" + (f" with the fields {', '.join(fields)}" if fields else "")
+
+
+def read_definitions(ctx: Context, names: list[str]) -> tuple[dict[str, str], float, str]:
+    """Kinds by tag key of the tags with a definition, the seconds taken and the reply's form.
 
     One request, with the query the library sends.
     """
@@ -1547,8 +1557,9 @@ def read_definitions(ctx: Context, names: list[str]) -> tuple[dict[str, str], fl
     started = time.perf_counter()
     records = errors.sql_response_json(post_xml(ctx, xml))
     seconds = time.perf_counter() - started
-    kinds = definition_kinds(records) if isinstance(records, list) else {}
-    return {key: kind for key, kind in kinds.items() if kind != "none"}, seconds
+    rows = records if isinstance(records, list) else []
+    kinds = {key: kind for key, kind in definition_kinds(rows).items() if kind != "none"}
+    return kinds, seconds, describe_rows(rows)
 
 
 def spread(items: list[str], count: int) -> list[str]:
@@ -1688,7 +1699,7 @@ def check_types(ctx: Context, masker: Masker) -> None:
     r.info("Browse *", f"{len(found)} names in {seconds:.1f}s")
 
     try:
-        kinds, seconds = read_definitions(ctx, names)
+        kinds, seconds, reply = read_definitions(ctx, names)
     except (AspenError, httpx.HTTPStatusError) as e:
         if isinstance(e, httpx.HTTPStatusError):
             message = f"HTTP {e.response.status_code}"
@@ -1701,7 +1712,8 @@ def check_types(ctx: Context, masker: Masker) -> None:
     r.check(
         "the server answers the definition request",
         any(count[kind] for kind in DEFINITION_KINDS.values()),
-        f"{len(names)} names, {len(kinds)} with a definition, {seconds:.2f}s, one request",
+        f"{len(names)} names, {len(kinds)} with a definition, {seconds:.2f}s, one request"
+        + ("" if kinds else f"; the reply has {reply}"),
     )
     order = (*DEFINITION_KINDS.values(), "other")
     r.info("tags per definition", ", ".join(f"{count[k]} {k}" for k in order))

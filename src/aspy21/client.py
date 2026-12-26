@@ -1279,8 +1279,9 @@ class AspenClient:
 
         Returns:
             Types by ``tag_key(name)``, without the tags the server does not know, and
-            whether every tag has one. If the server rejects the look-up, a warning is
-            logged and it is not sent again for 10 minutes
+            whether every tag has one. If the server rejects the look-up, or its reply has
+            rows without any definition field, a warning is logged and it is not sent again
+            for 10 minutes
 
         Raises:
             httpx.HTTPStatusError: For HTTP 429, 502, 503 or 504 after any retries; any other

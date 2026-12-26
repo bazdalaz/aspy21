@@ -32,18 +32,29 @@ Identity = tuple[str | None, ...]
 def parse_definitions(response: object) -> dict[str, TagType]:
     """Return the tag types in a definition response, by ``tag_key(name)``.
 
-    Rows without a name or a definition are left out.
+    Field names match in any case: IP.21 returns "name", but "DEFINITION". Rows without a
+    name or a definition are left out.
 
     Raises:
-        AspenSqlError: If the response is not a list of records
+        AspenSqlError: If the response is not a list of records, or if it has rows and none
+            of them has a definition field, not even an empty one
     """
     if not isinstance(response, list):
         kind = type(response).__name__
         raise AspenSqlError(f"Unexpected definition response: expected a list, got {kind}")
+    records = [
+        {str(field).lower(): value for field, value in record.items()}
+        for record in response
+        if isinstance(record, dict)
+    ]
+    if response and not any("definition" in record for record in records):
+        fields = sorted({str(field) for r in response if isinstance(r, dict) for field in r})
+        raise AspenSqlError(
+            f"Unexpected definition response: no definition field in {len(response)} row(s), "
+            f"fields: {', '.join(fields[:10]) or 'none'}"
+        )
     types = {}
-    for record in response:
-        if not isinstance(record, dict):
-            continue
+    for record in records:
         name, definition = record.get("name"), record.get("definition")
         if not name or not isinstance(definition, str) or not definition.strip():
             continue
