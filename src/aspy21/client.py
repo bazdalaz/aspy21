@@ -1895,9 +1895,11 @@ class AspenClient:
         substring = "*" not in tag and "?" not in tag
         # When the server matches a superset of the pattern, the client filter can drop
         # rows the server counted, so ask for the full cap and cut on the client: a ? sent
-        # to Browse as *. SQL LIKE gets the exact pattern
+        # to Browse as *. SQL LIKE gets the exact pattern, but it may ignore the case that
+        # case_sensitive compares: a pattern with a literal _ or % then keeps the full cap
         wide = max(SEARCH_TAG_CAP, tag_limit)
-        sql_limit = wide if substring else tag_limit
+        literal_wildcard = any(c in p for p in (tag, description or "") for c in "_%")
+        sql_limit = wide if substring or (case_sensitive and literal_wildcard) else tag_limit
         browse_limit = wide if substring or "?" in tag else tag_limit
 
         # Step 1: Search for tags

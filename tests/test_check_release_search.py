@@ -69,8 +69,9 @@ def test_server_without_escape_fails(run):
     assert "[FAIL] _ in the description: finds the tags: 1 tags expected, 0 found, 1 miss" in out
 
     def rejects(request: httpx.Request) -> httpx.Response | None:
-        error = {"AtPD_ErrorCode": -1, "AtPD_ErrorString": "Syntax error near 'QX!_71'"}
+        error = {"AtPD_ErrorCode": -1, "AtPD_ErrorString": "Syntax error near ZONE!_% QX!_71"}
         return httpx.Response(200, json=[error]) if b" escape " in request.content else None
 
     out = run(ROWS, rejects)
-    assert "[FAIL] literal _ and % stopped: AspenSqlError" in out
+    for label in ("_ in the description", "% in the description", "_ in the tag pattern"):
+        assert f"[FAIL] {label}: the server accepts the query: AspenSqlError\n" in out

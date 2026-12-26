@@ -1304,7 +1304,12 @@ def check_literal_wildcards(ctx: Context, masker: Masker) -> None:
         r.info("tags listed with their descriptions", len(listed))
 
         def compare(label: str, expected: set[str], fits: Callable[[Any], bool], **search) -> None:
-            found: Any = c.search(**search, include=IncludeFields.DESCRIPTION, limit=limit)
+            try:
+                found: Any = c.search(**search, include=IncludeFields.DESCRIPTION, limit=limit)
+            except (AspenSqlError, httpx.HTTPStatusError) as e:
+                # Only the type: the message can repeat the pattern, a part of a name
+                r.check(f"{label}: the server accepts the query", False, type(e).__name__)
+                return
             missing = expected - {tag_key(name) for name in names_of(found)}
             detail = f"{len(expected)} tags expected, {len(found)} found"
             if missing and len(found) >= limit:

@@ -75,7 +75,7 @@ def random_text(rng: random.Random, alphabet: str, longest: int) -> str:
 
 def test_generated_patterns_find_the_same_tags_as_without_escape(mock_api, monkeypatch):
     rng = random.Random(21)
-    names = sorted({random_text(rng, ALPHABET, 4).upper() for _ in range(300)})
+    names = sorted({random_text(rng, ALPHABET, 4) for _ in range(300)})
     rows = [(name, random_text(rng, ALPHABET, 5)) for name in names]
     escaped, unescaped = Server(rows), Server(rows, ignore_m=True)
     route = mock_api.post(f"{BASE_URL}/SQL")
@@ -84,6 +84,7 @@ def test_generated_patterns_find_the_same_tags_as_without_escape(mock_api, monke
             "tag": rng.choice(["*", random_text(rng, ALPHABET + "**??", 4)]),
             "description": random_text(rng, ALPHABET + "**??", 4),
             "limit": rng.choice([1, 3, 10_000]),
+            "case_sensitive": rng.random() < 0.3,
             "include": IncludeFields.DESCRIPTION,
         }
         for _ in range(1500)
@@ -105,6 +106,15 @@ def test_generated_patterns_find_the_same_tags_as_without_escape(mock_api, monke
     # The patterns are worth comparing: many find tags, and many save rows
     assert found > 300
     assert fewer > 300
+
+
+def test_case_sensitive_search_reads_past_names_in_another_case(mock_api):
+    """LIKE may ignore case: rows the client drops must not use up the limit."""
+    server = Server([(f"FIC_{i}", "Flow") for i in range(5)] + [("Fic_9", "Flow")])
+    mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=server)
+
+    with client() as c:
+        assert c.search("Fic_*", description="flow", case_sensitive=True, limit=1) == ["Fic_9"]
 
 
 def test_only_the_rows_wanted_are_sent(mock_api):
