@@ -24,6 +24,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 import aspy21
+import aspy21.client as client_module
 from aspy21 import AspenClient, OutputFormat, ReaderType, configure_logging
 from aspy21.readers import base_reader
 from aspy21.utils import server_now
@@ -34,7 +35,7 @@ configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
 failures: list[str] = []
 server_seconds = 0.0
 
-_send = base_reader.send
+_send = base_reader.send  # the same function as client_module.send
 
 
 def timed_send(*args, **kwargs):
@@ -46,7 +47,9 @@ def timed_send(*args, **kwargs):
     return response
 
 
+# Readers send the data requests, the client the one for the definitions of the tags
 base_reader.send = timed_send
+client_module.send = timed_send
 
 
 def check(name: str, ok: bool, detail: object = "") -> None:

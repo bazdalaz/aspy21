@@ -94,6 +94,7 @@ class TestAspenClientCache:
                 cache="invalid",  # type: ignore[arg-type]
             )
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_read_caches_historical_data(self, mock_api):
         """Test that historical data is cached."""
@@ -149,6 +150,7 @@ class TestAspenClientCache:
 
         client.close()
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_read_does_not_cache_current_data(self, mock_api):
         """Test that current/future data is not cached with long TTL."""
@@ -181,6 +183,7 @@ class TestAspenClientCache:
 
         client.close()
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_read_dataframe_caching(self, mock_api):
         """Test caching works with DataFrame output."""
@@ -406,6 +409,7 @@ def _client(cache: bool | AspenCache = True, **kwargs: Any) -> AspenClient:
 class TestReadCacheKey:
     """Every read() argument that changes the result must be part of the cache key."""
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_json_then_dataframe_not_shared(self, mock_api):
         """A cached JSON result must not be returned for a DataFrame request."""
@@ -418,6 +422,7 @@ class TestReadCacheKey:
         assert isinstance(as_df, pd.DataFrame)
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_dataframe_then_json_not_shared(self, mock_api):
         """A cached DataFrame must not be returned for a JSON request."""
@@ -430,6 +435,7 @@ class TestReadCacheKey:
         assert isinstance(as_json, list)
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_each_output_format_cached_separately(self, mock_api):
         """Repeating each format after both are cached hits the cache."""
@@ -446,6 +452,7 @@ class TestReadCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_different_limit_not_shared(self, mock_api):
         """Reads with different limits are cached separately."""
@@ -457,6 +464,7 @@ class TestReadCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_different_include_not_shared(self, mock_api):
         """Reads with different include fields are cached separately."""
@@ -501,6 +509,7 @@ class TestReadCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_tag_order_not_shared(self, mock_api):
         """Tag order sets column order, so it is part of the key."""
@@ -519,6 +528,7 @@ class TestReadCacheKey:
         assert list(df_ba.columns) == ["TAG2", "TAG1"]
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_same_tags_same_order_hit(self, mock_api):
         """Repeating a multi-tag read in the same order hits the cache."""
@@ -530,6 +540,7 @@ class TestReadCacheKey:
         assert first == second
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_equivalent_start_end_strings_hit(self, mock_api):
         """Start/end strings for the same server time share one entry."""
@@ -546,6 +557,7 @@ class TestReadCacheKey:
 class TestSharedCacheKey:
     """Clients sharing one AspenCache must not serve each other's results."""
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_same_settings_share_entries(self, mock_api):
         """Clients with identical settings still benefit from a shared cache."""
@@ -558,6 +570,7 @@ class TestSharedCacheKey:
         assert r1 == r2
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_different_datasource_not_shared(self, mock_api):
         """Clients on different datasources keep separate read entries."""
@@ -569,6 +582,7 @@ class TestSharedCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_different_base_url_not_shared(self, mock_api):
         """Clients on different servers keep separate read entries."""
@@ -582,6 +596,7 @@ class TestSharedCacheKey:
         assert route_a.call_count == 1
         assert route_b.call_count == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_trailing_slash_base_url_shared(self, mock_api):
         """A trailing slash on base_url does not split the cache."""
@@ -593,6 +608,7 @@ class TestSharedCacheKey:
 
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_different_server_timezone_not_shared(self, mock_api):
         """Results localized to one time zone are not served to another."""
@@ -612,6 +628,7 @@ class TestSharedCacheKey:
         assert str(df_berlin.index.tz) == "Europe/Berlin"
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_naive_and_aware_clients_not_shared(self, mock_api):
         """A client without server_timezone does not get tz-aware cached results."""
@@ -805,6 +822,7 @@ class TestReadCacheKeyParams:
 class TestCachedResultsAreCopies:
     """Modifying a returned result must not change what later cache hits return."""
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_mutating_first_dataframe_does_not_change_cache(self, mock_api):
         _mock_sql(mock_api)
@@ -818,6 +836,7 @@ class TestCachedResultsAreCopies:
         assert again["TAG1"].tolist() == [10.5, 11.5]
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_mutating_cache_hit_dataframe_does_not_change_cache(self, mock_api):
         _mock_sql(mock_api)
@@ -832,6 +851,7 @@ class TestCachedResultsAreCopies:
         assert list(again.columns) == ["TAG1"]
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_mutating_json_records_does_not_change_cache(self, mock_api):
         _mock_sql(mock_api)
@@ -867,6 +887,7 @@ class TestInvalidateCache:
         for tags in tag_lists:
             client.read(tags, start=start, end=end)
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_by_tag(self, mock_api):
         _mock_sql(mock_api)
@@ -880,6 +901,7 @@ class TestInvalidateCache:
 
     @respx.mock
     @pytest.mark.parametrize(("cached", "invalidated"), [("tag1", "TAG1"), ("TAG1", "Tag1")])
+    @pytest.mark.usefixtures("definitions_known")
     def test_tag_case_ignored(self, mock_api, cached, invalidated):
         """Tag names are case-insensitive in IP.21, so also when invalidating."""
         _mock_sql(mock_api)
@@ -888,12 +910,14 @@ class TestInvalidateCache:
             assert client.invalidate_cache(tags=[invalidated]) == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_entry_with_any_matching_tag_removed(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
             self._fill(client, ["TAG1", "TAG2"])
             assert client.invalidate_cache(tags=["TAG2"]) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_unknown_tag_removes_nothing(self, mock_api):
         _mock_sql(mock_api)
@@ -905,6 +929,7 @@ class TestInvalidateCache:
         assert len(mock_api.calls) == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_all_variants_of_a_read_removed(self, mock_api):
         """Entries differing only by output format or limit are all removed."""
         _mock_sql(mock_api)
@@ -915,6 +940,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(tags=["TAG1"]) == 3
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_by_time_range(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
@@ -924,6 +950,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(tags=["TAG1"]) == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_start_only(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
@@ -933,6 +960,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(start=START) == 2
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_time_range_without_tags(self, mock_api):
         _mock_sql(mock_api)
         with _client() as client:
@@ -940,6 +968,7 @@ class TestInvalidateCache:
             assert client.invalidate_cache(start=START, end=END) == 2
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_equivalent_timestamp_strings_match(self, mock_api):
         """Start/end are compared as server times, not as raw strings."""
         _mock_sql(mock_api)
@@ -954,6 +983,7 @@ class TestInvalidateCache:
         assert count == 1
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_search_entries_kept(self, mock_api):
         _mock_sql(mock_api)
         route = _mock_browse(mock_api)
@@ -965,6 +995,7 @@ class TestInvalidateCache:
 
         assert route.call_count == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_other_clients_entries_kept(self, mock_api):
         """Invalidating on one client leaves other datasources' entries in a shared cache."""

@@ -183,7 +183,8 @@ class FlakyTransport(httpx.BaseTransport):
         self.fail = fail
         self.error = error
         self.attempts = 0  # requests aspy21 sent, failed or forwarded
-        self.forwarded = 0  # requests that reached the server
+        self.forwarded = 0  # requests that reached the server, without the next ones
+        self.definitions = 0  # requests for the definition of the tag that reached it
         self.real = httpx.HTTPTransport(verify=verify_ssl)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -192,7 +193,10 @@ class FlakyTransport(httpx.BaseTransport):
             if self.error == "connect":
                 raise httpx.ConnectError("injected by smoke test", request=request)
             return httpx.Response(503, request=request)
-        self.forwarded += 1
+        if b'g="aspy21_definitions"' in request.content:
+            self.definitions += 1
+        else:
+            self.forwarded += 1
         return self.real.handle_request(request)
 
 
@@ -212,7 +216,9 @@ class RetryLog(logging.Handler):
         self.logger.setLevel(self.old_level)
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
+        # Only retries: a rejected request for the tag definition logs a warning as well
+        if record.getMessage().startswith("Request failed"):
+            self.messages.append(record.getMessage())
 
 
 @contextmanager
@@ -234,6 +240,8 @@ def flaky_client(transport: httpx.BaseTransport, **kwargs) -> Iterator[AspenClie
 def retry_recovers(fail: int, error: str, operation: str) -> str:
     """Fail `fail` requests, then expect real data after exactly `fail` retries."""
     transport = FlakyTransport(fail, error)
+    # A read also asks for the definition of the tag, which this new client does not know
+    expected = 0 if operation == "search" else 1
     with RetryLog() as warnings, flaky_client(transport) as client:
         if operation == "search":
             result = client.search(tag=tag[:3] + "*", limit=5)
@@ -241,10 +249,10 @@ def retry_recovers(fail: int, error: str, operation: str) -> str:
             result = client.read([tag])
     if not result:
         raise AssertionError("No data after retries")
-    if len(warnings) != fail or transport.forwarded != 1:
+    if len(warnings) != fail or transport.forwarded != 1 or transport.definitions != expected:
         raise AssertionError(
-            f"Expected {fail} retries and 1 request to the server, got {len(warnings)} "
-            f"retries and {transport.forwarded} requests: {warnings}"
+            f"Expected {fail} retries, 1 request to the server and {expected} for definitions, got "
+            f"{len(warnings)}, {transport.forwarded} and {transport.definitions}: {warnings}"
         )
     return f"{warnings} -> {result}"
 

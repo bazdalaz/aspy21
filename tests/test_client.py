@@ -115,6 +115,7 @@ def test_api_error_response(mock_api):
     c.close()
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_snapshot_read_uses_sql(mock_api, monkeypatch):
     """Test that snapshot reads use SQL endpoint without start/end."""
     route = mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL")
@@ -866,6 +867,7 @@ def test_search_hybrid_mode_json(mock_api):
     c.close()
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_search_hybrid_mode_with_description_filter(mock_api):
     """Test hybrid mode with description-based search (SQL endpoint)."""
     # Mock SQL endpoint for description search

@@ -11,6 +11,7 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from ..tag_types import TagType
 from .response_parser import StatusKey
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,12 @@ def _too_many_digits(text: pd.Series) -> np.ndarray:
 # such as a bad or unavailable value: it is missing, not text
 _MISSING_MARKER = r"\?+"
 
+# It sends a run of ">" or "<" for a value of an analog tag outside the range it can show
+_OUT_OF_RANGE_MARKER = r">+|<+"
+
+# Any number: what counts for a tag known to be analog, where "007" or "1E5" is no code
+_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+
 # Share of a tag's non-empty values that must parse before a text result is worth a warning
 _MOSTLY_NUMERIC = 0.9
 
@@ -84,6 +91,7 @@ class _Parsed:
         example: str | None,
         numbers: np.ndarray | None,
         stripped: np.ndarray | None,
+        missing: np.ndarray | None = None,
     ):
         self.column = column
         self.present = present
@@ -91,6 +99,7 @@ class _Parsed:
         self.example = example  # a present value that is not a plain decimal
         self._numbers = numbers  # float64, NaN where not a plain decimal (all parsed only)
         self._stripped = stripped  # strings stripped, other values kept (some not parsed)
+        self._missing = missing  # which values are missing also if the tag is text
 
     def numbers(self) -> pd.Series:
         """The values as float64, NaN where missing (only when every value parsed)."""
@@ -104,12 +113,20 @@ class _Parsed:
             values = column.astype("string").str.strip().to_numpy(dtype=object)
         else:
             values = self._stripped
+        if self._missing is not None:
+            values = np.where(self._missing, math.nan, values)
         dtype = column.dtype if pd.api.types.is_string_dtype(column) else object
         return pd.Series(values, index=column.index, name=column.name, dtype=dtype)
 
 
-def _parse_columns(columns: list[pd.Series]) -> list[_Parsed]:
-    """Parse text columns as plain decimals, in one vectorized pass over all their values.
+def _parse_columns(
+    columns: list[pd.Series], *, analog: bool = False, history: bool = False
+) -> list[_Parsed]:
+    """Parse text columns as numbers, in one vectorized pass over all their values.
+
+    Only plain decimals are numbers, unless the tags are known to be analog: then every
+    number is, and in history a run of ">" or "<" is missing. Missing values of their history
+    are missing also when other text keeps the tag as text.
 
     The columns are joined into one array, so a wide snapshot frame with thousands of
     one-row columns costs one strip and one match, not one per column.
@@ -121,17 +138,22 @@ def _parse_columns(columns: list[pd.Series]) -> list[_Parsed]:
     else:
         joined = pd.Series(np.concatenate([c.to_numpy(dtype=object) for c in columns]))
     text = joined.astype("string").str.strip()
-    plain = text.str.fullmatch(_PLAIN_DECIMAL).fillna(False).to_numpy(dtype=bool)
-    # Only a value longer than _MAX_DIGITS characters can have more significant digits
-    long = plain & text.str.len().gt(_MAX_DIGITS).fillna(False).to_numpy(dtype=bool)
-    if long.any():
-        plain[long] = ~_too_many_digits(text[long])
+    pattern = _NUMBER if analog else _PLAIN_DECIMAL
+    plain = text.str.fullmatch(pattern).fillna(False).to_numpy(dtype=bool)
+    if not analog:
+        # Only a value longer than _MAX_DIGITS characters can have more significant digits
+        long = plain & text.str.len().gt(_MAX_DIGITS).fillna(False).to_numpy(dtype=bool)
+        if long.any():
+            plain[long] = ~_too_many_digits(text[long])
     present = text.ne("").fillna(False).to_numpy(dtype=bool) & ~plain
     # "nan" (any case) and a run of "?" (IP.21's marker for a value it cannot format) are
     # missing, as "" and nulls are; only values that are not plain decimals need the check
+    markers = (
+        f"(?:{_MISSING_MARKER}|{_OUT_OF_RANGE_MARKER})" if analog and history else _MISSING_MARKER
+    )
     if present.any():
         candidates = text[present]
-        marker = candidates.str.lower().eq("nan") | candidates.str.fullmatch(_MISSING_MARKER)
+        marker = candidates.str.lower().eq("nan") | candidates.str.fullmatch(markers)
         present[present] = ~marker.fillna(False).to_numpy(dtype=bool)
     bad = present.copy()
     present |= plain
@@ -142,7 +164,7 @@ def _parse_columns(columns: list[pd.Series]) -> list[_Parsed]:
         (int(present_sum[end] - present_sum[begin]), int(plain_sum[end] - plain_sum[begin]))
         for begin, end in pairwise(bounds)
     ]
-    # Every plain decimal is a valid float, so astype parses them; only needed when some
+    # Every match is a valid float, so astype parses them; only needed when some
     # column parsed completely
     numbers = None
     if any(n_present == n_parsed for n_present, n_parsed in counts):
@@ -173,17 +195,78 @@ def _parse_columns(columns: list[pd.Series]) -> list[_Parsed]:
                 example,
                 numbers[begin:end] if numbers is not None and complete else None,
                 stripped[begin:end] if stripped is not None and not complete else None,
+                ~present[begin:end] if analog and history else None,
             )
         )
     return results
+
+
+def _text_value(value: object, *, history: bool) -> object:
+    """Return a value of a text or discrete tag as stripped text, NaN if it is missing.
+
+    Nulls are missing. So are blank text, "nan" (any case) and a run of "?" as the current
+    value; in history they are kept, as a blank can be a real state. A JSON number becomes
+    its plain decimal text, without ".0" for a whole number.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if history:
+            return text
+        return text if text.strip("?") and text.lower() != "nan" else math.nan
+    if not _is_present(value):
+        return math.nan
+    value = _python_value(value)
+    if isinstance(value, float):
+        return np.format_float_positional(value, trim="-")
+    return str(value)
+
+
+def _text_column(column: pd.Series, *, history: bool) -> pd.Series:
+    """Return a column of a text or discrete tag as text, NaN where a value is missing."""
+    # The dtype pandas gives to text (object, or str since pandas 3), also without any value
+    dtype = pd.Series([""]).dtype
+    values = [_text_value(value, history=history) for value in column.tolist()]
+    return pd.Series(values, index=column.index, name=column.name, dtype=dtype)
+
+
+def _numbers_as_inferred(
+    frames: list[pd.DataFrame], holders: dict[str, list[int]]
+) -> list[pd.DataFrame]:
+    """Give object columns that hold only numbers the dtype pandas gives to their values.
+
+    The parser keeps long integers in an object column, as text tags need every digit.
+    """
+    frames = list(frames)
+    for tag, indexes in holders.items():
+        for i in indexes:
+            column = cast(pd.Series, frames[i][tag])
+            if column.dtype == object and pd.api.types.infer_dtype(column, skipna=True) in (
+                "integer",
+                "mixed-integer-float",
+            ):
+                values = pd.Series(column.tolist(), index=column.index)
+                frames[i] = frames[i].assign(**{tag: values})
+    return frames
 
 
 def _is_number_column(values: pd.Series) -> bool:
     return pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values)
 
 
-def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.DataFrame]:
+def numeric_tag_values(
+    frames: list[pd.DataFrame],
+    tags: list[str],
+    types: dict[str, TagType] | None = None,
+    *,
+    history: bool = False,
+) -> list[pd.DataFrame]:
     """Return frames with numeric tags as numbers and text tags as stripped text.
+
+    A tag of type TEXT gets text for every value (see _text_value), also when the server
+    sent numbers. For a tag of type ANALOG, every number in text form counts
+    as a number. In history a run of ">" or "<" is missing, and missing values are NaN also
+    when other text keeps the column as text. Otherwise it follows the
+    rule below, which decides alone for tags of any other or no known type.
 
     Decided per tag, over its value column in every frame that holds it. Values are
     stripped; "", "nan" (any case), a run of "?" ("????????", IP.21's marker for a value it
@@ -199,6 +282,8 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
     Args:
         frames: DataFrames from the readers, one or more tags each
         tags: Requested tag names (the value columns)
+        types: Known types by tag name
+        history: The values are historical (RAW, INT), not current ones
 
     Returns:
         New frames (the given frames are not modified)
@@ -212,19 +297,33 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
             if name in wanted:
                 holders.setdefault(name, []).append(i)
 
-    # Every text tag column of every frame, parsed in one pass
-    keys = [
-        (i, tag)
-        for tag, indexes in holders.items()
-        for i in indexes
-        if not _is_number_column(cast(pd.Series, frames[i][tag]))
-    ]
-    columns = [cast(pd.Series, frames[i][tag]) for i, tag in keys]
-    parsed = dict(zip(keys, _parse_columns(columns), strict=True)) if keys else {}
-
     # Converted columns per frame, assigned once per frame at the end: assigning them one
     # by one copies a wide snapshot frame once per tag
     updates: list[dict[str, pd.Series]] = [{} for _ in frames]
+
+    types = types or {}
+    for tag in [tag for tag in holders if types.get(tag) is TagType.TEXT]:
+        for i in holders.pop(tag):
+            updates[i][tag] = _text_column(cast(pd.Series, frames[i][tag]), history=history)
+
+    if history:
+        frames = _numbers_as_inferred(frames, holders)
+
+    # Every other text column of every frame, parsed in one pass per rule
+    parsed: dict[tuple[int, str], _Parsed] = {}
+    for analog in (False, True):
+        keys = [
+            (i, tag)
+            for tag, indexes in holders.items()
+            if (types.get(tag) is TagType.ANALOG) == analog
+            for i in indexes
+            if not _is_number_column(cast(pd.Series, frames[i][tag]))
+        ]
+        if keys:
+            columns = [cast(pd.Series, frames[i][tag]) for i, tag in keys]
+            results = _parse_columns(columns, analog=analog, history=history)
+            parsed.update(zip(keys, results, strict=True))
+
     for tag, indexes in holders.items():
         mine = {i: parsed[(i, tag)] for i in indexes if (i, tag) in parsed}
         if not mine:
@@ -244,10 +343,14 @@ def numeric_tag_values(frames: list[pd.DataFrame], tags: list[str]) -> list[pd.D
         good = already + sum(p.parsed for p in mine.values())
         if good / present >= _MOSTLY_NUMERIC:
             example = next(p.example for p in mine.values() if p.example is not None)
+            expected = (
+                "number"
+                if types.get(tag) is TagType.ANALOG
+                else f"plain decimal of at most {_MAX_DIGITS} significant digits"
+            )
             logger.warning(
                 f"{tag}: returned as text: {good} of {present} values are numbers, but "
-                f"{example!r} is not a plain decimal of at most {_MAX_DIGITS} significant "
-                "digits"
+                f"{example!r} is not a {expected}"
             )
 
     return [

@@ -71,6 +71,7 @@ def counts(df: pd.DataFrame, tags: list[str]) -> dict[str, int]:
     return {tag: len(df[tag].dropna()) if tag in df.columns else 0 for tag in tags}
 
 
+@pytest.mark.usefixtures("definitions_known")
 @pytest.mark.parametrize(
     "tags",
     [["FAST", "MEDIUM", "SLOW"], ["SLOW", "MEDIUM", "FAST"]],
@@ -94,6 +95,7 @@ def test_tag_with_fewer_rows_than_limit_is_complete(mock_api):
     assert counts(df, ["A", "B"]) == {"A": 10, "B": 3}
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_one_request_when_limit_not_reached(mock_api):
     df, calls = read(mock_api, {"A": 5, "B": 7}, ["A", "B"], limit=10)
 
@@ -101,6 +103,7 @@ def test_one_request_when_limit_not_reached(mock_api):
     assert calls == 1
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_one_request_for_one_tag(mock_api):
     df, calls = read(mock_api, {"A": 40}, ["A"], limit=10)
 
@@ -158,6 +161,7 @@ def read_with_route(mock_api, side_effect, tags: list[str], limit: int):
 
 
 class TestReReadRounds:
+    @pytest.mark.usefixtures("definitions_known")
     def test_200_sparse_tags_take_two_requests(self, mock_api):
         """Previously one request per tag after the batch: 134 requests."""
         tags = [f"T{i:03d}" for i in range(200)]
@@ -170,6 +174,7 @@ class TestReReadRounds:
         # tag, 20% headroom, for the 133 tags left
         assert limits_sent(route) == [2000, 4788]
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_dense_tags_read_one_per_query(self, mock_api):
         """Tags far above the limit: rounds would pull whole tags; one query each instead."""
         tags = [f"T{i:03d}" for i in range(200)]
@@ -182,6 +187,7 @@ class TestReReadRounds:
         # The batch returned only T000 (cut by m): no density known, so no rounds
         assert limits_sent(route) == [2000] + [10] * 199
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_tags_denser_than_the_round_limit_read_one_per_query(self, mock_api):
         tags = [f"T{i:03d}" for i in range(200)]
 
@@ -192,6 +198,7 @@ class TestReReadRounds:
         # one per query, as rounds would transfer 10x the rows asked for
         assert limits_sent(route) == [2000] + [10] * 180
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_mixed_sparse_then_dense_tags(self, mock_api):
         tags = [f"T{i:03d}" for i in range(200)]
         rows = {tag: 5 if i < 100 else 1_000_000 for i, tag in enumerate(tags)}
@@ -203,6 +210,7 @@ class TestReReadRounds:
         # 4x the limit: the 99 tags after it are read one per query
         assert limits_sent(route) == [2000] + [10] * 99
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_alternating_sparse_and_dense_tags(self, mock_api):
         """Sparse tags returned whole must not hide the dense ones cut after them."""
         tags = [f"T{i:03d}" for i in range(200)]
@@ -223,6 +231,7 @@ class TestReReadRounds:
         assert limits_sent(route) == [2000] + [10] * 198
         assert sum(returned) <= 2000 + 10 * 198  # not ~100 rounds of ~2,000 rows
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_sparse_tags_before_the_cut_are_not_read_again(self, mock_api):
         rows = {"A": 3, "B": 50, "C": 3}
 
@@ -235,6 +244,7 @@ class TestReReadRounds:
         assert "'C'" in route.calls[1].request.content.decode()
         assert "'A'" not in route.calls[1].request.content.decode()
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_tag_names_compared_without_case(self, mock_api):
         """The server returns stored (upper case) names for lower case requests."""
         server = history_server({"a": 3, "b": 50, "c": 3}, upper=True)
@@ -244,6 +254,7 @@ class TestReReadRounds:
         assert counts(df, ["a", "b", "c"]) == {"a": 3, "b": 10, "c": 3}
         assert route.call_count == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_no_data_tag_before_the_cut_still_reported(self, mock_api, caplog):
         with caplog.at_level(logging.WARNING):
             df, route = read_with_route(
@@ -254,6 +265,7 @@ class TestReReadRounds:
         assert "No data in SQL response for tag NONE" in caplog.text
         assert route.call_count == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_result_out_of_query_order_falls_back_to_one_tag_at_a_time(self, mock_api, caplog):
         reversed_server = history_server({"A": 40, "B": 30, "C": 5}, reverse=True)
 
@@ -265,6 +277,7 @@ class TestReReadRounds:
         # Same requests as reading each short tag alone: the batch (C, then B), then A and C
         assert route.call_count == 3
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_worst_case_one_tag_per_round_terminates(self, mock_api):
         """Each tag is denser than the estimate from the tags before it."""
         tags = ["T0", "T1", "T2", "T3", "T4"]
@@ -276,6 +289,7 @@ class TestReReadRounds:
         # The batch returned only T0, cut: the rest are read one per query
         assert limits_sent(route) == [5, 1, 1, 1, 1]
 
+    @pytest.mark.usefixtures("definitions_known")
     def test_round_limit_is_capped(self, mock_api, monkeypatch):
         from aspy21.readers import base_reader
 
@@ -342,6 +356,7 @@ ALICE = httpx.BasicAuth("alice", "a")
 BOB = httpx.BasicAuth("bob", "b")
 
 
+@pytest.mark.usefixtures("definitions_known")
 @pytest.mark.parametrize(
     ("rows", "limits"),
     [

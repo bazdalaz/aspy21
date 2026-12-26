@@ -386,6 +386,7 @@ def test_missing_value_without_status_has_no_record():
     assert [(record["value"], record["status"]) for record in data] == [(52.8, 0), (53.0, 0)]
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_question_mark_run_is_not_a_warning(caplog):
     values = [f"  {i}.5" for i in range(30)] + ["????????"]
     data = read_json(history("FIC101.PV", values), ["FIC101.PV"])
@@ -454,6 +455,7 @@ def test_aggregates(output):
         assert json_values(result, "A") == [52.8, 53.2]
 
 
+@pytest.mark.usefixtures("definitions_known")
 def test_cache_stores_converted_values():
     records = history("NUM", ["  52.8"])
     with respx.mock:

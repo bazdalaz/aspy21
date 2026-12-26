@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The definition of a tag decides the type of its values in RAW, INT and SNAPSHOT reads: analog
+  tags are numbers, text and discrete tags are strings. Before, the values of each read decided,
+  so a discrete tag that returned `"OPEN"`, `"2"` gave `"2"`, but `2.0` when it returned only
+  `"2"`. It is now `"2"` in both reads. Tags with any other definition are read as before
+- Digits of a text or discrete tag are returned as sent: `"01"` and `"2.50"`, not `2.5`
+- RAW and INT reads of analog tags: a run of `>` or `<` (`">>>>"`, a value the server cannot
+  show) is missing. Before, one of them made all values of the tag text. SNAPSHOT reads still
+  return it as text
+- RAW and INT reads of analog tags that also return other text, such as `"Bad"`: blank values and
+  runs of `?` are missing. Before, they were returned as text
+- Numbers of an analog tag such as `"1E5"` or `"007"` are read as numbers, not as text
+- RAW and INT reads of text and discrete tags keep blank values as `""` and runs of `?` as text,
+  also when the read holds nothing else. Before, a read with only such values returned them as
+  missing
+- The definitions are read with one extra request for the tags of a read that are not known yet,
+  and remembered until the process ends by all its clients with the same server, datasource
+  and credentials, also without a cache. If the server rejects the request, a warning is logged,
+  the values decide as before, and the result is not cached; it is sent again after 10 minutes
+- `clear_cache()`, and `invalidate_cache()` without arguments, also forget the definitions
+
+### Fixed
+- RAW and INT reads of text and discrete tags: a JSON integer above 2^53 lost its last digits when
+  the tag also returned a null or a fraction in the same read
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

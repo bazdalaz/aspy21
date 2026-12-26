@@ -88,6 +88,7 @@ class TestRepeatedTags:
 
         assert list(df.columns) == ["B", "A"]
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_repeats_share_the_cache_entry(self):
         route = respx.post(SQL_URL).mock(return_value=httpx.Response(200, json=history_rows("T1")))
@@ -277,6 +278,7 @@ class TestChangingSettings:
         assert client.datasource == ""
         assert all(reader.datasource == "" for reader in client._readers)
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_server_timezone(self, client):
         sql = respx.post(SQL_URL).mock(return_value=httpx.Response(200, json=history_rows("T1")))
@@ -310,6 +312,7 @@ class TestChangingSettings:
         assert sql.call_count == retries + 1
         assert browse.call_count == retries + 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     @pytest.mark.parametrize(
         ("name", "value"),

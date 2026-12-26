@@ -77,6 +77,7 @@ def _entries(cache: AspenCache) -> list[CacheEntry]:
 class TestCredentialsInCacheKey:
     """A shared cache must not give one user's results to a client with other credentials."""
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_different_credentials_not_shared(self, mock_api):
         _mock_sql(mock_api)
@@ -90,6 +91,7 @@ class TestCredentialsInCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_same_user_other_password_not_shared(self, mock_api):
         _mock_sql(mock_api)
@@ -103,6 +105,7 @@ class TestCredentialsInCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_authenticated_and_anonymous_not_shared(self, mock_api):
         _mock_sql(mock_api)
@@ -113,6 +116,7 @@ class TestCredentialsInCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_same_credentials_shared(self, mock_api):
         _mock_sql(mock_api)
@@ -126,6 +130,7 @@ class TestCredentialsInCacheKey:
 
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_same_auth_object_shared(self, mock_api):
         _mock_sql(mock_api)
@@ -137,6 +142,7 @@ class TestCredentialsInCacheKey:
 
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_different_auth_objects_not_shared(self, mock_api):
         """Auth objects are opaque: equal settings in two objects do not share entries."""
@@ -151,6 +157,7 @@ class TestCredentialsInCacheKey:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_same_http_client_shared_other_not(self, mock_api):
         _mock_sql(mock_api)
@@ -196,6 +203,7 @@ class TestCredentialsInCacheKey:
         with _client(auth=auth) as c1, _client(auth=auth) as c2:
             assert c1._client_cache_identity() == c2._client_cache_identity()
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_replaced_http_client_auth_not_shared(self, mock_api):
         """Replacing http_client.auth later changes the identity, for reads and invalidation."""
@@ -249,6 +257,7 @@ class TestCredentialsInCacheKey:
         assert len(mock_api.calls) == 2
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_invalidate_only_own_credentials(self, mock_api):
         _mock_sql(mock_api)
         shared = AspenCache()
@@ -263,6 +272,7 @@ class TestCredentialsInCacheKey:
         assert shared.get_stats()["size"] == 0
 
     @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
     def test_password_not_in_cache_params_or_repr(self, mock_api):
         _mock_sql(mock_api)
         _mock_browse(mock_api)
@@ -311,6 +321,7 @@ class TestAuthChangeDuringCall:
     cached under that auth's identity.
     """
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_read_keeps_starting_credentials(self, mock_api):
         shared = AspenCache()
@@ -340,6 +351,7 @@ class TestAuthChangeDuringCall:
             assert route.call_count == 2
             assert route.calls[1].request.headers["Authorization"] == _basic("bob", "b")
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_read_reverted_change_sends_starting_credentials(self, mock_api, monkeypatch):
         """alice -> bob -> alice during one read: the request goes out as alice.
@@ -371,6 +383,7 @@ class TestAuthChangeDuringCall:
             assert len(entries) == 1
             assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_retries_keep_starting_credentials(self, mock_api, monkeypatch):
         """A retried request is sent with the same auth as the first attempt."""
@@ -397,6 +410,7 @@ class TestAuthChangeDuringCall:
         for call in route.calls:
             assert call.request.headers["Authorization"] == _basic("alice", "a")
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_no_auth_call_sends_no_credentials(self, mock_api):
         """Auth set on a shared client during an unauthenticated call is not sent by it."""
@@ -445,6 +459,7 @@ class TestAuthChangeDuringCall:
             assert len(entries) == 1
             assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_hybrid_search_reads_with_search_credentials(self, mock_api):
         """An auth switch between the Browse step and the read of one hybrid search.
@@ -487,6 +502,7 @@ class TestSettingChangeDuringCall:
     reverted before the call ends is not detected.
     """
 
+    @pytest.mark.usefixtures("definitions_known")
     @pytest.mark.parametrize("change", [_change_datasource, _change_base_url, _change_timezone])
     @respx.mock
     def test_read_not_cached(self, mock_api, change, caplog):
@@ -507,6 +523,7 @@ class TestSettingChangeDuringCall:
             assert shared.get_stats()["size"] == 0
             assert "changed during the read" in caplog.text
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_unchanged_read_cached_under_identity_before_call(self, mock_api):
         shared = AspenCache()
@@ -654,6 +671,7 @@ def _ago(**delta: float) -> str:
 class TestHistoricalAfter:
     """Reads ending within the settle margin may still change and are not cached."""
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_recent_end_not_cached_by_default(self, mock_api):
         _mock_sql(mock_api)
@@ -663,6 +681,7 @@ class TestHistoricalAfter:
 
         assert len(mock_api.calls) == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_end_before_margin_cached(self, mock_api):
         _mock_sql(mock_api)
@@ -673,6 +692,7 @@ class TestHistoricalAfter:
 
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_smaller_margin_caches_recent_end(self, mock_api):
         _mock_sql(mock_api)

@@ -273,6 +273,7 @@ OPERATIONS = [
 
 
 class TestClientRetries:
+    @pytest.mark.usefixtures("definitions_known")
     @pytest.mark.parametrize(("operation", "method", "url", "ok_body"), OPERATIONS)
     @respx.mock
     def test_every_request_is_retried(self, operation, method, url, ok_body):
@@ -340,6 +341,7 @@ class TestClientRetries:
 
         assert route.call_count == 1
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_injected_http_client_is_retried(self):
         route = respx.post(SQL_URL).mock(
@@ -351,6 +353,7 @@ class TestClientRetries:
 
         assert route.call_count == 2
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_retried_result_is_cached_once(self):
         route = respx.post(SQL_URL).mock(

@@ -290,22 +290,58 @@ df = client.read(
   `limit` values in the range, the tags that query cut short are read again together in
   further queries, so each tag gets up to `limit` values. Reads below the limit take a
   single query
-- Value types are decided per tag. IP.21 sends values as padded text (`"    52.8"`).
-  Values are stripped, and `""`, `"nan"` (any case), nulls and a run of `?` (`"????????"`,
-  which IP.21 sends for a value it cannot format, such as a bad or unavailable one) are
-  missing. A tag whose other values are all plain decimals gets `float` values (a `float64` column), missing
-  values `NaN` in a DataFrame and no JSON record. Any other tag, such as a phase tag,
-  gets its values as stripped `str` (`""` kept)
-- A plain decimal is an optional sign and digits with an optional fraction (`52.8`, `-3`,
-  `.5`), with at most 15 significant digits, which a float holds exactly. An exponent
-  (`1E5`), `inf`, a thousands separator, a leading zero before another digit (`007`) or
-  more significant digits (a 20-digit batch ID) keeps the tag as text, so codes made of
-  digits keep every digit. When at least 90% of a text tag's values were plain decimals, a warning
-  names the tag and a value that was not
-- Values the server sends as JSON numbers keep their type, and status and description
-  values are never converted
+- The type of the values depends on the definition of the tag, see [Value Types](#value-types)
 - JSON values are plain Python `int`, `float` or `str`. In a DataFrame, a tag column with
   gaps holds floats, since pandas needs a float column to hold `NaN`
+
+### Value Types
+
+The definition of a tag in IP.21 decides the type of its values in RAW, INT and SNAPSHOT
+reads, so it does not depend on the values a read happens to return:
+
+| Definition | Values |
+|------------|--------|
+| `IP_AnalogDef` | Numbers (`float`, or `int` when the server sends a JSON integer) |
+| `IP_TextDef` | `str`, also when all characters are digits: `"01"` stays `"01"` |
+| `IP_DiscreteDef` | `str`, also when the server sends a number: `2` becomes `"2"` |
+| Any other | Decided from the values, see below |
+
+Values are stripped, as IP.21 pads them (`"    52.8"`). Some are missing: `None` in JSON, where
+the record is left out unless `include` adds a status, and `NaN` in a DataFrame.
+
+| Value | Analog | Text and discrete, RAW and INT | Text and discrete, SNAPSHOT |
+|-------|--------|--------------------------------|-----------------------------|
+| null | missing | missing | missing |
+| blank, `"nan"`, a run of `?` | missing | kept as text | missing |
+| a run of `>` or `<` | RAW and INT: missing; SNAPSHOT: kept as text | kept as text | kept as text |
+
+IP.21 sends a run of `?` for a value it cannot format, such as a bad or unavailable one, and a
+run of `>` or `<` for an analog value it cannot show. If an analog tag returns any other text, its
+values in that read are text, also the numbers; missing values stay missing. A warning is logged
+when at least 90% of the values are numbers.
+
+- The definitions are read with one extra request for all tags of a read that are not known yet.
+  They are remembered until the process ends by all its clients that use the same server,
+  datasource and credentials, also without a cache. `clear_cache()`, or `invalidate_cache()`
+  without arguments, forgets them. Call one of them if a tag was deleted and made again with
+  another definition
+- If the server rejects that request, or its reply has no definition field, a warning is logged,
+  the types of the unknown tags are decided from the values, and the result is not cached. The
+  request is sent again after 10 minutes. A result is also not cached when the server returns no
+  definition for one of its tags.
+  A connection failure, a timeout, or HTTP 429, 502, 503 or 504 after the retries raises an
+  exception, as for the data
+- AVG, MIN, MAX and RNG values are numbers for every tag; no definitions are read
+- Status and description values are never converted
+
+**Any other definition.** Blank text, `"nan"` (any case), nulls and a run of `?` are missing. A tag
+whose other values are all plain decimals gets `float` values. Any other tag gets its values as
+stripped `str` (`""` kept); values the server sends as JSON numbers keep their type. A plain
+decimal is an optional sign and digits with an optional fraction (`52.8`, `-3`, `.5`), with at
+most 15 significant digits, which a float holds exactly. An exponent (`1E5`), `inf`, a thousands
+separator, a leading zero before another digit (`007`) or more significant digits (a 20-digit
+batch ID) keeps the tag as text. When at least 90% of a text tag's values were plain decimals, a
+warning names the tag and a value that was not.
 
 ### Snapshot (Current Values)
 
@@ -577,7 +613,9 @@ count = client.invalidate_cache(tags=["TAG1"])
 
 A cached read is removed when it includes any of the given tags (in any letter case, as in
 `read()`) and its start and end match. Only reads from this client's server, datasource and
-credentials are affected; search results are kept.
+credentials are affected; search results are kept. Without arguments, `invalidate_cache()`
+does the same as `clear_cache()`: it also forgets the tag definitions that all clients in the
+process remember (see [Value Types](#value-types)).
 
 ### Performance
 
@@ -694,7 +732,7 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 **Returns**:
 - If `output=OutputFormat.DATAFRAME`: pandas.DataFrame with time index and columns for each tag. See [Reading Several Tags](#reading-several-tags).
 - If `output=OutputFormat.JSON`: List of dictionaries with `timestamp`, `tag`, `value`, and optional `description`/`status` fields.
-- Numeric tags have `float` values and text tags stripped `str` values, in both formats. See [Reading Several Tags](#reading-several-tags).
+- Analog tags have numbers, text and discrete tags stripped `str` values, in both formats. See [Value Types](#value-types).
 
 **Raises**: `ValueError` (no tags; tags given as a string or holding anything but non-empty
 strings; an unknown `read_type`, `include` or `output`; no `datasource`; the DataFrame column

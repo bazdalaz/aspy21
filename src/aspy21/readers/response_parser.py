@@ -12,6 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ..errors import AspenSqlError
@@ -61,6 +62,19 @@ def _time_index(values: list) -> pd.Index:
         return times.rename("time")
     # Parsed one by one: a Series picks the dtype, as it does for a DataFrame column
     return pd.Index(pd.Series(times), name="time")
+
+
+def _value_column(values: list) -> Any:
+    """Return the values of a tag for its frame, integers too long for a float kept as such.
+
+    Next to a null or a fraction pandas would turn them into floats and change their digits,
+    which matters for a text tag. numeric_tag_values() makes floats of them for other tags.
+    """
+    if pd.Series(values).dtype == "float64" and any(
+        type(value) is int and abs(value) > 2**53 for value in values
+    ):
+        return np.array(values, dtype=object)
+    return values
 
 
 def _record_list(response: object, kind: str) -> list:
@@ -248,7 +262,7 @@ class SqlHistoryResponseParser(ResponseParser):
 
             # Build DataFrame from records
             columns: dict[str | StatusKey, Any] = {
-                tag_name: [record["value"] for record in records],
+                tag_name: _value_column([record["value"] for record in records]),
             }
             # Include status if present in response (NaN for records without one)
             if include_status and any("status" in record for record in records):

@@ -29,13 +29,15 @@ from .errors import (
 )
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import (
+    SqlDefinitionQueryBuilder,
     SqlDescriptionQueryBuilder,
     SqlSearchQueryBuilder,
     effective_pattern,
     pattern_matcher,
     wall_clock_period,
 )
-from .retry import send
+from .retry import RETRY_STATUS_CODES, send
+from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
     check_timezone,
     chunked,
@@ -788,9 +790,13 @@ class AspenClient:
     def clear_cache(self) -> int:
         """Clear all cached entries.
 
+        The tag types that all clients in the process remember are forgotten as well, also
+        when the cache is disabled; they are not counted.
+
         Returns:
             Number of entries cleared, or 0 if cache disabled
         """
+        TAG_TYPES.clear()
         if self._cache:
             return self._cache.invalidate()
         return 0
@@ -800,7 +806,8 @@ class AspenClient:
     ) -> int:
         """Invalidate specific cache entries.
 
-        With no arguments the whole cache is cleared. Otherwise cached read results
+        With no arguments the whole cache is cleared, and the tag types that all clients in
+        the process remember are forgotten (see clear_cache()). Otherwise cached read results
         from this client's server, datasource and credentials are removed when they
         match every argument given: any of their tags is in ``tags``, and their start
         and end equal ``start`` and ``end``. Start and end are compared as server times, so
@@ -819,11 +826,10 @@ class AspenClient:
             ValueError: If tags is a string
         """
         _reject_str_tags(tags)
+        if tags is None and start is None and end is None:
+            return self.clear_cache()
         if not self._cache:
             return 0
-
-        if tags is None and start is None and end is None:
-            return self._cache.invalidate()
 
         identity = self._client_cache_identity()
         # Tag names are case-insensitive, as in read()
@@ -996,22 +1002,37 @@ class AspenClient:
             Timestamps are naive server-local times, or timezone-aware when server_timezone
             is set.
 
-            Value types are decided per tag. IP.21 sends values as padded text (e.g.
-            "    52.8"). Values are stripped, and "", "nan" (any case), a run of "?"
-            (such as "????????", which IP.21 sends for a value it cannot format, e.g. a bad
-            or unavailable value) and nulls are missing. A tag whose other values are all
-            plain decimals gets float values, missing values NaN in a DataFrame and no JSON
-            record. With include=STATUS or ALL, a missing value that has a status keeps
-            its point: a JSON record with value None and the status, and the status next
-            to the NaN value in a DataFrame. A plain decimal is an
-            optional sign and digits with an optional fraction ("52.8", "-3", ".5") with
-            at most 15 significant digits, which a float holds exactly: no exponent
-            ("1E5"), inf, thousands separator, leading zero before another digit ("007"),
-            or longer digit string such as a 20-digit batch ID. Any other tag gets its
-            values as stripped text ("" kept); if at least 90% of its values were plain
-            decimals, a warning names the tag and a value that was not. Values the
-            server sends as JSON numbers keep their type. Status and description values
-            are returned unchanged.
+            The definition of a tag decides the type of its values in RAW, INT and SNAPSHOT
+            reads. IP_AnalogDef: numbers. IP_TextDef and IP_DiscreteDef: strings, also when
+            the server sends digits or a JSON number (2 becomes "2"). The definitions are read
+            with one extra request for all tags not known yet, and remembered until the
+            process ends by all its clients with the same server, datasource and credentials;
+            clear_cache() forgets them. If the server rejects that request, a warning is
+            logged, the types of those tags are decided from their values (see below), the
+            result is not cached, and the request is not sent again for 10 minutes. Aggregates
+            are numbers and need no definitions.
+
+            Values are stripped, as IP.21 pads them ("    52.8"). Nulls are missing. So are
+            "", "nan" (any case) and a run of "?" ("????????", sent for a value IP.21 cannot
+            format), except in RAW and INT reads of text and discrete tags, which keep them as
+            text. In RAW and INT reads of analog tags a run of ">" or "<" is missing as well;
+            a SNAPSHOT read returns it as text. A missing value is NaN in a DataFrame and has
+            no JSON record. With include=STATUS or ALL, a missing value that has a status
+            keeps its point: a JSON record with value None and the status, and the status next
+            to the NaN value in a DataFrame. Any other text of an analog tag makes its
+            values in that read text, also the numbers; missing values stay missing.
+
+            For a tag of any other or no known definition the values decide: if all that are
+            not missing are plain decimals, they become floats; otherwise the tag gets its
+            values as stripped text ("" kept). A plain decimal is an optional sign and digits
+            with an optional fraction ("52.8", "-3", ".5") with at most 15 significant digits,
+            which a float holds exactly: no exponent ("1E5"), inf, thousands separator,
+            leading zero before another digit ("007"), or longer digit string such as a
+            20-digit batch ID. Values the server sends as JSON numbers keep their type.
+
+            If at least 90% of the values of an analog or unknown tag were numbers but it is
+            returned as text, a warning names the tag and a value that was not. Status and
+            description values are returned unchanged.
 
             If output=DATAFRAME: pandas DataFrame indexed by time ("time"), sorted, with one
                 column per tag that returned data. Tags without a value at a timestamp are
@@ -1025,8 +1046,8 @@ class AspenClient:
             If output=JSON: List of dictionaries, one per value, sorted by time:
                 - timestamp: ISO format timestamp string
                 - tag: Tag name
-                - value: Tag value: float for numeric tags (int when the server sends
-                  an integer), stripped str for text tags, None for a missing value
+                - value: Tag value: float for analog tags (int when the server sends
+                  an integer), stripped str for text and discrete tags, None for a missing value
                   kept for its status (include=STATUS or ALL)
                 - description: Tag description (when include=DESCRIPTION or ALL)
                 - status: Status code (when include=STATUS or ALL)
@@ -1174,6 +1195,10 @@ class AspenClient:
             message += "AspenClient(base_url=..., datasource='your_datasource')"
             raise ValueError(message)
 
+        # Another thread may change the settings during the read: the definitions must come
+        # from the server and datasource that the values come from
+        identity = (self.base_url, self.datasource, call_auth[1])
+
         # Select appropriate reader strategy
         for reader in self._readers:
             if reader.can_handle(effective_read_type, start, end):
@@ -1193,8 +1218,21 @@ class AspenClient:
             raise ValueError(f"No reader available for read_type={effective_read_type}")
 
         frames = [localize_server_index(frame, self.server_timezone) for frame in frames]
+        # The definition of each tag tells its type. Aggregates are numbers for every tag
+        types: dict[str, TagType] = {}
+        types_complete = True
+        if not is_aggregate:
+            with_data = {column for frame in frames for column in frame.columns}
+            types, types_complete = self._read_tag_types(
+                [tag for tag in tags if tag in with_data], identity, call_auth[0]
+            )
         # Numeric tags as numbers, text tags as stripped text (the server pads values)
-        frames = numeric_tag_values(frames, tags)
+        frames = numeric_tag_values(
+            frames,
+            tags,
+            {tag: types[tag_key(tag)] for tag in tags if tag_key(tag) in types},
+            history=start is not None,
+        )
 
         # Format output using formatter
         result = DataFormatter.format_output(
@@ -1212,7 +1250,10 @@ class AspenClient:
         if self._cache and cache_key_params is not None and len(result) > 0:
             # Not cached if a setting changed during the read: the requests may have
             # been sent with either value
-            if build_cache_key_params() != cache_key_params:
+            if not types_complete:
+                # A later read may get the definitions, and other types with them
+                logger.debug(f"Not caching {cache_operation} result: tag types unavailable")
+            elif build_cache_key_params() != cache_key_params:
                 logger.debug(
                     f"Not caching {cache_operation} result: base_url, datasource or "
                     "server_timezone changed during the read"
@@ -1222,6 +1263,75 @@ class AspenClient:
                 logger.debug(f"Cached result for {cache_operation}")
 
         return result
+
+    def _read_tag_types(
+        self, tags: list[str], identity: tuple[str, str, str | None], auth: Auth
+    ) -> tuple[dict[str, TagType], bool]:
+        """Return the types of tags by their definition, asking IP.21 for the unknown ones.
+
+        The types are remembered for all clients in the process that use the same server,
+        datasource and credentials (see tag_types), so a tag is asked for once, not on every
+        read. All unknown tags go into one request.
+
+        Args:
+            tags: Tag names
+            identity: Server URL, datasource and credentials identity the values came from
+            auth: Auth to send (see _call_auth)
+
+        Returns:
+            Types by ``tag_key(name)``, without the tags the server does not know, and
+            whether every tag has one. If the server rejects the look-up, or its reply has
+            rows without any definition field, a warning is logged and it is not sent again
+            for 10 minutes
+
+        Raises:
+            httpx.HTTPStatusError: For HTTP 429, 502, 503 or 504 after any retries; any other
+                error status counts as a rejection, as the data request has worked
+            httpx.RequestError: For a connection failure or timeout, after any retries
+        """
+        base_url, datasource, _ = identity
+        types = TAG_TYPES.get(identity, map(tag_key, tags))
+        unknown = [tag for tag in tags if tag_key(tag) not in types]
+        if not unknown:
+            return types, True
+        if TAG_TYPES.is_rejected(identity):
+            logger.debug(f"Tag definitions unavailable: {len(unknown)} tag(s) not looked up")
+            return types, False
+
+        xml = SqlDefinitionQueryBuilder().build(tags=unknown, datasource=datasource)
+        logger.debug(f"POST {base_url}/SQL (definitions of {len(unknown)} tags)")
+        logger.debug(f"SQL query XML: {xml}")
+        generation = TAG_TYPES.generation
+        try:
+            response = send(
+                self._client,
+                "POST",
+                f"{base_url}/SQL",
+                retries=self.retries,
+                auth=auth,
+                content=xml,
+                headers={"Content-Type": "text/xml"},
+            )
+            records = sql_response_json(response)
+            # An empty body means that the server knows none of the tags
+            no_rows = records is None or is_no_data_result(records)
+            found = {} if no_rows else parse_definitions(records)
+        except (AspenSqlError, httpx.HTTPStatusError) as e:
+            if (
+                isinstance(e, httpx.HTTPStatusError)
+                and e.response.status_code in RETRY_STATUS_CODES
+            ):
+                raise
+            if TAG_TYPES.reject(identity):
+                logger.warning(
+                    f"Tag definitions unavailable, types of tags are decided from their values: {e}"
+                )
+            return types, False
+        asked = {tag_key(tag) for tag in unknown}
+        found = {key: tag_type for key, tag_type in found.items() if key in asked}
+        TAG_TYPES.add(identity, found, generation)
+        # A tag without a definition has just returned data, so a later look-up may find it
+        return {**types, **found}, len(found) == len(asked)
 
     def _search_by_sql(
         self,
