@@ -63,3 +63,18 @@ jobs:
         with:
           files: ./coverage.xml
           fail_ci_if_error: false
+
+  # The release build, so that stale or broken pins show before a tag is pushed
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+
+      - name: Build with the pinned build tools
+        run: uv build --python 3.13 --build-constraints requirements-build.txt --require-hashes
