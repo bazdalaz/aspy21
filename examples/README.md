@@ -111,7 +111,7 @@ hour are not cached.
 - `clear_cache()` - Remove all cached entries
 
 To remove only some entries, see `invalidate_cache()` in the
-[main README](../README.md#invalidate-specific-entries).
+[caching documentation](https://bazdalaz.github.io/aspy21/caching/#invalidate-specific-entries).
 
 ### search_and_read.py
 

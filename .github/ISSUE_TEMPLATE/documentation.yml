@@ -15,6 +15,7 @@ body:
       description: What kind of documentation needs improvement?
       options:
         - README
+        - Website
         - API Reference
         - Code Examples
         - Installation Guide
@@ -46,7 +47,7 @@ body:
     attributes:
       label: Documentation location
       description: Where is the documentation that needs improvement? (file path or URL)
-      placeholder: "README.md, line 45 or https://github.com/..."
+      placeholder: "https://bazdalaz.github.io/aspy21/reading/ or README.md, line 45"
     validations:
       required: false
 
