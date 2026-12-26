@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `CacheConfig.max_bytes` limits the memory of the cache. The least recently used entries are
+  evicted to stay within it, and a result larger than the limit is not cached. Sizes are
+  estimates: large results are measured from a sample
+- Cache statistics include `bytes`, the estimated memory of all entries, and `max_bytes`
+
+### Changed
+- The cache is limited to about 512 MiB by default; before, only the number of entries was
+  limited. `CacheConfig(max_bytes=None)` restores the previous behaviour
+
 ### Fixed
 - Reading a tag named `time` (lowercase) with RAW, INT, AVG, MIN, MAX or RNG raised
   `IndexError`, alone or together with other tags

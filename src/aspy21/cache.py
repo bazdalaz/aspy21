@@ -6,13 +6,17 @@ import copy
 import hashlib
 import json
 import logging
+import random
+import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -43,11 +47,127 @@ def _copy_value(value: Any) -> Any:
     DataFrame or list cannot change what later cache hits return.
     """
     if isinstance(value, pd.DataFrame):
-        return value.copy(deep=True)
+        copied = value.copy(deep=True)
+        # Even a deep copy shares the lookup tables that pandas builds for an index on first
+        # use, so using a returned DataFrame would make the cached one grow
+        copied.index = value.index.copy(deep=True)
+        copied.columns = value.columns.copy(deep=True)
+        return copied
     if _is_flat_records(value):
         # JSON reads: the same isolation as a deep copy, several times faster
         return [record.copy() for record in value]
     return copy.deepcopy(value)
+
+
+# Size estimates look at this many items of a longer list, or at all of up to twice as many
+_SAMPLE_SIZE = 500
+
+# Record fields whose text is shared by all records of a tag
+_SHARED_FIELDS = frozenset({"tag", "description"})
+
+# Measured memory of the objects around the data, in bytes: a cache entry, a DataFrame, and a
+# DataFrame column that is stored on its own, as text is in pandas 3
+_ENTRY_OVERHEAD = 1000
+_FRAME_OVERHEAD = 6000
+_COLUMN_OVERHEAD = 1200
+
+
+def _sample(items: list, size: int) -> tuple[list, float]:
+    """Return items, or size of them if there are many, and how many items each stands for.
+
+    The sample is random, as at every n-th record a list that repeats its tags in turn could
+    show only some of them. The seed is fixed, so equal results get equal estimates.
+    """
+    count = len(items)
+    if count <= 2 * size:
+        return items, 1.0
+    return random.Random(0).sample(items, size), count / size
+
+
+@dataclass(slots=True)
+class _Found:
+    """An object found by _estimate_size()."""
+
+    size: int
+    weight: float  # how many objects it stands for, if it is not shared
+    field: Any  # the dict key it was found under
+    times: int = 1
+
+
+def _frame_size(frame: pd.DataFrame) -> tuple[int, list[tuple[list, float]]]:
+    """Return the size of a DataFrame without its Python objects, and a sample of those.
+
+    The sample holds, for each column looked at, values and their weight.
+    """
+    rows = len(frame)
+    # A new frame without attrs, which pandas copies for each column taken from a frame
+    frame = pd.DataFrame(frame, copy=False)
+    size = _FRAME_OVERHEAD + frame.index.memory_usage(deep=True)
+    size += frame.columns.memory_usage(deep=True)
+    with_objects = []
+    for position, dtype in enumerate(frame.dtypes):
+        if isinstance(dtype, np.dtype):
+            size += rows * dtype.itemsize
+            if dtype.hasobject:
+                with_objects.append(position)
+        elif isinstance(dtype, pd.StringDtype) and dtype.storage == "python":
+            size += rows * np.dtype(object).itemsize + _COLUMN_OVERHEAD
+            with_objects.append(position)
+        else:
+            column = frame.iloc[:, position]
+            size += column.memory_usage(index=False, deep=True) + _COLUMN_OVERHEAD
+
+    samples = []
+    positions, column_weight = _sample(with_objects, _SAMPLE_SIZE // 5)
+    for position in positions:
+        values = frame.iloc[:, position].tolist()
+        values, weight = _sample(values, max(_SAMPLE_SIZE // len(positions), 20))
+        samples.append((values, weight * column_weight))
+    return int(size), samples
+
+
+def _estimate_size(value: Any) -> int:
+    """Estimate the memory a value takes, in bytes.
+
+    Long lists are measured from a sample. An object found more than once, such as the tag
+    name in every record, is shared and counts once. An object found once stands for others
+    that are not in the sample.
+    """
+    found: dict[int, _Found] = {}  # by id
+    stack: list[tuple[Any, float, Any]] = [(value, 1.0, None)]
+    while stack:
+        item, weight, field = stack.pop()
+        known = found.get(id(item))
+        if known is not None:
+            known.times += 1
+            continue
+        if isinstance(item, pd.DataFrame):
+            size, columns = _frame_size(item)
+            stack.append((item.attrs, weight, None))
+            for values, value_weight in columns:
+                stack.extend((child, weight * value_weight, None) for child in values)
+        else:
+            size = sys.getsizeof(item, 0)
+            if isinstance(item, dict):
+                stack.extend((key, weight, None) for key in item)
+                stack.extend((child, weight, key) for key, child in item.items())
+            elif isinstance(item, (list, tuple, set, frozenset)):
+                children, child_weight = _sample(list(item), _SAMPLE_SIZE)
+                stack.extend((child, weight * child_weight, field) for child in children)
+        found[id(item)] = _Found(size, weight, field)
+
+    # Thousands of tags leave many shared names that are in the sample only once. The number
+    # found twice tells how many there are in all (Chao's estimate of unseen species). Not
+    # used for values: a few shared ones among long unique text would hide most of the text
+    once = Counter(item.field for item in found.values() if item.times == 1)
+    twice = Counter(item.field for item in found.values() if item.times == 2)
+    total = 0.0
+    for item in found.values():
+        weight = item.weight if item.times == 1 else 1.0
+        if weight > 1 and item.field in _SHARED_FIELDS and twice[item.field]:
+            weight = min(weight, 1 + once[item.field] / (2 * twice[item.field]))
+        total += item.size * weight
+    return int(total)
 
 
 @dataclass
@@ -57,7 +177,8 @@ class CacheConfig:
     Only reads whose end time is more than ``historical_after`` seconds in the past are
     cached, and empty read and search results are never cached.
 
-    Sizes and times are ints: at least 1 for ``max_size``, at least 0 for the others.
+    Sizes and times are ints: at least 1 for ``max_size`` and ``max_bytes``, at least 0 for
+    the others. ``max_bytes`` can also be None.
 
     Attributes:
         enabled: Enable/disable caching (default: True)
@@ -77,6 +198,10 @@ class CacheConfig:
             local time) is compared with this machine's local clock: if the two are in
             different zones, the margin is shifted by the difference. Set
             ``server_timezone`` on the client to compare correctly.
+        max_bytes: Memory limit for all entries together, in bytes (default: 512 MiB), or
+            None for no limit. The least recently used entries are evicted to stay within
+            it, and a result larger than the limit is not cached. Sizes are estimates:
+            large results are measured from a sample
 
     Raises:
         ValueError: If a size or time is not an int or is too small
@@ -91,9 +216,10 @@ class CacheConfig:
     ttl_aggregates: int = 86400  # 24 hours
     # Last, so positional arguments keep their meaning
     historical_after: int = 3600  # 1 hour
+    max_bytes: int | None = 512 * 1024**2  # 512 MiB
 
     def __post_init__(self) -> None:
-        """Validate the size, the TTLs and the settle margin."""
+        """Validate the sizes, the TTLs and the settle margin."""
         for name, minimum, kind in (
             ("max_size", 1, "positive"),
             ("ttl_search", 0, "non-negative"),
@@ -102,8 +228,11 @@ class CacheConfig:
             ("ttl_snapshot", 0, "non-negative"),
             ("ttl_aggregates", 0, "non-negative"),
             ("historical_after", 0, "non-negative"),
+            ("max_bytes", 1, "positive"),
         ):
             value = getattr(self, name)
+            if name == "max_bytes" and value is None:
+                continue
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ValueError(f"{name} must be a {kind} integer, got {value!r}")
 
@@ -117,6 +246,7 @@ class CacheEntry:
         ttl_seconds: int,
         operation: str = "",
         params: dict[str, Any] | None = None,
+        size: int = 0,
     ):
         """Initialize cache entry.
 
@@ -125,8 +255,10 @@ class CacheEntry:
             ttl_seconds: Time-to-live in seconds
             operation: Operation the value was cached for
             params: Parameters the value was cached with, used by invalidate_where()
+            size: Estimated memory of the entry in bytes
         """
         self.value = value
+        self.size = size
         self.operation = operation
         self.params = params or {}
         # Monotonic: unaffected by changes of the system clock
@@ -146,7 +278,7 @@ class CacheEntry:
 
 
 class AspenCache:
-    """Thread-safe LRU cache with TTL support for Aspen API responses."""
+    """Thread-safe LRU cache with TTL support and a memory limit for Aspen API responses."""
 
     def __init__(self, config: CacheConfig | None = None):
         """Initialize cache with configuration.
@@ -156,13 +288,14 @@ class AspenCache:
         """
         self.config = config or CacheConfig()
         self._cache: dict[str, CacheEntry] = {}
+        self._bytes = 0  # sum of the entries' sizes
         self._lock = threading.Lock()
         self._hits = 0
         self._misses = 0
 
         logger.info(
             f"Initialized AspenCache: enabled={self.config.enabled}, "
-            f"max_size={self.config.max_size}"
+            f"max_size={self.config.max_size}, max_bytes={self.config.max_bytes}"
         )
 
     def _generate_key(self, operation: str, **params: Any) -> str:
@@ -196,19 +329,29 @@ class AspenCache:
         key_str = json.dumps(key_data, sort_keys=True, default=str)
         return hashlib.sha256(key_str.encode()).hexdigest()
 
-    def _evict_if_needed(self) -> None:
-        """Evict the least recently used entry if cache is full (LRU policy)."""
-        if self._cache and len(self._cache) >= self.config.max_size:
+    def _remove(self, key: str) -> None:
+        """Remove an entry, if present, and its size from the total."""
+        entry = self._cache.pop(key, None)
+        if entry is not None:
+            self._bytes -= entry.size
+
+    def _evict_for(self, size: int) -> None:
+        """Evict the least recently used entries until one of the given size fits."""
+        max_bytes = self.config.max_bytes
+        while self._cache and (
+            len(self._cache) >= self.config.max_size
+            or (max_bytes is not None and self._bytes + size > max_bytes)
+        ):
             # Entries are kept in order of use (see get and set), so the first is the LRU
             lru_key = next(iter(self._cache))
-            del self._cache[lru_key]
+            self._remove(lru_key)
             logger.debug(f"Evicted cache entry: {lru_key}")
 
     def _cleanup_expired(self) -> None:
         """Remove expired entries from cache."""
         expired_keys = [k for k, v in self._cache.items() if v.is_expired()]
         for key in expired_keys:
-            del self._cache[key]
+            self._remove(key)
         if expired_keys:
             logger.debug(f"Cleaned up {len(expired_keys)} expired cache entries")
 
@@ -236,7 +379,7 @@ class AspenCache:
                 return None
 
             if entry.is_expired():
-                del self._cache[key]
+                self._remove(key)
                 self._misses += 1
                 logger.debug(f"Cache expired: {operation} (key={key})")
                 return None
@@ -253,6 +396,9 @@ class AspenCache:
         self, operation: str, value: Any, ttl_seconds: int | None = None, **params: Any
     ) -> None:
         """Store value in cache with TTL.
+
+        A value whose estimated size is above ``max_bytes`` is not stored. An older value
+        stored for the same operation and parameters is removed all the same.
 
         Args:
             operation: Operation type
@@ -275,16 +421,29 @@ class AspenCache:
             ttl_seconds = ttl_map.get(operation, 3600)  # Default 1 hour
 
         key = self._generate_key(operation, **params)
-        # Copied before taking the lock, so other threads are not held up by large results
-        entry = CacheEntry(_copy_value(value), ttl_seconds, operation, dict(params))
+        # Copied and measured before taking the lock, so other threads are not held up by
+        # large results
+        value = _copy_value(value)
+        size = _ENTRY_OVERHEAD + _estimate_size((value, params))
+        entry = CacheEntry(value, ttl_seconds, operation, dict(params), size)
 
         with self._lock:
             self._cleanup_expired()
             # Replacing an entry moves it to the end and must not evict another one
-            self._cache.pop(key, None)
-            self._evict_if_needed()
+            self._remove(key)
+            max_bytes = self.config.max_bytes
+            if max_bytes is not None and size > max_bytes:
+                logger.debug(
+                    f"Not cached: {operation} (key={key}), about {size} bytes is more than "
+                    f"max_bytes={max_bytes}"
+                )
+                return
+            self._evict_for(size)
             self._cache[key] = entry
-            logger.debug(f"Cache set: {operation} (key={key}, ttl={ttl_seconds}s)")
+            self._bytes += size
+            logger.debug(
+                f"Cache set: {operation} (key={key}, ttl={ttl_seconds}s, about {size} bytes)"
+            )
 
     def invalidate(self, operation: str | None = None, **params: Any) -> int:
         """Invalidate cache entries.
@@ -302,13 +461,14 @@ class AspenCache:
                 # Clear entire cache
                 count = len(self._cache)
                 self._cache.clear()
+                self._bytes = 0
                 logger.info(f"Cleared entire cache ({count} entries)")
                 return count
 
             # Invalidate specific entry
             key = self._generate_key(operation or "", **params)
             if key in self._cache:
-                del self._cache[key]
+                self._remove(key)
                 logger.debug(f"Invalidated cache entry: {operation} (key={key})")
                 return 1
 
@@ -327,7 +487,7 @@ class AspenCache:
         with self._lock:
             keys = [k for k, v in self._cache.items() if predicate(v.operation, v.params)]
             for key in keys:
-                del self._cache[key]
+                self._remove(key)
         logger.debug(f"Invalidated {len(keys)} matching cache entries")
         return len(keys)
 
@@ -335,7 +495,9 @@ class AspenCache:
         """Get cache statistics.
 
         Returns:
-            Dictionary with cache stats: hits, misses, hit_rate, size, etc.
+            Dictionary with cache stats: ``enabled``, ``size`` and ``max_size`` (number of
+            entries), ``bytes`` (their estimated memory) and ``max_bytes``, ``hits``,
+            ``misses``, ``total_requests`` and ``hit_rate_percent``
         """
         with self._lock:
             total_requests = self._hits + self._misses
@@ -345,6 +507,8 @@ class AspenCache:
                 "enabled": self.config.enabled,
                 "size": len(self._cache),
                 "max_size": self.config.max_size,
+                "bytes": self._bytes,
+                "max_bytes": self.config.max_bytes,
                 "hits": self._hits,
                 "misses": self._misses,
                 "total_requests": total_requests,

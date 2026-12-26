@@ -117,6 +117,7 @@ print("-" * 80)
 custom_config = CacheConfig(
     enabled=True,
     max_size=500,  # Limit cache to 500 entries
+    max_bytes=256 * 1024**2,  # and to about 256 MiB of memory
     ttl_historical=7200,  # 2 hours for historical data
     ttl_search=1800,  # 30 minutes for search results
     ttl_aggregates=7200,  # 2 hours for aggregates
@@ -129,7 +130,9 @@ with AspenClient(
     server_timezone=server_timezone,
     cache=custom_config,
 ) as client:
-    print(f"Cache configured: max_size={custom_config.max_size}")
+    print(
+        f"Cache configured: max_size={custom_config.max_size}, max_bytes={custom_config.max_bytes}"
+    )
     print(f"  Historical TTL: {custom_config.ttl_historical}s")
     print(f"  Search TTL: {custom_config.ttl_search}s")
     print(f"  Aggregates TTL: {custom_config.ttl_aggregates}s\n")
@@ -260,7 +263,7 @@ with AspenClient(
 
     stats = client.get_cache_stats()
     if stats:
-        print(f"\nCache contains {stats['size']} entries")
+        print(f"\nCache contains {stats['size']} entries, about {stats['bytes']:,} bytes")
 
     print("\nNote: Historical data is cached longer (24h) than search results (1h).")
     print("      Snapshot reads (current values) are never cached")
@@ -272,5 +275,5 @@ print("Caching:")
 print("  - A repeated read of past data is answered without a server request")
 print("  - Historical and aggregate reads are kept longer than search results")
 print("  - Thread-safe for concurrent requests")
-print("  - max_size limits the number of entries, not their memory")
+print("  - max_size limits the number of entries, max_bytes their memory")
 print("=" * 80)

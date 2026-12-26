@@ -65,7 +65,7 @@ RAW history of 6 tags, 116,400 rows, values sent as padded text:
 | Read from a mocked server that waits 100 ms, cache off | 107 ms |
 | Key generation | 0.004 ms |
 | Lookup among 1,000 entries | 0.003 ms |
-| 150 writes into a cache of 100 entries | 1.6 ms |
+| 150 writes into a cache of 100 entries | 2.6 ms |
 
 A cache hit sends no request, so it takes the same time however slow the server is. A large
 result still takes time to copy out of the cache.
