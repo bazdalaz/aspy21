@@ -1733,10 +1733,11 @@ class AspenClient:
         make that possible, such a search asks the server for at least 10000 tags,
         even when `limit` is small. The server cuts its answer at max(10000, limit)
         (or max_tags) before the exact match is moved first, so with more matches
-        than that the exact tag can be missing. The same applies to a tag-name
-        search with ?, which is sent to Browse as *: the server matches more than the
-        pattern, and the client keeps the right names, but only among the first
-        max(10000, limit) the server returned.
+        than that the exact tag can be missing. The same applies when the server
+        matches more than the pattern: a tag-name search with ?, which is sent to
+        Browse as *, and case_sensitive=True with letters in the tag pattern, because
+        the server may ignore case. The client keeps the right names, but only among
+        the first max(10000, limit) the server returned.
         This holds in hybrid mode too: `search("FIC101", start=...)` reads every
         tag containing FIC101. To read one known tag, use read(), or pass
         max_tags=1 (the exact match comes first).
@@ -1895,12 +1896,12 @@ class AspenClient:
         substring = "*" not in tag and "?" not in tag
         # When the server matches a superset of the pattern, the client filter can drop
         # rows the server counted, so ask for the full cap and cut on the client: a ? sent
-        # to Browse as *. SQL LIKE gets the exact pattern, but it may ignore the case that
-        # case_sensitive compares: a pattern with a literal _ or % then keeps the full cap
+        # to Browse as *, and letters compared with case_sensitive, because Browse ignores
+        # case and LIKE may. Otherwise SQL LIKE gets the exact pattern
         wide = max(SEARCH_TAG_CAP, tag_limit)
-        literal_wildcard = any(c in p for p in (tag, description or "") for c in "_%")
-        sql_limit = wide if substring or (case_sensitive and literal_wildcard) else tag_limit
-        browse_limit = wide if substring or "?" in tag else tag_limit
+        drops_case = case_sensitive and any(c.lower() != c.upper() for c in tag)
+        sql_limit = wide if substring or drops_case else tag_limit
+        browse_limit = wide if substring or drops_case or "?" in tag else tag_limit
 
         # Step 1: Search for tags
         # If description is provided, use SQL endpoint for efficient server-side search

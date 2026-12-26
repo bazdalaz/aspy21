@@ -16,10 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search()` by description sends a literal `_` or `%` in a pattern to the server as such, with
   `LIKE ... ESCAPE`. Before, the server took them as wildcards and returned more rows, which
   the client dropped. These searches now ask for `limit` tags instead of at least 10,000, unless
-  the tag pattern has no wildcards or `case_sensitive=True`, and the extra rows no longer count
-  towards that cap. All other searches send the same queries as before
+  the tag pattern has no wildcards or `case_sensitive=True` needs them (see Fixed), and the extra
+  rows no longer count towards that cap
 
 ### Fixed
+- `search(..., case_sensitive=True)` with a small `limit` or `max_tags` could return too few tags
+  or none: the server ignored case, and names in another case used up the limit before the client
+  dropped them. With letters in the tag pattern, it now asks for at least 10,000 tags
 - Tags with names longer than 24 characters are read. IP.21 cuts the names in SQL replies to 24
   characters, so the rows matched no requested tag and `read()` returned nothing for them
 - A tag whose name is the first 24 characters of a longer name in the same read got the values

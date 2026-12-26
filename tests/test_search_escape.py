@@ -108,13 +108,72 @@ def test_generated_patterns_find_the_same_tags_as_without_escape(mock_api, monke
     assert fewer > 300
 
 
-def test_case_sensitive_search_reads_past_names_in_another_case(mock_api):
-    """LIKE may ignore case: rows the client drops must not use up the limit."""
-    server = Server([(f"FIC_{i}", "Flow") for i in range(5)] + [("Fic_9", "Flow")])
-    mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=server)
+UPPER_FIRST = [(f"FIC_{i}", "Flow") for i in range(5)] + [("Fic_8", "Flow"), ("Fic_9", "Flow")]
+
+
+def browse_ignoring_case(request: httpx.Request) -> httpx.Response:
+    """Browse as IP.21 answers it: * is the only wildcard, case is ignored, max cuts."""
+    regex = like_regex(request.url.params["tag"].replace("*", "%"), None)
+    names = [name for name, _ in UPPER_FIRST if regex.fullmatch(name)]
+    tags = [{"t": name} for name in names[: int(request.url.params["max"])]]
+    return httpx.Response(200, json={"data": {"tags": tags}})
+
+
+@pytest.mark.parametrize("description", [None, "flow"])
+@pytest.mark.parametrize("tag", ["Fic*", "Fic_*"])
+def test_case_sensitive_search_reads_past_names_in_another_case(mock_api, tag, description):
+    """The server ignores case: rows the client drops must not use up the limit."""
+    if description:
+        mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=Server(UPPER_FIRST))
+    else:
+        mock_api.get(f"{BASE_URL}/Browse").mock(side_effect=browse_ignoring_case)
 
     with client() as c:
-        assert c.search("Fic_*", description="flow", case_sensitive=True, limit=1) == ["Fic_9"]
+        found = c.search(tag, description=description, case_sensitive=True, limit=1)
+    assert found == ["Fic_8"]
+
+
+@pytest.mark.parametrize("description", [None, "flow"])
+def test_case_sensitive_hybrid_search_reads_past_names_in_another_case(mock_api, description):
+    server = Server(UPPER_FIRST)
+
+    def sql(request: httpx.Request) -> httpx.Response:
+        if b"aspy21_search" in request.content:
+            return server(request)
+        if b"aspy21_history" not in request.content:
+            return httpx.Response(200, json=[])
+        assert b"'Fic_8'" in request.content and b"FIC_" not in request.content
+        row = {"ts": "2025-01-01T00:00:00Z", "name": "Fic_8", "value": 1.5}
+        return httpx.Response(200, json=[row])
+
+    if not description:
+        mock_api.get(f"{BASE_URL}/Browse").mock(side_effect=browse_ignoring_case)
+    mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=sql)
+
+    with client() as c:
+        rows = c.search(
+            "Fic*",
+            description=description,
+            case_sensitive=True,
+            max_tags=1,
+            start="2025-01-01 00:00:00",
+            end="2025-01-01 01:00:00",
+        )
+    assert [row["tag"] for row in rows] == ["Fic_8"]
+
+
+@pytest.mark.parametrize("tag", ["*", "*_*", "1*"])
+def test_case_sensitive_pattern_without_letters_keeps_the_limit(mock_api, tag):
+    """Names that differ only in case all match it, so the client drops none for their case."""
+    browse = mock_api.get(f"{BASE_URL}/Browse").mock(side_effect=browse_ignoring_case)
+    sql = mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=Server(UPPER_FIRST))
+
+    with client() as c:
+        c.search(tag, case_sensitive=True, limit=1)
+        c.search(tag, description="50%", case_sensitive=True, limit=1)
+
+    assert browse.calls.last.request.url.params["max"] == "1"
+    assert b' m="1"' in sql.calls.last.request.content
 
 
 def test_only_the_rows_wanted_are_sent(mock_api):

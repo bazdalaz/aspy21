@@ -1339,6 +1339,32 @@ def check_literal_wildcards(ctx: Context, masker: Masker) -> None:
                 description=text,
             )
 
+        label = "_ or % in the tag pattern and the description"
+        # Two ESCAPE conditions in one query
+        for entry in listed:
+            name = re.match(r"[A-Za-z0-9.]+[_%]", entry["name"])
+            part = re.search(r"[A-Za-z0-9]{0,3}[_%][A-Za-z0-9]{0,3}", entry["description"])
+            if name and part:
+                break
+        else:
+            name = part = None
+        if name and part:
+            head, text = name[0].lower(), part[0]
+
+            def fits_both(entry: Any) -> bool:
+                in_description = text.lower() in entry["description"].lower()
+                return in_description and entry["name"].lower().startswith(head)
+
+            compare(
+                label,
+                {tag_key(e["name"]) for e in listed if fits_both(e) and text in e["description"]},
+                fits_both,
+                tag=f"{name[0]}*",
+                description=text,
+            )
+        else:
+            r.skip(label, "no such tag in the list")
+
         label = "_ in the tag pattern"
         starts = (re.match(r"[A-Za-z0-9.]+_", name) for name in names_of(listed))
         start = next((match[0] for match in starts if match), None)

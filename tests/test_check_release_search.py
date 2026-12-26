@@ -47,6 +47,9 @@ def test_literal_wildcards_are_found(run):
     assert "[PASS] _ in the description: finds the tags: 1 tags expected, 1 found" in out
     assert "[PASS] % in the description: finds the tags: 1 tags expected, 1 found" in out
     assert "[PASS] _ in the tag pattern: finds the tags: 2 tags expected, 2 found" in out
+    both = "_ or % in the tag pattern and the description"
+    assert f"[PASS] {both}: finds the tags: 1 tags expected, 1 found" in out
+    assert f"[PASS] {both}: every result matches" in out
     assert "[FAIL] _" not in out and "[FAIL] %" not in out
 
 
@@ -55,6 +58,7 @@ def test_skipped_when_no_tag_fits(run):
 
     assert "[SKIP] _ in the description: no such description in the list" in out
     assert "[SKIP] % in the description" in out
+    assert "[SKIP] _ or % in the tag pattern and the description: no such tag in the list" in out
     assert "[SKIP] _ in the tag pattern: no such name in the list" in out
 
 
@@ -73,5 +77,10 @@ def test_server_without_escape_fails(run):
         return httpx.Response(200, json=[error]) if b" escape " in request.content else None
 
     out = run(ROWS, rejects)
-    for label in ("_ in the description", "% in the description", "_ in the tag pattern"):
+    for label in (
+        "_ in the description",
+        "% in the description",
+        "_ or % in the tag pattern and the description",
+        "_ in the tag pattern",
+    ):
         assert f"[FAIL] {label}: the server accepts the query: AspenSqlError\n" in out
