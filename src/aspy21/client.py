@@ -1002,22 +1002,36 @@ class AspenClient:
             Timestamps are naive server-local times, or timezone-aware when server_timezone
             is set.
 
-            Value types are decided per tag. IP.21 sends values as padded text (e.g.
-            "    52.8"). Values are stripped, and "", "nan" (any case), a run of "?"
-            (such as "????????", which IP.21 sends for a value it cannot format, e.g. a bad
-            or unavailable value) and nulls are missing. A tag whose other values are all
-            plain decimals gets float values, missing values NaN in a DataFrame and no JSON
-            record. With include=STATUS or ALL, a missing value that has a status keeps
-            its point: a JSON record with value None and the status, and the status next
-            to the NaN value in a DataFrame. A plain decimal is an
-            optional sign and digits with an optional fraction ("52.8", "-3", ".5") with
-            at most 15 significant digits, which a float holds exactly: no exponent
-            ("1E5"), inf, thousands separator, leading zero before another digit ("007"),
-            or longer digit string such as a 20-digit batch ID. Any other tag gets its
-            values as stripped text ("" kept); if at least 90% of its values were plain
-            decimals, a warning names the tag and a value that was not. Values the
-            server sends as JSON numbers keep their type. Status and description values
-            are returned unchanged.
+            The definition of a tag decides the type of its values in RAW, INT and SNAPSHOT
+            reads. IP_AnalogDef: numbers. IP_TextDef and IP_DiscreteDef: strings, also when
+            the server sends digits or a JSON number (2 becomes "2"). The definitions are read
+            with one extra request for all tags not known yet, and remembered for 24 hours by
+            all clients in the process with the same server, datasource and credentials. If
+            the server rejects that request, a warning is logged, the types of those tags are
+            decided from their values (see below), the result is not cached, and the request
+            is not sent again for 10 minutes. Aggregates are numbers and need no definitions.
+
+            Values are stripped, as IP.21 pads them ("    52.8"). Nulls are missing. So are
+            "", "nan" (any case) and a run of "?" ("????????", sent for a value IP.21 cannot
+            format), except in RAW and INT reads of text and discrete tags, which keep them as
+            text. In RAW and INT reads of analog tags a run of ">" or "<" is missing as well;
+            a SNAPSHOT read returns it as text. A missing value is NaN in a DataFrame and has
+            no JSON record. With include=STATUS or ALL, a missing value that has a status
+            keeps its point: a JSON record with value None and the status, and the status next
+            to the NaN value in a DataFrame. Any other text of an analog tag makes all its
+            values in that read text.
+
+            For a tag of any other or no known definition the values decide: if all that are
+            not missing are plain decimals, they become floats; otherwise the tag gets its
+            values as stripped text ("" kept). A plain decimal is an optional sign and digits
+            with an optional fraction ("52.8", "-3", ".5") with at most 15 significant digits,
+            which a float holds exactly: no exponent ("1E5"), inf, thousands separator,
+            leading zero before another digit ("007"), or longer digit string such as a
+            20-digit batch ID. Values the server sends as JSON numbers keep their type.
+
+            If at least 90% of the values of an analog or unknown tag were numbers but it is
+            returned as text, a warning names the tag and a value that was not. Status and
+            description values are returned unchanged.
 
             If output=DATAFRAME: pandas DataFrame indexed by time ("time"), sorted, with one
                 column per tag that returned data. Tags without a value at a timestamp are
@@ -1031,8 +1045,8 @@ class AspenClient:
             If output=JSON: List of dictionaries, one per value, sorted by time:
                 - timestamp: ISO format timestamp string
                 - tag: Tag name
-                - value: Tag value: float for numeric tags (int when the server sends
-                  an integer), stripped str for text tags, None for a missing value
+                - value: Tag value: float for analog tags (int when the server sends
+                  an integer), stripped str for text and discrete tags, None for a missing value
                   kept for its status (include=STATUS or ALL)
                 - description: Tag description (when include=DESCRIPTION or ALL)
                 - status: Status code (when include=STATUS or ALL)
