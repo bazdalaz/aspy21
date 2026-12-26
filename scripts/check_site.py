@@ -15,8 +15,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 
-# Written by the theme, without a Markdown file
-THEME_PAGES = {Path("404.html")}
+# Written by the build itself, without a file in website/. So is everything in assets/
+GENERATED_PAGES = {Path("404.html")}
+GENERATED_FILES = {Path("objects.inv"), Path("search.json"), Path("sitemap.xml")}
 # <link> elements with these relations only name a page, the browser does not load it
 LINK_ONLY = {"canonical", "alternate", "next", "prev", "author", "license", "edit"}
 
@@ -57,16 +58,21 @@ def check(source_dir: Path, site_dir: Path) -> list[str]:
     built = {path.relative_to(site_dir) for path in site_dir.rglob("*.html")}
     problems += [
         f"{page.as_posix()}: does not come from {source_dir.name}/"
-        for page in sorted(built - expected - THEME_PAGES)
+        for page in sorted(built - expected - GENERATED_PAGES)
     ]
     problems += [f"{page.as_posix()}: was not built" for page in sorted(expected - built)]
 
-    # Files other than pages are copied as they are
-    for path in sorted(site_dir.rglob("*")):
-        if path.suffix in {".md", ".py", ".toml", ".yml", ".yaml", ".env"}:
-            relative = path.relative_to(site_dir)
-            if not (source_dir / relative).is_file():
-                problems.append(f"{relative.as_posix()}: does not come from {source_dir.name}/")
+    # Other files are copied as they are, so each must be in the source folder
+    others = {
+        path.relative_to(site_dir)
+        for path in site_dir.rglob("*")
+        if path.is_file() and path.suffix != ".html"
+    }
+    problems += [
+        f"{path.as_posix()}: does not come from {source_dir.name}/"
+        for path in sorted(others - GENERATED_FILES)
+        if path.parts[0] != "assets" and not (source_dir / path).is_file()
+    ]
 
     for page in sorted(built):
         loads = _Loads()

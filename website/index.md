@@ -51,7 +51,8 @@ with AspenClient(
 `https://<server>/ProcessData/AtProcessDataREST.dll`. `datasource` is the IP.21 data
 source name; reads and searches raise `ValueError` without it.
 
-The shorter examples on the other pages use this `client`.
+The shorter examples on the other pages use a `client` like this one. They belong inside the `with`
+block: at its end the client is closed.
 
 ## What it does
 

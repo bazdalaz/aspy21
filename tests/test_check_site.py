@@ -26,6 +26,11 @@ def dirs(tmp_path):
     )
     (site / "guide" / "read" / "index.html").write_text("Read")
     (site / "404.html").write_text("Not found")
+    (site / "search.json").write_text("{}")
+    (site / "assets").mkdir()
+    (site / "assets" / "main.css").write_text("")
+    (source / "logo.svg").write_text("<svg/>")
+    (site / "logo.svg").write_text("<svg/>")
     return source, site
 
 
@@ -37,9 +42,12 @@ def test_page_from_elsewhere(dirs):
     source, site = dirs
     (site / "plans").mkdir()
     (site / "plans" / "index.html").write_text("Plans")
-    (site / "notes.md").write_text("Notes")
+    for name in (".env", "data.json", "notes.md"):
+        (site / name).write_text("Notes")
     assert check_site.check(source, site) == [
         "plans/index.html: does not come from website/",
+        ".env: does not come from website/",
+        "data.json: does not come from website/",
         "notes.md: does not come from website/",
     ]
 

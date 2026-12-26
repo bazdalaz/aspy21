@@ -49,13 +49,13 @@ with AspenClient(
         read_type=ReaderType.RAW,
         output=OutputFormat.DATAFRAME,
     )
-
-print(df)
+    print(df)
 ```
 
 `base_url` is the address of the ProcessData REST API, including `AtProcessDataREST.dll`, and
 `datasource` is the IP.21 data source name. Times are in the server's local time, see
-[Time zones](https://bazdalaz.github.io/aspy21/time-zones/). The examples below use the same `client`.
+[Time zones](https://bazdalaz.github.io/aspy21/time-zones/). The short examples below belong inside
+the `with` block: at its end the client is closed.
 
 ## Read
 

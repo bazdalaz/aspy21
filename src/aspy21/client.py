@@ -1725,12 +1725,12 @@ class AspenClient:
 
         Pattern rule (tag and description):
 
-        - '*' matches any number of characters
-        - '?' matches exactly one character
-        - Every other character is literal, including '%' and '_'
-        - A pattern without '*' or '?' matches as a substring ("FIC_101" finds
-          "XFIC_101.PV"); a pattern with wildcards is used as written ("pump*"
-          means starts with "pump", "*pump" ends with it)
+        - ``*`` matches any number of characters
+        - ``?`` matches exactly one character
+        - Every other character is literal, including ``%`` and ``_``
+        - A pattern without ``*`` or ``?`` matches as a substring ("FIC_101" finds
+          "XFIC_101.PV"); a pattern with wildcards is used as written (``"pump*"``
+          means starts with "pump", ``"*pump"`` ends with it)
 
         When description parameter is provided, uses the SQL endpoint, filtering
         both tag name and description server-side. Otherwise uses the Browse
@@ -1755,8 +1755,8 @@ class AspenClient:
         max_tags=1 (the exact match comes first).
 
         Args:
-            tag: Tag name pattern with wildcards (e.g., "TEMP*", "?AI_10?", "*" for all tags).
-                 Defaults to "*" (all tags).
+            tag: Tag name pattern with wildcards (e.g., ``"TEMP*"``, ``"?AI_10?"``).
+                 Defaults to ``"*"`` (all tags).
             description: Description pattern to filter by (pattern rule above; a
                          substring match by default). Compared case-insensitively by the
                          client; whether the server's LIKE ignores case is not guaranteed.

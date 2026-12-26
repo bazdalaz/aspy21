@@ -8,6 +8,12 @@ on:
 # Each job declares what it needs
 permissions: {}
 
+# Builds of main run one after the other, so an older one cannot replace a newer website.
+# A new push to a pull request stops the build of the previous one.
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Runs project code, so it gets no permission to publish
   website:
@@ -22,6 +28,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          enable-cache: false  # a poisoned cache must not reach the published website
 
       - name: Build the website (stops on warnings, such as broken links)
         run: uv run --python 3.13 --locked --only-group docs zensical build --clean --strict
@@ -47,10 +55,6 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    # One deployment at a time; a running one is finished
-    concurrency:
-      group: pages
-      cancel-in-progress: false
     steps:
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
 
