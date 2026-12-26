@@ -211,8 +211,11 @@ def _search_sql(description: str, tag_pattern: str = "*") -> str:
         ("*pump", "%pump"),  # wildcards: used as written (ends with)
         ("pump*", "pump%"),  # starts with
         ("?AI*", "_AI%"),
-        ("FIC_101", "%FIC_101%"),  # literal _ stays; LIKE matches a superset
-        ("50%", "%50%%"),
+        ("FIC_101", "%FIC!_101%"),  # literal _ and % are escaped
+        ("50%", "%50!%%"),
+        ("?_*", "_!_%"),
+        ("a!_b", "%a!!!_b%"),  # and so is the escape character next to them
+        ("Stop!", "%Stop!%"),  # but not alone: the query has no ESCAPE
     ],
 )
 def test_like_pattern(pattern, expected):
@@ -224,8 +227,32 @@ def test_like_pattern(pattern, expected):
 def test_search_query_uses_same_rule_for_tag_and_description():
     sql = _search_sql("pump*", "FIC_101")
 
-    assert "d like 'pump%'" in sql
-    assert "name like '%FIC_101%'" in sql
+    assert sql.endswith("where d like 'pump%' and name like '%FIC!_101%' escape '!'")
+
+
+@pytest.mark.parametrize(
+    ("description", "tag_pattern", "where"),
+    [
+        ("pump", "*", "d like '%pump%'"),
+        ("pump*", "?AI*", "d like 'pump%' and name like '_AI%'"),
+        ("Stop!", "FIC101", "d like '%Stop!%' and name like '%FIC101%'"),
+        ("it's \\ [a-z]", "*", "d like '%it''s \\ [a-z]%'"),
+    ],
+)
+def test_search_query_without_literal_wildcards_is_unchanged(description, tag_pattern, where):
+    from aspy21.query_builder import SqlSearchQueryBuilder
+
+    xml = SqlSearchQueryBuilder().build(
+        datasource="IP21", description=description, tag_pattern=tag_pattern, max_results=7
+    )
+
+    assert xml == (
+        '<SQL g="aspy21_search" t="SQLplus" ds="IP21" '
+        'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
+        'm="7" to="30" response="Original" s="1"><![CDATA['
+        "Select name width 256, name->ip_description d, name->ip_input_value "
+        f"from all_records where {where}]]></SQL>"
+    )
 
 
 def test_search_query_omits_name_filter_for_star():

@@ -3,8 +3,8 @@
 search() treats only * and ? as wildcards, matches a pattern without wildcards as a
 substring, and filters every result on the client. The server side is assumed, not known:
 this script checks what Browse does with a pattern without wildcards, whether SQL LIKE on
-descriptions ignores case, and whether SQLplus supports LIKE ... ESCAPE (search() does not
-use ESCAPE today; a literal _ or % makes LIKE match more rows and the client drops them).
+descriptions ignores case, and whether SQLplus supports LIKE ... ESCAPE, which search()
+sends for a description search with a literal _ or %.
 
 Read-only. Reads connection settings from .env in the project root (see .env.example) and
 uses the first tag in ASPEN_TEST_TAGS that contains an underscore (else the first tag).
@@ -240,7 +240,7 @@ def main() -> None:
                 "(found = the server's LIKE ignores case)"
             )
 
-        print("\n=== 3. LIKE ... ESCAPE (not used by search() today)")
+        print("\n=== 3. LIKE ... ESCAPE")
         if "_" not in tag:
             info("tag has no underscore; probe skipped")
         else:
