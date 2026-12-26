@@ -88,11 +88,8 @@ class SqlHistoryReader(BaseReader):
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read historical data for all tags using SQL endpoint.
 
-        All tags are read in one query. The server's row limit applies to the whole
-        result, which it returns grouped by tag, so the query asks for max_rows rows per
-        tag. If the server still returns exactly that many rows, tags late in the result
-        may have been cut short; those with fewer than max_rows rows are read again one
-        at a time.
+        All tags are read in one query; tags that the query's shared row limit cut short
+        are read again (see BaseReader._read_capped).
         """
         assert start is not None
         assert end is not None

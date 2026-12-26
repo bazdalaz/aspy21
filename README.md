@@ -15,7 +15,7 @@
 
 ## Overview
 
-**aspy21** is a modern, high-performance Python client for Aspen InfoPlus.21 (IP.21) built on the AspenOne ProcessData REST API. It provides unified access to process historian data with pandas DataFrame output, automatic batching, and optional caching.
+**aspy21** is a modern, high-performance Python client for Aspen InfoPlus.21 (IP.21) built on the AspenOne ProcessData REST API. It provides unified access to process historian data with pandas DataFrame output and optional caching. A read asks for the values of all its tags in one query, and asks for tags again only when the shared row limit cut them short.
 
 ### Key Capabilities
 
@@ -389,6 +389,42 @@ with AspenClient(
     print(f"Found and read data for {len(df.columns)} tags")
     print(df)
 ```
+
+### Async Programs
+
+aspy21 is synchronous. In asyncio code, run a call in a worker thread, so the event loop
+is not blocked while IP.21 answers:
+
+```python
+import asyncio
+
+from aspy21 import AspenClient, OutputFormat
+
+
+async def main():
+    with AspenClient(
+        base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+        auth=("user", "password"),
+        datasource="IP21",
+    ) as client:
+        df = await asyncio.to_thread(
+            client.read,
+            ["TEMP_201"],
+            start="2025-06-20 08:00:00",
+            end="2025-06-20 09:00:00",
+            output=OutputFormat.DATAFRAME,
+        )
+    print(df)
+
+
+asyncio.run(main())
+```
+
+One client can serve several threads, so calls like this can run at the same time (for
+example with `asyncio.gather`); do not change `base_url`, `datasource` or
+`server_timezone` while they do. Cancelling the await, for example by a timeout, does not
+stop the call: it runs on in its thread, and leaving the `with` block closes the client
+under it. To limit how long a request may take, set the client's `timeout` instead.
 
 ### Including Status and Descriptions
 

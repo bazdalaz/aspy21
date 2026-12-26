@@ -2,7 +2,7 @@
 aspy21 - Modern Python client for Aspen InfoPlus.21 (IP.21).
 
 A high-performance REST API client for accessing Aspen process data
-with pandas DataFrame output and flexible batching.
+with pandas DataFrame output. A read asks for the values of all its tags in one query.
 """
 
 from .cache import AspenCache, CacheConfig
