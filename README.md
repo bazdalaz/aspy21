@@ -1098,6 +1098,40 @@ except httpx.RequestError as e:
     print(f"Connection error: {e}")
 ```
 
+### Unreadable History
+
+When IP.21 cannot read the history of one tag, it rejects the whole RAW, INT or aggregate read
+with `Cannot read disk history` and does not say which tag it is. `read()` raises
+`AspenSqlError` and returns no data for the other tags either. To get the tags that work, read
+them one by one and collect the failures:
+
+```python
+from aspy21 import AspenClient, AspenSqlError
+
+data = {}
+failed = {}
+with AspenClient(
+    base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+    auth=("user", "password"),
+    datasource="IP21"
+) as client:
+    for tag in ["TEMP_201", "PRESS_201.PV", "FLOW_201"]:
+        try:
+            data[tag] = client.read(
+                [tag],
+                start="2025-06-20 08:00:00",
+                end="2025-06-20 09:00:00",
+            )
+        except AspenSqlError as e:
+            failed[tag] = str(e)
+
+for tag, error in failed.items():
+    print(f"{tag}: {error}")
+```
+
+This sends at least one request per tag, so use it to find the tags that fail, then read the
+others together.
+
 ---
 
 ## Development
