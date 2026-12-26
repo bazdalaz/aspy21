@@ -13,8 +13,8 @@ import pytest
 import respx
 
 from aspy21 import AspenCache, AspenClient, CacheConfig, ReaderType
+from aspy21.auth import _object_token, _object_tokens
 from aspy21.cache import CacheEntry
-from aspy21.client import _object_token, _object_tokens
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 START = "2025-01-01 00:00:00"
