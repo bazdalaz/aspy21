@@ -444,7 +444,7 @@ def test_interrupt_keeps_the_results(capsys, monkeypatch):
 
 
 def test_dry_run_sends_nothing(capsys, monkeypatch):
-    monkeypatch.setattr(sys, "argv", [SCRIPT.name, "--dry-run", "--pattern", "73_V155*"])
+    monkeypatch.setattr(sys, "argv", [SCRIPT.name, "--dry-run", "--pattern", "PUMP_12*"])
     monkeypatch.setattr(m, "load_dotenv", lambda path: None)
     monkeypatch.setattr(httpx, "Client", None)
     monkeypatch.setenv("ASPEN_TEST_TAGS", "a.pv, b.pv")
@@ -453,7 +453,7 @@ def test_dry_run_sends_nothing(capsys, monkeypatch):
     assert "nothing is sent" in out
     assert "Test tags (ASPEN_TEST_TAGS): 2" in out
     assert "a.pv" not in out
-    assert "V155" not in out
+    assert "PUMP" not in out
 
 
 # --- Types
