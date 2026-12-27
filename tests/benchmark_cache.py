@@ -14,6 +14,9 @@ import pytest
 
 from aspy21 import AspenCache, AspenClient, CacheConfig, OutputFormat, ReaderType
 
+# The mocked replies are data only: without this, every read would ask for definitions as well
+pytestmark = pytest.mark.usefixtures("definitions_known")
+
 
 @pytest.fixture
 def mock_slow_api(respx_mock):
@@ -179,10 +182,14 @@ class TestReadPerformance:
             "output": OutputFormat.JSON,
         }
 
-        # Clear cache to ensure cold start
-        client.clear_cache()
+        def setup():
+            client.clear_cache()  # every round starts cold; the count it returns is not used
+            return (), params
 
-        result = benchmark(client.read, **params)
+        result = benchmark.pedantic(client.read, setup=setup, rounds=10)
+        stats = client.get_cache_stats()
+        assert stats is not None
+        assert stats["hits"] == 0
         assert len(result) > 0
         client.close()
 
@@ -364,7 +371,10 @@ class TestLargeJsonCache:
             stats = client.get_cache_stats()
         assert len(result) == 116_400
         assert stats is not None
-        assert stats["hits"] == 30
+        # Only the first read missed. The number of hits is the number of rounds, which is 1
+        # with --benchmark-disable
+        assert stats["misses"] == 1
+        assert stats["hits"] >= 1
 
 
 if __name__ == "__main__":
