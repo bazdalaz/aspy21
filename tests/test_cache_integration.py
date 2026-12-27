@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import itertools
 from typing import Any, ClassVar
 
 import httpx
@@ -408,35 +409,48 @@ class TestReadCacheKey:
         assert isinstance(as_json, list)
         assert len(mock_api.calls) == 2
 
-    # Another value for every argument of read()
-    OTHER_VALUES: ClassVar[dict[str, Any]] = {
-        "tags": ["TAG2"],
-        "start": "2025-01-01 00:30:00",
-        "end": "2025-01-01 03:00:00",
-        "interval": 60,
-        "read_type": ReaderType.RAW,
-        "include": IncludeFields.STATUS,
-        "limit": 1,
-        "output": OutputFormat.DATAFRAME,
+    # Pairs of values for every argument of read() that must not share a cached result
+    VALUES: ClassVar[dict[str, list[tuple[Any, Any]]]] = {
+        "tags": [
+            (["TAG1"], ["TAG2"]),
+            (["TAG1"], ["TAG1", "TAG2"]),
+            (["TAG1", "TAG2"], ["TAG2", "TAG1"]),
+        ],
+        "start": [(START, "2025-01-01 00:30:00")],
+        "end": [(END, "2025-01-01 03:00:00")],
+        "interval": [(None, 60), (60, 120)],
+        "read_type": [
+            (ReaderType.INT, ReaderType.RAW),
+            *itertools.combinations(
+                (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG), 2
+            ),
+        ],
+        "include": list(itertools.combinations(IncludeFields, 2)),
+        "limit": [(100_000, 1), (1, 2)],
+        "output": [(OutputFormat.JSON, OutputFormat.DATAFRAME)],
     }
 
     def test_every_argument_is_covered(self):
         """Guard against new read() arguments being left out of the key."""
         arguments = set(inspect.signature(AspenClient.read).parameters) - {"self"}
-        assert arguments == set(self.OTHER_VALUES)
+        assert arguments == set(self.VALUES)
 
     @pytest.mark.usefixtures("definitions_known")
-    @pytest.mark.parametrize("argument", OTHER_VALUES)
+    @pytest.mark.parametrize(
+        ("argument", "one", "other"),
+        [(argument, *pair) for argument, pairs in VALUES.items() for pair in pairs],
+    )
     @respx.mock
-    def test_reads_that_differ_in_one_argument_are_not_shared(self, mock_api, argument):
+    def test_reads_that_differ_in_one_argument_are_not_shared(self, mock_api, argument, one, other):
         """Each read asks the server once, and then comes from the cache."""
-        _mock_sql(mock_api)
-        first = {"tags": ["TAG1"], "start": START, "end": END}
-        second = {**first, argument: self.OTHER_VALUES[argument]}
+        values = {"value": 1.5, "avg": 1.5, "min": 1.5, "max": 1.5, "rng": 1.5, "status": 0}
+        rows = [{"ts": "2025-01-01T01:00:00Z", "name": n, **values} for n in ("TAG1", "TAG2")]
+        mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=rows))
+        base = {"tags": ["TAG1"], "start": START, "end": END}
         with _client() as client:
             for _ in range(2):
-                client.read(**first)
-                client.read(**second)
+                client.read(**{**base, argument: one})
+                client.read(**{**base, argument: other})
                 assert len(mock_api.calls) == 2
 
     @pytest.mark.usefixtures("definitions_known")
@@ -739,13 +753,13 @@ class TestSearchCacheKey:
 
         assert route.call_count == 2
 
-    # Another value for every argument that changes the result of a search without start
-    OTHER_VALUES: ClassVar[dict[str, Any]] = {
-        "tag": "TEMP_1*",
-        "description": "level",
-        "case_sensitive": True,
-        "limit": 1,
-        "include": IncludeFields.DESCRIPTION,
+    # Other values for every argument that changes the result of a search without start
+    OTHER_VALUES: ClassVar[dict[str, list[Any]]] = {
+        "tag": ["TEMP_1*"],
+        "description": ["level"],
+        "case_sensitive": [True],
+        "limit": [1, 2],
+        "include": [IncludeFields.DESCRIPTION, IncludeFields.ALL],
     }
     # Arguments of the read: they have no effect without start, or are rejected without it
     READ_ARGUMENTS: ClassVar[set[str]] = {
@@ -763,9 +777,14 @@ class TestSearchCacheKey:
         assert arguments == set(self.OTHER_VALUES) | self.READ_ARGUMENTS
 
     @pytest.mark.parametrize("base", [{}, {"description": "temp"}], ids=["name", "description"])
-    @pytest.mark.parametrize("argument", OTHER_VALUES)
+    @pytest.mark.parametrize(
+        ("argument", "other"),
+        [(argument, value) for argument, values in OTHER_VALUES.items() for value in values],
+    )
     @respx.mock
-    def test_searches_that_differ_in_one_argument_are_not_shared(self, mock_api, argument, base):
+    def test_searches_that_differ_in_one_argument_are_not_shared(
+        self, mock_api, argument, other, base
+    ):
         """Each search asks the server once, and gets its own result from the cache."""
         rows = [("TEMP_101", "Temp of level 1"), ("TEMP_102", "Temp 2"), ("temp_201", "Level temp")]
 
@@ -778,7 +797,7 @@ class TestSearchCacheKey:
 
         mock_api.route().mock(side_effect=answer)
         first = {"tag": "TEMP*", **base}
-        second = {**first, argument: self.OTHER_VALUES[argument]}
+        second = {**first, argument: other}
 
         with _client(cache=False) as uncached:
             expected = [uncached.search(**first), uncached.search(**second)]
