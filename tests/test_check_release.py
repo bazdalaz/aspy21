@@ -291,3 +291,20 @@ def test_run_existing_leaves_out_the_website_check(check_release, monkeypatch):
     others = {p.name for p in SCRIPT.parent.glob("check_*.py")}
     others -= {"check_release.py", "check_site.py"}
     assert sorted(run) == sorted(others | {"smoke_test.py"})
+
+
+def test_every_optional_feature_is_found_in_this_checkout(check_release):
+    """A feature looked for under an old name would silently skip its checks."""
+    features = check_release.detect_features()
+    assert [name for name, found in features.items() if not found] == []
+    assert set(features) == {
+        check_release.SEARCH_MAX_TAGS,
+        check_release.SEARCH_PATTERNS,
+        check_release.AGG_LIMIT,
+        check_release.ROUNDS,
+        check_release.WALL_CLOCK,
+        check_release.EMPTY_BODY,
+        check_release.TYPES,
+        check_release.LONG_NAMES,
+        check_release.LIKE_ESCAPE,
+    }
