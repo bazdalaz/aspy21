@@ -160,7 +160,7 @@ pytest -vv
 ### Writing Tests
 
 - Write tests for all new features
-- Aim for >90% code coverage
+- Keep the code coverage at 97% or more: `just test` and CI fail below it
 - Use descriptive test names: `test_<method>_<scenario>_<expected_result>`
 - Use fixtures for common setup
 - Mock external dependencies (HTTP calls, etc.)

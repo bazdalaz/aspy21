@@ -13,9 +13,9 @@ install:
 setup-hooks:
     uv run pre-commit install
 
-# Run all tests with coverage
+# Run all tests; fails when less than 97 percent of the code is covered, as in CI
 test:
-    uv run pytest
+    uv run pytest --cov-fail-under=97
 
 # Run tests with verbose output
 test-verbose:

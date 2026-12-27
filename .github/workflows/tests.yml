@@ -57,7 +57,7 @@ jobs:
         run: pyright
 
       - name: Run tests
-        run: pytest --cov=aspy21 --cov-report=xml --cov-report=term
+        run: pytest --cov=aspy21 --cov-report=xml --cov-report=term --cov-fail-under=97
 
       # Each benchmark once, without measuring: only that they still work
       - name: Run the benchmarks as tests
