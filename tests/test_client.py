@@ -1,3 +1,4 @@
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import cast
 
@@ -319,7 +320,7 @@ def test_sql_multi_tag_read_dataframe(mock_api):
 
 
 def test_datasource_parameter(mock_api):
-    """Test that datasource parameter is included in SQL query for RAW reads."""
+    """Every request of a RAW read names the datasource."""
     # RAW reads with datasource use SQL endpoint
     route = mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL")
     route.mock(
@@ -350,12 +351,12 @@ def test_datasource_parameter(mock_api):
         output=OutputFormat.DATAFRAME,
     )
 
-    # Verify datasource is in the SQL query XML
-    assert route.called
-    request = route.calls.last.request
-    request_body = request.content.decode("utf-8")
-
-    assert 'ds="MY_DATASOURCE"' in request_body
+    # The history request and the look-up of the tag's definition both name the datasource
+    queries = [ET.fromstring(call.request.content.decode()) for call in route.calls]
+    assert [(query.get("g"), query.get("ds")) for query in queries] == [
+        ("aspy21_history", "MY_DATASOURCE"),
+        ("aspy21_definitions", "MY_DATASOURCE"),
+    ]
     assert isinstance(df, pd.DataFrame)
     c.close()
 

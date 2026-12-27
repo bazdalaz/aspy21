@@ -280,6 +280,12 @@ class TestResponses:
             )
 
 
+def period_of(sql: str | None) -> int:
+    """The period of an aggregates query, in tenths of seconds: the same for every tag."""
+    (period,) = set(re.findall(r"\bperiod = (\d+)", sql or ""))
+    return int(period)
+
+
 def build_xml(**kwargs) -> ET.Element:
     args = {
         "tags": ["T1", "T2"],
@@ -324,12 +330,12 @@ class TestQueryBuilder:
         """IP.21 computes periods on wall-clock time: a 23 or 25 hour day is 24 h."""
         root = build_xml(start=start, end=end, server_timezone="Europe/Berlin")
 
-        assert f"period = {24 * 3600 * 10}" in (root.text or "")
+        assert period_of(root.text) == 24 * 3600 * 10
 
     def test_period_is_wall_clock_without_server_timezone(self):
         root = build_xml(start="2025-10-26 00:00:00", end="2025-10-27 00:00:00")
 
-        assert f"period = {24 * 3600 * 10}" in (root.text or "")
+        assert period_of(root.text) == 24 * 3600 * 10
 
     def test_range_and_period_use_the_same_server_times(self):
         """Aware UTC ends are converted once: the range and the period agree (24 h)."""
@@ -343,7 +349,7 @@ class TestQueryBuilder:
         )
 
         assert "BETWEEN '26-Oct-25 00:00:00' AND '27-Oct-25 00:00:00'" in sql
-        assert f"period = {24 * 3600 * 10}" in sql
+        assert period_of(sql) == 24 * 3600 * 10
 
     # The machine zone comes from datetime.astimezone() with no argument, a method of the
     # C datetime type that cannot be patched, so only the TZ variable and time.tzset (POSIX
@@ -359,7 +365,7 @@ class TestQueryBuilder:
             time.tzset()
 
         assert "BETWEEN '26-Oct-25 00:00:00' AND '27-Oct-25 00:00:00'" in sql
-        assert f"period = {24 * 3600 * 10}" in sql
+        assert period_of(sql) == 24 * 3600 * 10
 
     def test_builder_converts_aware_times_to_server_time(self):
         """00:00 +02:00 to 04:00 +01:00 is 00:00-04:00 server time: 4 h on the clock."""
@@ -369,7 +375,7 @@ class TestQueryBuilder:
             server_timezone="Europe/Berlin",
         )
 
-        assert f"period = {4 * 3600 * 10}" in (root.text or "")
+        assert period_of(root.text) == 4 * 3600 * 10
 
     def test_interval_ignores_server_timezone(self):
         root = build_xml(
@@ -379,7 +385,7 @@ class TestQueryBuilder:
             server_timezone="Europe/Berlin",
         )
 
-        assert "period = 6000" in (root.text or "")
+        assert period_of(root.text) == 6000
 
     def test_reader_sends_wall_clock_period_for_25_hour_day(self, mock_api):
         route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
@@ -393,7 +399,7 @@ class TestQueryBuilder:
             )
 
         sql = ET.fromstring(route.calls[0].request.content.decode()).text or ""
-        assert f"period = {24 * 3600 * 10}" in sql
+        assert period_of(sql) == 24 * 3600 * 10
 
 
 def period_sent(mock_api, start: str, end: str, server_timezone: str | None) -> int:
@@ -402,7 +408,7 @@ def period_sent(mock_api, start: str, end: str, server_timezone: str | None) -> 
     with AspenClient(BASE_URL, datasource="IP21", server_timezone=server_timezone) as c:
         c.read(["T1"], start=start, end=end, read_type=ReaderType.AVG)
     sql = ET.fromstring(route.calls[-1].request.content.decode()).text or ""
-    return int(re.search(r"period = (\d+)", sql).group(1))  # type: ignore[union-attr]
+    return period_of(sql)
 
 
 class TestPeriodAcrossFallBack:
@@ -463,7 +469,7 @@ class TestPeriodAroundSkippedHour:
 
     def period(self, start: str, end: str) -> int:
         sql = build_xml(start=start, end=end, server_timezone="Europe/Berlin").text or ""
-        return int(re.search(r"period = (\d+)", sql).group(1))  # type: ignore[union-attr]
+        return period_of(sql)
 
     def test_range_across_skipped_hour_uses_wall_clock(self):
         """00:00-05:00 is 4 h elapsed but 5 h on the clock."""
@@ -532,4 +538,4 @@ def test_hybrid_search_period_matches_the_range_read(mock_api, monkeypatch):
         client.search("T*", start="2025-01-01 00:00:00", read_type=ReaderType.AVG)
 
     sql = ET.fromstring(route.calls[-1].request.content.decode()).text or ""
-    assert "AND '01-Jan-25 01:01:00' AND period = 36600" in sql  # 61 minutes
+    assert sql.endswith("AND '01-Jan-25 01:01:00' AND period = 36600")  # 61 minutes

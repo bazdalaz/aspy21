@@ -235,14 +235,30 @@ class TestTextHistory:
 
 @each_output
 @each_text
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.INT])
 @pytest.mark.parametrize("other", [None, 1.5])
-def test_long_json_integer_keeps_every_digit(server, definition, output, other):
-    """Also next to a null or a fraction, which would make a float column."""
-    server.add("BATCH", definition, [1234567890123456789, other])
+@pytest.mark.parametrize("number", [2**53 + 1, -(2**53) - 1, 1234567890123456789, 10**24 + 1])
+def test_long_json_integer_keeps_every_digit(server, definition, output, read_type, other, number):
+    """Also next to a null or a fraction, which would make a float column.
 
-    values = values_of(read(["BATCH"], ReaderType.RAW, output), "BATCH")
+    2**53 + 1 is the first integer that a float cannot hold.
+    """
+    server.add("BATCH", definition, [number, other, 7])
 
-    assert values == ["1234567890123456789", *(["1.5"] if other else [])]
+    values = values_of(read(["BATCH"], read_type, output), "BATCH")
+
+    assert values == [str(number), *(["1.5"] if other else []), "7"]
+
+
+@each_output
+@each_text
+def test_long_json_integer_in_a_snapshot_keeps_every_digit(server, definition, output):
+    server.add("BATCH", definition, [2**53 + 1])
+    server.add("OTHER", definition, [None])
+
+    result = read(["BATCH", "OTHER"], ReaderType.SNAPSHOT, output)
+
+    assert values_of(result, "BATCH") == ["9007199254740993"]
 
 
 @pytest.mark.parametrize("definition", ["IP_AnalogDef", "MyOwnDef", None])

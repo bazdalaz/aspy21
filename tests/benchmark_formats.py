@@ -13,6 +13,9 @@ import pytest
 
 from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
 
+# The mocked replies are data only: without this, every read would ask for definitions as well
+pytestmark = pytest.mark.usefixtures("definitions_known")
+
 
 @pytest.fixture
 def mock_api_large_dataset(respx_mock):

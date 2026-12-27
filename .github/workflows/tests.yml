@@ -57,6 +57,11 @@ jobs:
       - name: Run tests
         run: pytest --cov=aspy21 --cov-report=xml --cov-report=term
 
+      # Each benchmark once, without measuring: only that they still work
+      - name: Run the benchmarks as tests
+        if: matrix.python-version == '3.13' && matrix.resolution == 'locked'
+        run: pytest tests/benchmark_cache.py tests/benchmark_formats.py --benchmark-disable --no-cov
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         if: matrix.python-version == '3.13' && matrix.resolution == 'locked'
