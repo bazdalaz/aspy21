@@ -63,7 +63,7 @@ docs-serve:
 
 # Clean build artifacts and cache
 clean:
-    rm -rf build/ dist/ site/ .cache/ *.egg-info/ .pytest_cache/ .ruff_cache/ .mypy_cache/ htmlcov/ .coverage
+    rm -rf build/ dist/ site/ .cache/ *.egg-info/ .pytest_cache/ .ruff_cache/ .mypy_cache/ htmlcov/ .coverage coverage.xml
     find . -type d -name __pycache__ -exec rm -rf {} +
 
 # Build distribution packages with the build tools pinned in requirements-build.txt

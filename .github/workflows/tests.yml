@@ -2,7 +2,7 @@ name: Tests & Lint
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main ]
   pull_request:
   workflow_call:  # the release workflow runs the full matrix before publishing
 

@@ -92,7 +92,6 @@ target-version = "py311"
 
 [tool.ruff.lint]
 extend-select = ["I", "B", "UP", "SIM", "C4", "F", "E", "W"]
-ignore = ["D100", "D104", "D105"]
 
 [tool.ruff.lint.extend-per-file-ignores]
 "examples/*" = ["E402", "E501", "B007", "BLE001"]
