@@ -58,7 +58,9 @@ from live_checks import (
     Settings,
     child_environment,
     connection_secrets,
+    day_start,
     describe_error,
+    last_dst_change,
     load_settings,
     outline,
     server_timer,
@@ -364,20 +366,6 @@ def m_values(requests: list[dict[str, str]]) -> list[str]:
 def wildcard_regex(pattern: str, case_sensitive: bool) -> re.Pattern[str]:
     body = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern)
     return re.compile(body, re.DOTALL if case_sensitive else re.DOTALL | re.IGNORECASE)
-
-
-def last_dst_change(tz: str) -> pd.Timestamp | None:
-    """Local midnight starting the most recent past day with a UTC offset change."""
-    now = pd.Timestamp.now(tz=tz)
-    day = now.normalize()
-    for _ in range(400):
-        next_day = (day.tz_localize(None) + pd.Timedelta(days=1)).tz_localize(tz)
-        if day.utcoffset() != next_day.utcoffset() and next_day < now:
-            return day
-        day = (day.tz_localize(None) - pd.Timedelta(days=1)).tz_localize(
-            tz, ambiguous=False, nonexistent="shift_forward"
-        )
-    return None
 
 
 def last_fall_back(tz: str) -> tuple[pd.Timestamp, pd.Timedelta] | None:
@@ -782,9 +770,9 @@ def section_timezones(ctx: Context) -> None:
         if day is None:
             r.skip("aggregate over a DST change", f"no DST change in the last 400 days in {tz}")
             return
-        start = day.tz_localize(None)
+        start = day.tz_localize(None).normalize()
         end = start + pd.Timedelta(days=1)
-        hours = (end.tz_localize(tz) - day).total_seconds() / 3600
+        hours = (day_start(end, tz) - day).total_seconds() / 3600
         with ctx.log.capture() as sent:
             df = ctx.read([ctx.agg_tag], start=str(start), end=str(end), read_type=ReaderType.AVG)
         periods = [q.get("period_s", "?") for q in sent if q["endpoint"] == "SQL"]

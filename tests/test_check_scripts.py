@@ -20,6 +20,7 @@ import check_row_limits
 import check_search_patterns
 import httpx
 import live_checks
+import pandas as pd
 import pytest
 import respx
 import smoke_test
@@ -559,3 +560,47 @@ def test_every_script_reads_the_shared_settings():
         source = path.read_text(encoding="utf-8")
         assert ('getenv("ASPEN_VERIFY_SSL")' in source) == (path.name == "live_checks.py")
         assert "load_settings(" in source
+
+
+# --- Clock changes
+
+
+@pytest.mark.parametrize(
+    ("tz", "now", "start", "hours"),
+    [
+        ("Europe/Berlin", "2026-05-01", "2026-03-29 00:00:00+01:00", 23),
+        ("Europe/Berlin", "2026-12-01", "2026-10-25 00:00:00+02:00", 25),
+        ("Europe/Berlin", "2026-10-25 12:00", "2026-03-29 00:00:00+01:00", 23),  # not over yet
+        ("America/Santiago", "2026-12-01", "2026-09-06 01:00:00-03:00", 23),  # no midnight
+        ("America/Santiago", "2026-06-01", "2026-04-04 00:00:00-03:00", 25),
+        ("Atlantic/Azores", "2026-12-01", "2026-10-25 00:00:00+00:00", 25),  # midnight twice
+        ("America/Havana", "2024-12-01", "2024-11-03 00:00:00-04:00", 25),
+        ("Australia/Lord_Howe", "2026-05-01", "2026-04-05 00:00:00+11:00", 24.5),
+        ("Asia/Kolkata", "2026-05-01", None, None),
+    ],
+)
+def test_last_dst_change(tz, now, start, hours):
+    day = live_checks.last_dst_change(tz, now=pd.Timestamp(now, tz="UTC"))
+    if start is None:
+        assert day is None
+        return
+    assert str(day) == start
+    next_date = day.tz_localize(None).normalize() + pd.Timedelta(days=1)
+    assert live_checks.day_start(next_date, tz) - day == pd.Timedelta(hours=hours)
+
+
+def test_last_dst_change_back(monkeypatch):
+    now = pd.Timestamp("2026-05-01", tz="UTC")
+    day = live_checks.last_dst_change("Europe/Berlin", fall_back=True, now=now)
+    assert str(day) == "2025-10-26 00:00:00+02:00"
+
+
+@pytest.mark.parametrize("tz", ["America/Santiago", "Atlantic/Azores"])
+def test_checks_over_a_clock_change_at_midnight(server, monkeypatch, tz, tmp_path, capsys):
+    monkeypatch.setenv("ASPEN_SERVER_TIMEZONE", tz)
+    check_aggregates.main(["--limit", "1"])
+    check_release.main(["--env-file", str(tmp_path / "none.env"), "--section", "timezones"])
+    out = capsys.readouterr().out
+    assert "the script ran to its end" not in out
+    assert "Repeated-hour probe" in out
+    assert out.count("[PASS] period sent is the wall-clock") == 3

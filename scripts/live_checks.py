@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
+import pandas as pd
 from dotenv import load_dotenv
 
 import aspy21.client as client_module
@@ -622,6 +623,35 @@ def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
         timeout=timeout,
         url_login=url_login,
     )
+
+
+# --- Clock changes ----------------------------------------------------------------------
+
+
+def day_start(date: pd.Timestamp, tz: str) -> pd.Timestamp:
+    """The first instant of a day. Clocks can change at midnight, which is then missing or
+    occurs twice, as in Santiago or on the Azores."""
+    return date.tz_localize(tz, ambiguous=True, nonexistent="shift_forward")
+
+
+def last_dst_change(
+    tz: str, fall_back: bool = False, now: pd.Timestamp | None = None
+) -> pd.Timestamp | None:
+    """The start of the most recent past day that has not 24 hours, None if there is none.
+
+    With fall_back, only a day on which clocks went back, which has more.
+    """
+    now = pd.Timestamp.now(tz=tz) if now is None else now.tz_convert(tz)
+    date = now.tz_localize(None).normalize()
+    end = day_start(date, tz)
+    for _ in range(400):
+        date -= pd.Timedelta(days=1)
+        start = day_start(date, tz)
+        length = end - start
+        if length > pd.Timedelta(hours=24) or (length < pd.Timedelta(hours=24) and not fall_back):
+            return start
+        end = start
+    return None
 
 
 # --- Requests ---------------------------------------------------------------------------

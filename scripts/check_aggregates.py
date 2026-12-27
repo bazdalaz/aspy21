@@ -38,7 +38,7 @@ from typing import Self
 
 import httpx
 import pandas as pd
-from live_checks import Report, describe_error, load_settings, outline
+from live_checks import Report, day_start, describe_error, last_dst_change, load_settings, outline
 
 from aspy21 import AspenClient, OutputFormat, ReaderType
 from aspy21.query_builder import (
@@ -201,22 +201,6 @@ def check_row_limit(client, tags, start, end, limit) -> None:
     r.check("row-limit warning per tag", len(limit_warnings) == 2, limit_warnings)
 
 
-def last_dst_change(tz: str, fall_back: bool = False) -> pd.Timestamp | None:
-    """Return the local midnight starting the most recent day with a UTC offset change.
-
-    With fall_back, only a day on which clocks went back (the offset decreased).
-    """
-    day = pd.Timestamp.now(tz=tz).normalize()
-    for _ in range(400):
-        next_day = (day.tz_localize(None) + pd.Timedelta(days=1)).tz_localize(tz)
-        before, after = day.utcoffset(), next_day.utcoffset()
-        changed = before != after if not fall_back else before > after  # type: ignore[operator]
-        if changed and next_day < pd.Timestamp.now(tz=tz):
-            return day
-        day = (day.tz_localize(None) - pd.Timedelta(days=1)).tz_localize(tz)
-    return None
-
-
 def check_dst_period(client, tags, tz) -> None:
     r.emit("\n=== 3. Aggregate without interval over a DST change")
     if not tz:
@@ -226,9 +210,10 @@ def check_dst_period(client, tags, tz) -> None:
     if day is None:
         r.skip("aggregate over a DST change", f"none in the last 400 days in {tz}")
         return
-    start = day.tz_localize(None)
+    start = day.tz_localize(None).normalize()
     end = start + pd.Timedelta(days=1)
-    hours = (end.tz_localize(tz) - day).total_seconds() / 3600
+    elapsed = int((day_start(end, tz) - day).total_seconds())
+    hours = elapsed / 3600
     r.emit(f"  [INFO] {start:%Y-%m-%d} in {tz} has {hours:g} hours")
     sql = SqlAggregatesQueryBuilder().build(
         tags=tags[:1],
@@ -248,7 +233,6 @@ def check_dst_period(client, tags, tz) -> None:
         r.check(f"{tag}: one value stamped at {end}", ok)
 
         # The elapsed period (23 or 25 h): for comparison only, IP.21 returned no rows live
-        elapsed = int((end.tz_localize(tz) - day).total_seconds())
         elapsed_xml = old_request(
             [tag], start.isoformat(), end.isoformat(), client.datasource, elapsed * 10
         )
@@ -378,7 +362,7 @@ def client_result(fn) -> str:
 
 
 def probe_no_data_shapes(client: AspenClient, no_data_tag: str) -> None:
-    r.emit("\n=== 5. Response shapes of no-data cases (record them in the PR)")
+    r.emit("\n=== 5. Response shapes of no-data cases")
     datasource = client.datasource or ""
     old = ("1990-01-01 00:00:00", "1990-01-01 01:00:00")
     end = server_now(client.server_timezone).replace(microsecond=0)
