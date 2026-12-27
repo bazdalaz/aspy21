@@ -21,6 +21,8 @@ from aspy21.readers import base_reader
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_DETAIL = 1500
+# Set for the scripts that check_release.py runs: their settings are complete
+SETTINGS_COMPLETE = "ASPEN_SETTINGS_COMPLETE"
 
 
 # --- Results ----------------------------------------------------------------------------
@@ -90,6 +92,17 @@ class Report:
 
 # --- Settings ---------------------------------------------------------------------------
 
+SETTING_NAMES = (
+    "ASPEN_BASE_URL",
+    "ASPEN_USERNAME",
+    "ASPEN_PASSWORD",
+    "ASPEN_DATASOURCE",
+    "ASPEN_TEST_TAGS",
+    "ASPEN_SERVER_TIMEZONE",
+    "ASPEN_VERIFY_SSL",
+    "ASPEN_TIMEOUT",
+)
+
 
 @dataclass
 class Settings:
@@ -130,9 +143,26 @@ class Settings:
         return AspenClient(**(settings | kwargs))
 
 
+def load_env(env_file: Path = ROOT / ".env") -> None:
+    """Add the settings of env_file to the environment, which takes precedence.
+
+    A script started by check_release.py has all settings of that run already, so it reads
+    no file.
+    """
+    if not os.getenv(SETTINGS_COMPLETE):
+        load_dotenv(env_file)
+
+
+def child_environment() -> dict[str, str]:
+    """The environment for a script that must use exactly the settings of this process."""
+    # Empty and not left out, so that a setting that is missing here is not looked up elsewhere
+    unset = {name: "" for name in SETTING_NAMES if name not in os.environ}
+    return {**os.environ, **unset, SETTINGS_COMPLETE: "1"}
+
+
 def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
     """Read the settings from the environment and env_file; a string is an error message."""
-    load_dotenv(env_file)
+    load_env(env_file)
     raw_url = os.getenv("ASPEN_BASE_URL", "")
     username = os.getenv("ASPEN_USERNAME", "")
     password = os.getenv("ASPEN_PASSWORD", "")
@@ -158,7 +188,7 @@ def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
         datasource=datasource,
         tags=tags,
         server_timezone=os.getenv("ASPEN_SERVER_TIMEZONE") or None,
-        verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
+        verify_ssl=(os.getenv("ASPEN_VERIFY_SSL") or "True").lower() == "true",
         timeout=float(os.getenv("ASPEN_TIMEOUT") or "60"),
     )
 

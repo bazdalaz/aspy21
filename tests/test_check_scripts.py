@@ -1,7 +1,15 @@
 """The live check scripts against a mock server: exit codes, settings and what they print."""
 
 import logging
+import os
 import re
+import shutil
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import ClassVar
 
 import check_aggregates
 import check_read_speed
@@ -14,6 +22,7 @@ import pytest
 import respx
 import smoke_test
 
+SCRIPTS = Path(__file__).parent.parent / "scripts"
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SETTINGS = {
     "ASPEN_BASE_URL": BASE_URL,
@@ -29,7 +38,7 @@ SETTINGS = {
 @pytest.fixture(autouse=True)
 def settings(monkeypatch, tmp_path):
     """Made-up settings, and never the .env of the project."""
-    for name in [name for name in live_checks.os.environ if name.startswith("ASPEN_")]:
+    for name in [name for name in os.environ if name.startswith("ASPEN_")]:
         monkeypatch.delenv(name)
     for name, value in SETTINGS.items():
         monkeypatch.setenv(name, value)
@@ -218,3 +227,84 @@ def test_a_run_without_any_check_fails(passed, failed, code, capsys):
     assert release.summary() == code
     out = capsys.readouterr().out
     assert ("nothing was checked" in out) == (passed + failed == 0)
+
+
+# --- Settings of the scripts that the release check runs
+
+
+class LoopbackHandler(BaseHTTPRequestHandler):
+    """An IP.21 server on this machine that knows no data and records every login."""
+
+    logins: ClassVar[list[tuple[str, str | None]]] = []
+
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        self.answer("POST " + body, b"[]")
+
+    def do_GET(self) -> None:
+        self.answer("GET", b'{"data": {"tags": []}}')
+
+    def answer(self, request: str, reply: bytes) -> None:
+        self.logins.append((request, self.headers["Authorization"]))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def loopback():
+    LoopbackHandler.logins.clear()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_port
+    server.shutdown()
+    server.server_close()
+
+
+def test_children_use_only_the_given_settings(loopback, tmp_path):
+    """With --env-file, the default file is not read."""
+    (tmp_path / "scripts").mkdir()
+    for name in ("live_checks", "check_release", "measure_server_limits", "check_row_limits"):
+        shutil.copy(SCRIPTS / f"{name}.py", tmp_path / "scripts")
+    (tmp_path / ".env").write_text(
+        "ASPEN_USERNAME=default_user\nASPEN_PASSWORD=default_pw\nASPEN_VERIFY_SSL=False\n"
+    )
+    other = tmp_path / "other.env"
+    other.write_text(
+        f"ASPEN_BASE_URL=http://127.0.0.1:{loopback}/ProcessData\n"
+        "ASPEN_DATASOURCE=FAKEDS\nASPEN_TEST_TAGS=TAG_A\n"
+    )
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("ASPEN_")}
+    script = tmp_path / "scripts" / "check_release.py"
+    command = [sys.executable, str(script), "--env-file", str(other), "--section", "perf"]
+    done = subprocess.run(
+        [*command, "--run-existing"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert "scripts/check_row_limits.py exits with 0: exit 1" in done.stdout, done.stderr
+    # Only the child asks for the status next to the values
+    assert any("status" in request for request, _ in LoopbackHandler.logins)
+    assert {login for _, login in LoopbackHandler.logins} == {None}
+
+
+def test_child_environment(monkeypatch):
+    monkeypatch.delenv("ASPEN_USERNAME")
+    environment = live_checks.child_environment()
+    assert environment["ASPEN_PASSWORD"] == SETTINGS["ASPEN_PASSWORD"]
+    assert environment["ASPEN_USERNAME"] == environment["ASPEN_TIMEOUT"] == ""
+
+    loaded = []
+    monkeypatch.setattr(live_checks, "load_dotenv", loaded.append)
+    live_checks.load_env()
+    assert len(loaded) == 1
+    monkeypatch.setenv(live_checks.SETTINGS_COMPLETE, "1")
+    live_checks.load_env()
+    assert len(loaded) == 1

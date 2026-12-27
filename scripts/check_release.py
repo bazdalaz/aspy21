@@ -51,7 +51,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import httpx
 import live_checks
 import pandas as pd
-from live_checks import ROOT, Settings, load_settings, server_timer
+from live_checks import ROOT, Settings, child_environment, load_settings, server_timer
 from measure_server_limits import Masker, connection_secrets, sendable
 
 import aspy21
@@ -1998,7 +1998,8 @@ def run_existing(r: Report) -> None:
     smoke = ROOT / "scripts" / "smoke_test.py"
     if smoke.exists():
         scripts.insert(0, smoke)
-    env = {**os.environ, "ASPEN_LOG_LEVEL": os.getenv("ASPEN_LOG_LEVEL_EXISTING", "WARNING")}
+    env = child_environment()
+    env["ASPEN_LOG_LEVEL"] = os.getenv("ASPEN_LOG_LEVEL_EXISTING") or "WARNING"
     for script in scripts:
         name = f"scripts/{script.name}"
         r.emit(f"  --- {name}")
