@@ -222,7 +222,8 @@ All contributions must:
 
 The [website](https://bazdalaz.github.io/aspy21/) is built with [Zensical](https://zensical.org/)
 from the Markdown files in `website/`, the docstrings (API reference) and `CHANGELOG.md`. The
-settings are in `mkdocs.yml`. It needs Python 3.12 or newer.
+settings are in `mkdocs.yml`. It needs Python 3.12 or newer, so it is built in an environment of
+its own, `.venv-docs`.
 
 ```bash
 just docs        # build into site/, stop on broken links, check the result
@@ -232,8 +233,8 @@ just docs-serve  # preview on http://localhost:8000/aspy21/, updated as you edit
 Without `just`:
 
 ```bash
-uv run --only-group docs zensical build --clean --strict
-uv run --only-group docs python scripts/check_site.py
+UV_PROJECT_ENVIRONMENT=.venv-docs uv run --only-group docs zensical build --clean --strict
+UV_PROJECT_ENVIRONMENT=.venv-docs uv run --only-group docs python scripts/check_site.py
 ```
 
 - Pages belong in `website/`; list a new one under `nav` in `mkdocs.yml`

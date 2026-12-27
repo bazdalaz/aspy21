@@ -51,14 +51,15 @@ check: lint format-check typecheck
 # Run all checks and tests
 ci: check test
 
+# The docs group needs Python 3.12 and .venv may have 3.11, so the docs have their own environment
 # Build the documentation website into site/ and check it
 docs:
-    uv run --locked --only-group docs zensical build --clean --strict
-    uv run --locked --only-group docs python scripts/check_site.py
+    UV_PROJECT_ENVIRONMENT=.venv-docs uv run --locked --only-group docs zensical build --clean --strict
+    UV_PROJECT_ENVIRONMENT=.venv-docs uv run --locked --only-group docs python scripts/check_site.py
 
 # Preview the documentation website on http://localhost:8000/aspy21/
 docs-serve:
-    uv run --locked --only-group docs zensical serve
+    UV_PROJECT_ENVIRONMENT=.venv-docs uv run --locked --only-group docs zensical serve
 
 # Clean build artifacts and cache
 clean:
