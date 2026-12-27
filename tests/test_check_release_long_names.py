@@ -111,8 +111,9 @@ def test_skipped_without_a_long_name(run, server):
 
     code, out = run(server)
 
-    assert code == 0
+    assert code == 1
     assert "[SKIP] reads of a long name: Browse found none" in out
+    assert "FAILED: nothing was checked" in out
 
 
 def test_skipped_when_no_history_is_readable(run, server):

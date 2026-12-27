@@ -17,24 +17,13 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Sequence
 from datetime import timedelta
-from pathlib import Path
 
-from dotenv import load_dotenv
+from live_checks import Report, load_settings
 
 from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType, configure_logging
 from aspy21.utils import server_now
-
-load_dotenv(Path(__file__).parent.parent / ".env")
-configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
-
-failures: list[str] = []
-
-
-def check(name: str, ok: bool, detail: object = "") -> None:
-    print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
-    if not ok:
-        failures.append(name)
 
 
 def counts(
@@ -66,71 +55,61 @@ def counts(
     return rows
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check row limits and intervals of RAW reads")
     parser.add_argument("--hours", type=float, default=1.0, help="time range (default 1)")
     parser.add_argument("--limit", type=int, default=10, help="rows per tag (default 10)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    base_url = os.getenv("ASPEN_BASE_URL")
-    datasource = os.getenv("ASPEN_DATASOURCE")
-    tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-    if not base_url or not datasource or not tags:
-        print("ERROR: set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS in .env")
-        sys.exit(1)
-
-    username, password = os.getenv("ASPEN_USERNAME"), os.getenv("ASPEN_PASSWORD")
-    server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
-    end = server_now(server_timezone).replace(microsecond=0)
+    settings = load_settings()
+    if isinstance(settings, str):
+        print(f"ERROR: {settings}")
+        return 1
+    configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
+    r, tags = Report(), settings.tags
+    end = server_now(settings.server_timezone).replace(microsecond=0)
     start = end - timedelta(hours=args.hours)
     span = (str(start), str(end))
     limit = args.limit
 
-    print(f"Server: {base_url} ({datasource})")
-    print(f"Range: {start} to {end}, limit={limit}")
+    r.emit(f"Server: {settings.base_url} ({settings.datasource})")
+    r.emit(f"Range: {start} to {end}, limit={limit}")
 
-    with AspenClient(
-        base_url,
-        datasource=datasource,
-        auth=(username, password) if username and password else None,
-        server_timezone=server_timezone,
-        verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
-    ) as client:
-        print("\n=== 1. Values per tag, one tag per read, no limit (reference)")
+    with settings.client() as client:
+        r.emit("\n=== 1. Values per tag, one tag per read, no limit (reference)")
         reference = {tag: counts(client, [tag], span)[tag] for tag in tags}
         for tag, n in reference.items():
-            print(f"  [INFO] {tag}: {n} values")
+            r.emit(f"  [INFO] {tag}: {n} values")
 
         dense = [tag for tag in tags if reference[tag] > limit]
         if len(dense) < 2:
-            print(
+            r.emit(
                 f"\nNeed 2 tags with more than {limit} values; found {len(dense)}. "
                 "Use a longer --hours, a smaller --limit, or more ASPEN_TEST_TAGS."
             )
-            sys.exit(1)
+            return 1
 
-        print(f"\n=== 2. limit={limit} per tag, several tags in one read")
+        r.emit(f"\n=== 2. limit={limit} per tag, several tags in one read")
         for order in (dense, dense[::-1]):
             got = counts(client, order, span, limit=limit)
-            print(f"  [INFO] order {order}: {got}")
+            r.emit(f"  [INFO] order {order}: {got}")
             short = [tag for tag in order if got[tag] < limit]
-            check(f"every tag gets {limit} rows ({order[0]} first)", not short, short or "")
+            r.check(f"every tag gets {limit} rows ({order[0]} first)", not short, short or "")
 
-        print(f"\n=== 3. Same read with limit={limit}, one tag at a time")
+        r.emit(f"\n=== 3. Same read with limit={limit}, one tag at a time")
         for tag in dense[:2]:
             got = counts(client, [tag], span, limit=limit)[tag]
-            check(f"{tag} gets {limit} rows", got == limit, f"{got} rows")
+            r.check(f"{tag} gets {limit} rows", got == limit, f"{got} rows")
 
-        print("\n=== 4. RAW read with and without interval=600")
+        r.emit("\n=== 4. RAW read with and without interval=600")
         tag = dense[0]
         without = counts(client, [tag], span)[tag]
         with_interval = counts(client, [tag], span, interval=600)[tag]
-        print(f"  [INFO] {tag}: {without} rows without interval, {with_interval} with")
-        check("interval does not change RAW results", without == with_interval)
+        r.emit(f"  [INFO] {tag}: {without} rows without interval, {with_interval} with")
+        r.check("interval does not change RAW results", without == with_interval)
 
-    print(f"\n{'All checks passed' if not failures else f'{len(failures)} check(s) failed'}")
-    sys.exit(1 if failures else 0)
+    return r.finish()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

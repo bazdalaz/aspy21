@@ -28,7 +28,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
 import inspect
 import itertools
 import logging
@@ -40,18 +39,20 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
+import live_checks
 import pandas as pd
-from dotenv import load_dotenv
+from live_checks import ROOT, Settings, load_settings, server_timer
+from measure_server_limits import Masker, connection_secrets, sendable
 
 import aspy21
 import aspy21.client as client_module
@@ -72,11 +73,6 @@ from aspy21 import (
 from aspy21.readers import base_reader
 from aspy21.utils import server_now, tag_key
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-
-from measure_server_limits import Masker, connection_secrets, sendable  # noqa: E402
-
 NO_SUCH_TAG = "ASPY21_NO_SUCH_TAG_7Q"
 NO_SUCH_DATASOURCE = "aspy21_no_such_datasource"
 PLACEHOLDER_URL = "http://placeholder.invalid/ProcessData/AtProcessDataREST.dll"
@@ -94,57 +90,23 @@ SECTIONS = (
     "perf",
 )
 SLOW_SECTIONS = ("perf",)
-MAX_DETAIL = 1500
 
 
 # --- Output -----------------------------------------------------------------------------
 
 
-class Report:
-    """Prints check results with secrets removed and keeps the counts for the summary."""
+class Report(live_checks.Report):
+    """Groups check results by section and prints a summary."""
 
-    def __init__(self, secrets: list[str]) -> None:
-        # Longest first, so a password inside the user:password pair is not replaced alone
-        self.secrets = sorted({s for s in secrets if s}, key=len, reverse=True)
-        self.counts: Counter[str] = Counter()
-        self.failed: list[str] = []
+    def __init__(self, secrets: Sequence[str] = ()) -> None:
+        super().__init__(secrets)
         self.timings: list[tuple[str, float]] = []
         self.section_name = ""
 
-    def redact(self, text: str) -> str:
-        for secret in self.secrets:
-            text = text.replace(secret, "***")
-        return text
-
-    def emit(self, line: str = "") -> None:
-        print(self.redact(line), flush=True)
-
-    def _line(self, status: str, name: str, detail: object = "") -> None:
-        self.counts[status] += 1
-        text = str(detail)
-        if len(text) > MAX_DETAIL:
-            text = text[:MAX_DETAIL] + f"... ({len(text)} chars)"
-        self.emit(f"  [{status}] {name}" + (f": {text}" if text != "" else ""))
-
     def check(self, name: str, ok: bool, detail: object = "") -> bool:
-        self._line("PASS" if ok else "FAIL", name, detail)
-        if not ok:
-            self.failed.append(f"{self.section_name}: {name}")
+        if not super().check(name, ok, detail):
+            self.failed[-1] = f"{self.section_name}: {name}"
         return ok
-
-    def info(self, name: str, detail: object = "") -> None:
-        self._line("INFO", name, detail)
-
-    def skip(self, name: str, reason: str) -> None:
-        self._line("SKIP", name, reason)
-
-    @contextmanager
-    def guard(self, name: str) -> Iterator[None]:
-        """Run a block of checks; an exception is reported as a failed check `name`."""
-        try:
-            yield
-        except Exception as e:
-            self.check(name, False, f"{type(e).__name__}: {e}")
 
     @contextmanager
     def section(self, number: int, name: str, title: str) -> Iterator[None]:
@@ -165,67 +127,13 @@ class Report:
         )
         for name in self.failed:
             self.emit(f"  FAILED: {name}")
-        self.emit("  Result: " + ("FAIL" if self.failed else "PASS"))
-        return 1 if self.failed else 0
+        if not self.failed and not self.ok:
+            self.emit("  FAILED: nothing was checked")
+        self.emit("  Result: " + ("PASS" if self.ok else "FAIL"))
+        return 0 if self.ok else 1
 
 
 # --- Settings, features and helpers ------------------------------------------------------
-
-
-@dataclass
-class Settings:
-    base_url: str  # without credentials
-    username: str
-    password: str
-    datasource: str
-    tags: list[str]
-    server_timezone: str | None
-    verify_ssl: bool
-    timeout: float
-
-    @property
-    def host(self) -> str:
-        return urlsplit(self.base_url).hostname or "?"
-
-    def secrets(self) -> list[str]:
-        if not self.password:
-            return []
-        pair = f"{self.username}:{self.password}"
-        encoded = base64.b64encode(pair.encode()).decode()
-        return [self.password, quote(self.password, safe=""), pair, encoded]
-
-
-def load_settings(env_file: Path) -> Settings | str:
-    """Read the settings from the environment and env_file; a string is an error message."""
-    load_dotenv(env_file)
-    raw_url = os.getenv("ASPEN_BASE_URL", "")
-    username = os.getenv("ASPEN_USERNAME", "")
-    password = os.getenv("ASPEN_PASSWORD", "")
-    parts = urlsplit(raw_url)
-    if parts.username is not None:
-        # Credentials in the URL: use them unless given separately, and keep them out of output
-        # Percent-encoded in the URL; the library decodes them the same way
-        username = username or unquote(parts.username)
-        password = password or unquote(parts.password or "")
-        netloc = parts.netloc.rsplit("@", 1)[1]
-        raw_url = urlunsplit(parts._replace(netloc=netloc))
-    tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-    datasource = os.getenv("ASPEN_DATASOURCE", "")
-    if not raw_url or not datasource or not tags:
-        return (
-            "set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS "
-            f"(and ASPEN_USERNAME, ASPEN_PASSWORD) in {env_file}"
-        )
-    return Settings(
-        base_url=raw_url,
-        username=username,
-        password=password,
-        datasource=datasource,
-        tags=tags,
-        server_timezone=os.getenv("ASPEN_SERVER_TIMEZONE") or None,
-        verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
-        timeout=float(os.getenv("ASPEN_TIMEOUT", "60")),
-    )
 
 
 def has_param(func: Callable[..., Any], name: str) -> bool:
@@ -349,16 +257,7 @@ class Context:
 
     def make_client(self, **kwargs: Any) -> AspenClient:
         """A new client with the .env settings; keyword arguments override them."""
-        settings: dict[str, Any] = {
-            "auth": (self.s.username, self.s.password) if self.s.username else None,
-            "datasource": self.s.datasource,
-            "timeout": self.s.timeout,
-            "verify_ssl": self.s.verify_ssl,
-            "server_timezone": self.s.server_timezone,
-        }
-        settings.update(kwargs)
-        base_url = settings.pop("base_url", self.s.base_url)
-        return AspenClient(base_url, **settings)
+        return self.s.client(**kwargs)
 
     def read(self, tags: list[str], client: AspenClient | None = None, **kwargs: Any) -> Any:
         """Read over the default range as a DataFrame unless kwargs say otherwise."""
@@ -534,7 +433,7 @@ def section_client(ctx: Context) -> None:
         r.check("snapshot read with the auth tuple returns the tag", len(result) == 1, result)
 
     with r.guard("credentials in base_url"):
-        if not s.username:
+        if s.auth is None:
             r.skip("credentials in base_url", "ASPEN_USERNAME is not set")
         else:
             parts = urlsplit(s.base_url)
@@ -714,7 +613,7 @@ def section_reads(ctx: Context) -> None:
         df_counts = counts(df, tags)
         r.check(
             "same values per tag",
-            all(json_counts.get(t, 0) == df_counts[t] for t in tags),
+            bool(records) and all(json_counts.get(t, 0) == df_counts[t] for t in tags),
             df_counts,
         )
         values_json = [
@@ -817,7 +716,7 @@ def section_timezones(ctx: Context) -> None:
             aware = ctx.read([tag], start=start, end=end, **int_read)
             r.check(
                 "UTC start/end give the same values as naive server times",
-                aware == naive,
+                bool(naive) and aware == naive,
                 f"{len(aware)} vs {len(naive)}",
             )
         else:
@@ -848,7 +747,7 @@ def section_timezones(ctx: Context) -> None:
             )
             r.check(
                 "same wall-clock times with and without",
-                wall_clock(df.index) == wall_clock(naive_df.index),
+                len(df) > 0 and wall_clock(df.index) == wall_clock(naive_df.index),
             )
             records = ctx.read(
                 [tag], read_type=ReaderType.INT, interval=600, output=OutputFormat.JSON
@@ -1480,7 +1379,7 @@ def section_cache(ctx: Context) -> None:
             )
 
     with r.guard("credentials and shared cache"):
-        if not s.username:
+        if s.auth is None:
             r.skip("credentials and shared cache", "ASPEN_USERNAME is not set")
             return
         shared = AspenCache(CacheConfig())
@@ -2056,33 +1955,6 @@ def check_long_names(ctx: Context, masker: Masker) -> None:
 # --- 10. Performance ---------------------------------------------------------------------
 
 
-@contextmanager
-def server_timer() -> Iterator[list[float]]:
-    """Add the time of each request, body included, to the yielded list."""
-    seconds: list[float] = []
-
-    def timed(original: Callable[..., Any]) -> Callable[..., Any]:
-        def timed_send(*args: Any, **kwargs: Any) -> Any:
-            started = time.perf_counter()
-            try:
-                return original(*args, **kwargs)
-            finally:
-                seconds.append(time.perf_counter() - started)
-
-        return timed_send
-
-    # Readers send the data requests, the client the ones for definitions
-    modules = (base_reader, client_module)
-    originals = [module.send for module in modules]
-    for module, original in zip(modules, originals, strict=True):
-        module.send = timed(original)  # type: ignore[assignment]
-    try:
-        yield seconds
-    finally:
-        for module, original in zip(modules, originals, strict=True):
-            module.send = original  # type: ignore[assignment]
-
-
 def section_perf(ctx: Context) -> None:
     r, tags = ctx.r, ctx.s.tags
     end = pd.Timestamp(ctx.end)
@@ -2107,7 +1979,7 @@ def section_perf(ctx: Context) -> None:
         df_counts = counts(df, tags)
         r.check(
             "same values per tag in both outputs",
-            all(json_counts.get(t, 0) == df_counts[t] for t in tags),
+            bool(records) and all(json_counts.get(t, 0) == df_counts[t] for t in tags),
             df_counts,
         )
         r.check(
@@ -2267,14 +2139,7 @@ def main(argv: list[str] | None = None) -> int:
         r.emit(f"  Feature {name}: {'yes' if present else 'no'}")
 
     with LogCapture() as construction:
-        client = AspenClient(
-            settings.base_url,
-            auth=(settings.username, settings.password) if settings.username else None,
-            datasource=settings.datasource,
-            timeout=settings.timeout,
-            verify_ssl=settings.verify_ssl,
-            server_timezone=settings.server_timezone,
-        )
+        client = settings.client()
     with client:
         ctx = Context(
             s=settings,

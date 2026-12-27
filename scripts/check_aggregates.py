@@ -33,12 +33,12 @@ import os
 import sys
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from collections.abc import Sequence
 from typing import Self
 
 import httpx
 import pandas as pd
-from dotenv import load_dotenv
+from live_checks import Report, load_settings
 
 from aspy21 import AspenClient, OutputFormat, ReaderType, configure_logging
 from aspy21.query_builder import (
@@ -52,16 +52,7 @@ from aspy21.readers.response_parser import SqlAggregatesResponseParser
 from aspy21.retry import send
 from aspy21.utils import chunked, server_now, tag_key
 
-load_dotenv(Path(__file__).parent.parent / ".env")
-configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
-
-failures: list[str] = []
-
-
-def check(name: str, ok: bool, detail: object = "") -> None:
-    print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
-    if not ok:
-        failures.append(name)
+r = Report()
 
 
 class Warnings(logging.Handler):
@@ -150,7 +141,7 @@ def avg(client: AspenClient, tags: list[str], start: str, end: str, **kwargs) ->
 
 
 def check_same_as_old_request(client, tags, start, end, interval) -> None:
-    print(f"\n=== 1. New request vs old <Sql> request (AVG, interval={interval}s)")
+    r.emit(f"\n=== 1. New request vs old <Sql> request (AVG, interval={interval}s)")
     old_xml = old_request(tags, start, end, client.datasource, interval * 10)
     old = frames_by_tag(post(client, old_xml), tags)
     new = avg(client, tags, start, end, interval=interval)
@@ -166,11 +157,11 @@ def check_same_as_old_request(client, tags, start, end, interval) -> None:
             and wall_clock(before.index) == wall_clock(after.index)
             and list(before[tag]) == list(after)
         )
-        check(f"{tag}: same rows and values", same, f"{n_before} old, {n_after} new")
+        r.check(f"{tag}: same rows and values", same, f"{n_before} old, {n_after} new")
 
 
 def check_row_limit(client, tags, start, end, limit) -> None:
-    print(f"\n=== 2. Row limit {limit} (AVG, interval=60s)")
+    r.emit(f"\n=== 2. Row limit {limit} (AVG, interval=60s)")
 
     def query(max_rows: int) -> object:
         xml = SqlAggregatesQueryBuilder().build(
@@ -186,28 +177,28 @@ def check_row_limit(client, tags, start, end, limit) -> None:
 
     rows = query(limit)
     n_rows = len(rows) if isinstance(rows, list) else f"not a list: {type(rows).__name__}"
-    check(f'm="{limit}" caps the whole result of 2 tags', n_rows == limit, f"{n_rows} rows")
+    r.check(f'm="{limit}" caps the whole result of 2 tags', n_rows == limit, f"{n_rows} rows")
 
     rows = query(1_000_000)  # m="0" meaning "no limit" is not verified
     if isinstance(rows, list):
         names = [row.get("name") for row in rows if isinstance(row, dict)]
         order = [name for i, name in enumerate(names) if i == 0 or names[i - 1] != name]
-        print(f"  [INFO] {len(rows)} rows, tags in result order: {order}")
+        r.emit(f"  [INFO] {len(rows)} rows, tags in result order: {order}")
         # The server returns names in its own case: compare as IP.21 does
-        check(
+        r.check(
             "rows grouped by tag in query order",
             [tag_key(name) for name in order] == [tag_key(tag) for tag in tags[:2]],
             order,
         )
     else:
-        check("result is a list of records", False, type(rows).__name__)
+        r.check("result is a list of records", False, type(rows).__name__)
 
     with Warnings() as warnings:
         df = avg(client, tags[:2], start, end, interval=60, limit=limit)
     got = {tag: int(df[tag].count()) if tag in df.columns else 0 for tag in tags[:2]}
-    check(f"read(limit={limit}) gives every tag {limit} rows", set(got.values()) == {limit}, got)
+    r.check(f"read(limit={limit}) gives every tag {limit} rows", set(got.values()) == {limit}, got)
     limit_warnings = [m for m in warnings.messages if "the row limit" in m]
-    check("row-limit warning per tag", len(limit_warnings) == 2, limit_warnings)
+    r.check("row-limit warning per tag", len(limit_warnings) == 2, limit_warnings)
 
 
 def last_dst_change(tz: str, fall_back: bool = False) -> pd.Timestamp | None:
@@ -227,18 +218,18 @@ def last_dst_change(tz: str, fall_back: bool = False) -> pd.Timestamp | None:
 
 
 def check_dst_period(client, tags, tz) -> None:
-    print("\n=== 3. Aggregate without interval over a DST change")
+    r.emit("\n=== 3. Aggregate without interval over a DST change")
     if not tz:
-        print("  [SKIP] set ASPEN_SERVER_TIMEZONE to run this check")
+        r.skip("aggregate over a DST change", "needs ASPEN_SERVER_TIMEZONE")
         return
     day = last_dst_change(tz)
     if day is None:
-        print(f"  [SKIP] no DST change in the last 400 days in {tz}")
+        r.skip("aggregate over a DST change", f"none in the last 400 days in {tz}")
         return
     start = day.tz_localize(None)
     end = start + pd.Timedelta(days=1)
     hours = (end.tz_localize(tz) - day).total_seconds() / 3600
-    print(f"  [INFO] {start:%Y-%m-%d} in {tz} has {hours:g} hours")
+    r.emit(f"  [INFO] {start:%Y-%m-%d} in {tz} has {hours:g} hours")
     sql = SqlAggregatesQueryBuilder().build(
         tags=tags[:1],
         start=start.isoformat(),
@@ -248,13 +239,13 @@ def check_dst_period(client, tags, tz) -> None:
         server_timezone=tz,
     )
     wall = int((end - start).total_seconds())
-    check(f"period sent is the wall-clock {wall} s", f"period = {wall * 10}" in sql)
+    r.check(f"period sent is the wall-clock {wall} s", f"period = {wall * 10}" in sql)
     for tag in tags[:2]:
         df = avg(client, [tag], start.isoformat(), end.isoformat())
         stamps = [str(t) for t in df.index]
-        print(f"  [INFO] {tag}: {len(df)} row(s) at {stamps}")
+        r.emit(f"  [INFO] {tag}: {len(df)} row(s) at {stamps}")
         ok = len(df) == 1 and df.index[0].tz_localize(None) == end
-        check(f"{tag}: one value stamped at {end}", ok)
+        r.check(f"{tag}: one value stamped at {end}", ok)
 
         # The elapsed period (23 or 25 h): for comparison only, IP.21 returned no rows live
         elapsed = int((end.tz_localize(tz) - day).total_seconds())
@@ -263,7 +254,7 @@ def check_dst_period(client, tags, tz) -> None:
         )
         rows = frames_by_tag(post(client, elapsed_xml), [tag]).get(tag)
         elapsed_stamps = [] if rows is None else [str(t) for t in rows.index]
-        print(f"  [INFO] {tag} with the elapsed period ({elapsed} s): {elapsed_stamps}")
+        r.emit(f"  [INFO] {tag} with the elapsed period ({elapsed} s): {elapsed_stamps}")
 
     probe_repeated_hour(client, tags[0], tz)
 
@@ -278,7 +269,7 @@ def probe_repeated_hour(client, tag: str, tz: str) -> None:
     """
     day = last_dst_change(tz, fall_back=True)
     if day is None:
-        print(f"  [SKIP] no fall-back change in the last 400 days in {tz}")
+        r.skip("repeated hour", f"no fall-back change in the last 400 days in {tz}")
         return
     # The first instant with the later (smaller) offset: wall times from there repeat
     instant = day
@@ -289,12 +280,12 @@ def probe_repeated_hour(client, tag: str, tz: str) -> None:
     start_wall = day.tz_localize(None)
     first = end_wall.tz_localize(tz, ambiguous=True)
     second = end_wall.tz_localize(tz, ambiguous=False)
-    print(f"  [INFO] Repeated-hour probe ({tag}): range {start_wall} to {end_wall}")
+    r.emit(f"  [INFO] Repeated-hour probe ({tag}): range {start_wall} to {end_wall}")
     for label, end_aware in (("first", first), ("second", second)):
         period = int((end_aware - day).total_seconds())
         df = avg(client, [tag], start_wall.isoformat(), end_wall.isoformat(), interval=period)
         rows = [f"{t} = {v}" for t, v in df[tag].items()] if tag in df.columns else []
-        print(f"  [INFO]   AVG with the {label} occurrence's period ({period} s): {rows}")
+        r.emit(f"  [INFO]   AVG with the {label} occurrence's period ({period} s): {rows}")
 
     raw = client.read(
         [tag],
@@ -307,13 +298,13 @@ def probe_repeated_hour(client, tag: str, tz: str) -> None:
         for label, end_aware in (("first", first), ("second", second)):
             values = numeric_values(raw[tag][raw.index <= end_aware])
             if values.empty:
-                print(f"  [INFO]   RAW up to the {label} occurrence: no numeric values")
+                r.emit(f"  [INFO]   RAW up to the {label} occurrence: no numeric values")
                 continue
-            print(
+            r.emit(
                 f"  [INFO]   RAW mean up to the {label} occurrence: "
                 f"{float(values.mean())} ({len(values)} values)"
             )
-    print(
+    r.emit(
         "  [INFO]   The AVG that returns one value close to a RAW mean shows which "
         "occurrence IP.21 used for the end time"
     )
@@ -330,9 +321,9 @@ def timed(fn) -> tuple[float, object, str]:
 
 
 def measure_batches(client, n_tags, chunk, hours) -> None:
-    print(f"\n=== 4. Batching: {n_tags} tags in one query vs chunks of {chunk}")
+    r.emit(f"\n=== 4. Batching: {n_tags} tags in one query vs chunks of {chunk}")
     tags = client.search("*", limit=n_tags)
-    print(f"  [INFO] {len(tags)} tags from search('*')")
+    r.emit(f"  [INFO] {len(tags)} tags from search('*')")
     if not tags:
         return
     end = server_now(client.server_timezone).replace(microsecond=0)
@@ -346,7 +337,7 @@ def measure_batches(client, n_tags, chunk, hours) -> None:
 
         seconds, df, error = timed(lambda: read(tags))
         rows = 0 if df is None else int(df.count().sum())
-        print(
+        r.emit(
             f"  [INFO] {read_type}: one query, {len(tags)} tags, m={100_000 * len(tags)}: "
             f"{seconds:.1f} s, {rows} values {error}"
         )
@@ -357,7 +348,7 @@ def measure_batches(client, n_tags, chunk, hours) -> None:
             values += 0 if df is None else int(df.count().sum())
             if error:
                 errors.append(error)
-        print(
+        r.emit(
             f"  [INFO] {read_type}: chunks of {chunk}: {total:.1f} s, {values} values"
             + (f", errors: {errors[:3]}" if errors else "")
         )
@@ -382,7 +373,7 @@ def client_result(fn, as_repr: bool = True) -> str:
 
 
 def probe_no_data_shapes(client: AspenClient, no_data_tag: str) -> None:
-    print("\n=== 5. Response shapes of no-data cases (record them in the PR)")
+    r.emit("\n=== 5. Response shapes of no-data cases (record them in the PR)")
     datasource = client.datasource or ""
     old = ("1990-01-01 00:00:00", "1990-01-01 01:00:00")
     end = server_now(client.server_timezone).replace(microsecond=0)
@@ -426,10 +417,10 @@ def probe_no_data_shapes(client: AspenClient, no_data_tag: str) -> None:
         ),
     }
     for name, (xml, read) in probes.items():
-        print(f"  [INFO] {name}")
+        r.emit(f"  [INFO] {name}")
         raw = client_result(lambda xml=xml: raw_shape(client, xml), as_repr=False)
-        print(f"         raw:    {raw}")
-        print(f"         client: {client_result(read)}")
+        r.emit(f"         raw:    {raw}")
+        r.emit(f"         client: {client_result(read)}")
 
 
 class RequestLog:
@@ -466,7 +457,7 @@ def tags_with_values(client: AspenClient, tags: list[str], wanted: int, end) -> 
         try:
             df = client.read([tag], start=start, end=end.isoformat(), output=OutputFormat.DATAFRAME)
         except Exception as e:
-            print(f"  [INFO] read of {tag} failed, tag dropped: {type(e).__name__}: {e}")
+            r.emit(f"  [INFO] read of {tag} failed, tag dropped: {type(e).__name__}: {e}")
             continue
         if tag in df.columns and df[tag].notna().any():
             found.append(tag)
@@ -475,7 +466,7 @@ def tags_with_values(client: AspenClient, tags: list[str], wanted: int, end) -> 
 
 def check_re_read_rounds(client: AspenClient, test_tag: str, n_tags: int, hours: float) -> None:
     limit = 10
-    print(f"\n=== 6. Re-reads after a shared row limit: {n_tags} tags, limit={limit}")
+    r.emit(f"\n=== 6. Re-reads after a shared row limit: {n_tags} tags, limit={limit}")
     end = server_now(client.server_timezone).replace(microsecond=0)
     span = {"start": (end - pd.Timedelta(hours=hours)).isoformat(), "end": end.isoformat()}
     # Tags like the test tags; system records ('#...', names with spaces) have no history
@@ -486,9 +477,9 @@ def check_re_read_rounds(client: AspenClient, test_tag: str, n_tags: int, hours:
         if not t.startswith("#") and " " not in t
     ]
     tags = tags_with_values(client, candidates[: min(n_tags * 3, 60)], n_tags, end)
-    print(f"  [INFO] {len(tags)} tags with values in the range, from search({pattern!r})")
+    r.emit(f"  [INFO] {len(tags)} tags with values in the range, from search({pattern!r})")
     if len(tags) < 2:
-        print(f"  [SKIP] search({pattern!r}) gave {len(tags)} tag(s) with values")
+        r.skip("re-reads", f"search({pattern!r}) gave {len(tags)} tag(s) with values")
         return
     sample = tags[:: max(1, len(tags) // 5)][:5]
 
@@ -509,26 +500,29 @@ def check_re_read_rounds(client: AspenClient, test_tag: str, n_tags: int, hours:
             df = read(tags)
             seconds = time.perf_counter() - started
         got = {tag: int(df[tag].count()) if tag in df.columns else 0 for tag in tags}
-        print(
+        r.emit(
             f"  [INFO] {read_type}: {len(tags)} tags, {len(log.limits)} request(s), "
             f"{seconds:.1f} s, {sum(got.values())} values"
         )
-        print(f"  [INFO] m per request: {log.limits}")
+        r.emit(f"  [INFO] m per request: {log.limits}")
         if log.definitions:
-            print(f"  [INFO] {log.definitions} more request(s) for tag definitions")
+            r.emit(f"  [INFO] {log.definitions} more request(s) for tag definitions")
         paths = [m for m in messages.messages if m.startswith("Re-read:")]
-        print(f"  [INFO] path: {paths or ['one query (limit not reached)']}")
+        r.emit(f"  [INFO] path: {paths or ['one query (limit not reached)']}")
         for tag in sample:
             alone = read([tag])
             expected = int(alone[tag].count()) if tag in alone.columns else 0
-            check(
+            if not expected and not got[tag]:
+                r.skip(f"{read_type} {tag}: same rows as read alone", "no values")
+                continue
+            r.check(
                 f"{read_type} {tag}: same rows as read alone",
                 got[tag] == expected,
                 f"{got[tag]} vs {expected}",
             )
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check aggregate reads against IP.21")
     parser.add_argument("--hours", type=float, default=2.0, help="time range (default 2)")
     parser.add_argument("--limit", type=int, default=5, help="rows per tag (default 5)")
@@ -536,38 +530,30 @@ def main() -> None:
     parser.add_argument("--chunk", type=int, default=100, help="chunk size for section 4")
     parser.add_argument("--no-data-tag", help="tag without data in 1990 (default: first tag)")
     parser.add_argument("--round-tags", type=int, default=50, help="tags for section 6")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    base_url = os.getenv("ASPEN_BASE_URL")
-    datasource = os.getenv("ASPEN_DATASOURCE")
-    tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-    if not base_url or not datasource or not tags:
-        print("ERROR: set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS in .env")
-        sys.exit(1)
-    tz = os.getenv("ASPEN_SERVER_TIMEZONE") or None
-    username, password = os.getenv("ASPEN_USERNAME"), os.getenv("ASPEN_PASSWORD")
+    settings = load_settings()
+    if isinstance(settings, str):
+        print(f"ERROR: {settings}")
+        return 1
+    configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
+    tags, tz = settings.tags, settings.server_timezone
 
-    with AspenClient(
-        base_url,
-        datasource=datasource,
-        auth=(username, password) if username and password else None,
-        server_timezone=tz,
-        verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
-    ) as client:
+    with settings.client() as client:
         end = server_now(tz).replace(microsecond=0)
         start = end - pd.Timedelta(hours=args.hours)
         span = (start.isoformat(), end.isoformat())
-        print(f"Server: {base_url} ({datasource}), time zone {tz}")
-        print(f"Range: {start} to {end}")
+        r.emit(f"Server: {settings.base_url} ({settings.datasource}), time zone {tz}")
+        r.emit(f"Range: {start} to {end}")
 
         reference = avg(client, tags, *span, interval=60)
         numeric = [tag for tag in tags if tag in reference.columns]
         for tag in tags:
             n = int(reference[tag].count()) if tag in reference.columns else 0
-            print(f"  [INFO] {tag}: {n} AVG values at interval=60s")
+            r.emit(f"  [INFO] {tag}: {n} AVG values at interval=60s")
         if len(numeric) < 2:
-            print("\nNeed 2 tags in ASPEN_TEST_TAGS that return aggregates (numeric tags).")
-            sys.exit(1)
+            r.emit("\nNeed 2 tags in ASPEN_TEST_TAGS that return aggregates (numeric tags).")
+            return 1
 
         check_same_as_old_request(client, numeric, *span, interval=600)
         check_row_limit(client, numeric, *span, args.limit)
@@ -577,9 +563,8 @@ def main() -> None:
         if args.batch_tags:
             measure_batches(client, args.batch_tags, args.chunk, args.hours)
 
-    print(f"\n{'All checks passed' if not failures else f'{len(failures)} check(s) failed'}")
-    sys.exit(1 if failures else 0)
+    return r.finish()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
