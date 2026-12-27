@@ -343,6 +343,14 @@ hashes in `requirements-build.txt`, used by the release workflow and by `just bu
 builds by users keep the open ranges in `pyproject.toml`. Dependabot is expected to propose
 updates to the file; to update it by hand, run `just lock-build` and commit the result.
 
+The workflows pin the version of uv, and Dependabot does not update it. To raise it, change all
+places in one commit:
+
+- `version` in every `setup-uv` step of `tests.yml`, `docs.yml` and `release.yml`
+- `checksum` in the `build` jobs of `tests.yml` and `release.yml`: the SHA-256 of
+  `uv-x86_64-unknown-linux-gnu.tar.gz`, shown on the
+  [release page of uv](https://github.com/astral-sh/uv/releases)
+
 ## Getting Help
 
 - Check our [documentation](https://bazdalaz.github.io/aspy21/)
