@@ -16,6 +16,15 @@ from aspy21.readers.response_parser import (
 )
 
 
+def warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def rows_of(frame: pd.DataFrame) -> list[tuple[str, list]]:
+    """The rows of a frame: the time as text, and the values."""
+    return [(str(time), list(values)) for time, *values in frame.itertuples()]
+
+
 class TestSqlSnapshotResponseParser:
     """Tests for SqlSnapshotResponseParser error handling and edge cases."""
 
@@ -41,10 +50,9 @@ class TestSqlSnapshotResponseParser:
                 snapshot_time=pd.Timestamp("2025-01-01 00:00:00"),  # type: ignore[arg-type]
             )
 
-    def test_empty_response_list(self):
-        """Test when response is an empty list."""
-        parser = SqlSnapshotResponseParser()
-        df, descriptions = parser.parse(
+    def test_empty_response_list(self, caplog):
+        """No records are no data, which is logged."""
+        df, descriptions = SqlSnapshotResponseParser().parse(
             response=[],
             tag_names=["TAG1"],
             include_status=False,
@@ -52,39 +60,24 @@ class TestSqlSnapshotResponseParser:
         )
         assert df.empty
         assert descriptions == {}
+        assert warnings(caplog) == ["No data in snapshot SQL response"]
 
-    def test_record_missing_name_field(self):
-        """Test when a record has no 'name' field."""
-        parser = SqlSnapshotResponseParser()
-        df, _descriptions = parser.parse(
+    def test_only_records_of_requested_tags_are_used(self):
+        """Records without a name or of another tag are left out; columns as requested."""
+        df, descriptions = SqlSnapshotResponseParser().parse(
             response=[
-                {"name->ip_input_value": 10.5},  # Missing 'name'
-                {"name": "TAG1", "name->ip_input_value": 20.0},
+                {"name->ip_input_value": 10.5, "name->ip_description": "No name"},
+                {"name": "TAG1", "name->ip_input_value": 10.0, "name->ip_description": "One"},
+                {"name": "TAG2", "name->ip_input_value": 20.0, "name->ip_description": "Two"},
+                {"name": "TAG3", "name->ip_input_value": 30.0, "name->ip_description": None},
             ],
-            tag_names=["TAG1"],
+            tag_names=["TAG3", "TAG1"],
             include_status=False,
             snapshot_time=pd.Timestamp("2025-01-01 00:00:00"),  # type: ignore[arg-type]
         )
-        # Should process only the valid record
-        if not df.empty:
-            assert "TAG1" in df.columns
-
-    def test_record_name_not_in_requested_tags(self):
-        """Test when response contains tags not in tag_names list."""
-        parser = SqlSnapshotResponseParser()
-        df, _descriptions = parser.parse(
-            response=[
-                {"name": "TAG1", "name->ip_input_value": 10.0},
-                {"name": "TAG2", "name->ip_input_value": 20.0},
-                {"name": "TAG3", "name->ip_input_value": 30.0},
-            ],
-            tag_names=["TAG1", "TAG3"],  # Only requesting TAG1 and TAG3
-            include_status=False,
-            snapshot_time=pd.Timestamp("2025-01-01 00:00:00"),  # type: ignore[arg-type]
-        )
-        # Should only include TAG1 and TAG3
-        if not df.empty:
-            assert "TAG2" not in df.columns
+        assert list(df.columns) == ["TAG3", "TAG1"]
+        assert rows_of(df) == [("2025-01-01 00:00:00", [30.0, 10.0])]
+        assert descriptions == {"TAG1": "One"}
 
 
 class TestSqlHistoryResponseParser:
@@ -112,10 +105,9 @@ class TestSqlHistoryResponseParser:
                 max_rows=1000,
             )
 
-    def test_empty_response_list(self):
-        """Test when response is an empty list."""
-        parser = SqlHistoryResponseParser()
-        frames, descriptions = parser.parse(
+    def test_empty_response_list(self, caplog):
+        """No records are no data, which is logged."""
+        frames, descriptions = SqlHistoryResponseParser().parse(
             response=[],
             tag_names=["TAG1"],
             include_status=False,
@@ -123,22 +115,25 @@ class TestSqlHistoryResponseParser:
         )
         assert frames == []
         assert descriptions == {}
+        assert warnings(caplog) == ["No data in SQL response"]
 
-    def test_tag_with_no_records_in_response(self):
-        """Test when requesting multiple tags but response only contains some."""
-        parser = SqlHistoryResponseParser()
-        # Response only has TAG1 and TAG2, but we requested TAG1, TAG2, TAG3
-        frames, _descriptions = parser.parse(
+    def test_tag_with_no_records_in_response(self, caplog):
+        """A requested tag without records gets no frame, and a warning."""
+        frames, _ = SqlHistoryResponseParser().parse(
             response=[
                 {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "value": 10.0},
-                {"ts": "2025-01-01T00:00:00Z", "name": "TAG2", "value": 20.0},
+                {"ts": "2025-01-01T00:00:10Z", "name": "TAG2", "value": 20.0},
             ],
-            tag_names=["TAG1", "TAG2", "TAG3"],  # TAG3 has no data
+            tag_names=["TAG1", "TAG2", "TAG3"],
             include_status=False,
             max_rows=1000,
         )
-        # Should return frames for tags that have data
-        assert len(frames) <= 3
+        assert [list(frame.columns) for frame in frames] == [["TAG1"], ["TAG2"]]
+        assert [rows_of(frame) for frame in frames] == [
+            [("2025-01-01 00:00:00+00:00", [10.0])],
+            [("2025-01-01 00:00:10+00:00", [20.0])],
+        ]
+        assert warnings(caplog) == ["No data in SQL response for tag TAG3"]
 
     def test_iso_timestamps_parsed_like_single_values(self):
         """Timestamps parsed together equal each one parsed on its own."""
@@ -186,18 +181,16 @@ class TestSqlHistoryResponseParser:
 class TestSqlAggregatesResponseParser:
     """Tests for SqlAggregatesResponseParser - most critical for coverage."""
 
-    def test_response_not_dict(self):
-        """Test when response is not a dict (when expected to have 'data' wrapper)."""
-        parser = SqlAggregatesResponseParser()
-        frames, descriptions = parser.parse(
-            response=[1, 2, 3],  # List instead of dict
+    def test_items_that_are_not_records(self, caplog):
+        """Anything but a record in the list is skipped with a warning."""
+        frames, _ = SqlAggregatesResponseParser().parse(
+            response=[1, {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "avg": 10.5}, None],
             tag_names=["TAG1"],
-            value_column="AVG",
+            value_column="avg",
             max_rows=1000,
         )
-        # Should handle gracefully
-        assert isinstance(frames, list)
-        assert isinstance(descriptions, dict)
+        assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
+        assert warnings(caplog) == ["Skipped 2 non-record item(s) in SQL aggregates response"]
 
     def test_response_missing_data_field(self):
         """Test when response dict has no 'data' field: an error, not an empty result."""
@@ -221,17 +214,29 @@ class TestSqlAggregatesResponseParser:
                 max_rows=1000,
             )
 
-    def test_empty_data_array(self):
-        """Test when data array is empty."""
-        parser = SqlAggregatesResponseParser()
-        frames, descriptions = parser.parse(
-            response={"data": []},
-            tag_names=["TAG1"],
-            value_column="AVG",
-            max_rows=1000,
+    @pytest.mark.parametrize(
+        ("response", "message"),
+        [
+            ([], "Empty SQL aggregates response"),
+            ({"data": []}, "Empty 'data' array in SQL aggregates response"),
+            (
+                {"data": [{"cols": [{"i": 0, "n": "ts"}], "rows": []}]},
+                "No columns or rows in SQL aggregates response",
+            ),
+            (
+                {"data": [{"rows": [{"fld": [{"i": 0, "v": "2025-01-01T00:00:00Z"}]}]}]},
+                "No columns or rows in SQL aggregates response",
+            ),
+        ],
+        ids=["no_records", "no_result_set", "no_rows", "no_columns"],
+    )
+    def test_response_without_data(self, caplog, response, message):
+        """An empty reply is no data, and the warning says what was empty."""
+        result = SqlAggregatesResponseParser().parse_counted(
+            response=response, tag_names=["TAG1"], value_column="avg", max_rows=1000
         )
-        assert frames == []
-        assert descriptions == {}
+        assert result == ([], {}, {})
+        assert warnings(caplog) == [message]
 
     def test_result_set_not_dict(self):
         """Test when first element of data array is not a dict: an error, not an empty result."""
@@ -244,141 +249,61 @@ class TestSqlAggregatesResponseParser:
                 max_rows=1000,
             )
 
-    def test_no_rows_in_result_set(self):
-        """Test when result set has no rows."""
-        parser = SqlAggregatesResponseParser()
-        frames, _descriptions = parser.parse(
-            response={
-                "data": [
-                    {
-                        "cols": [
-                            {"i": 0, "n": "TIME_STAMP"},
-                            {"i": 1, "n": "NAME"},
-                            {"i": 2, "n": "AVG"},
-                        ],
-                        "rows": [],  # No rows
-                    }
-                ]
-            },
+    def test_invalid_column_definitions_are_ignored(self):
+        """Columns without an index or a name are left out, the others are used."""
+        response = _aggregates_response([_row("2025-01-01T00:00:00Z", value=10.5)])
+        response["data"][0]["cols"] += [{"i": 3}, {"n": "avg"}, "avg"]
+        response["data"][0]["rows"][0]["fld"] += [{"i": 3, "v": 99.0}, {"i": 7, "v": 99.0}, 99.0]
+        frames, _ = SqlAggregatesResponseParser().parse(
+            response=response, tag_names=["TAG1"], value_column="avg", max_rows=1000
+        )
+        assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
+
+    @pytest.mark.parametrize(
+        ("bad_row", "message", "count"),
+        [
+            (
+                {"other": "data"},
+                "Skipped 1 row(s) with invalid structure, e.g. {'other': 'data'}",
+                1,
+            ),
+            (
+                {"fld": [{"i": 0, "v": None}, {"i": 1, "v": "TAG1"}, {"i": 2, "v": 9.5}]},
+                "Skipped 1 record(s) without timestamp for TAG1",
+                2,
+            ),
+        ],
+        ids=["no_fields", "null_timestamp"],
+    )
+    def test_bad_row_is_skipped(self, caplog, bad_row, message, count):
+        """The rows around a bad one are used; a record of the tag counts for the row limit."""
+        frames, _, counts = SqlAggregatesResponseParser().parse_counted(
+            response=_aggregates_response([bad_row, _row("2025-01-01T00:00:00Z", value=10.5)]),
             tag_names=["TAG1"],
-            value_column="AVG",
+            value_column="avg",
+            max_rows=1000,
+        )
+        assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
+        assert counts == {"TAG1": count}
+        assert warnings(caplog) == [message]
+
+    def test_missing_value_column(self, caplog):
+        """A reply with another value than the one asked for gives no values."""
+        frames, _, counts = SqlAggregatesResponseParser().parse_counted(
+            response=_aggregates_response([_row("2025-01-01T00:00:00Z", value=10.5)]),
+            tag_names=["TAG1"],
+            value_column="max",
             max_rows=1000,
         )
         assert frames == []
-
-    def test_missing_cols_field(self):
-        """Test when result set has no 'cols' field."""
-        parser = SqlAggregatesResponseParser()
-        frames, _descriptions = parser.parse(
-            response={"data": [{"rows": [{"fld": ["2025-01-01T00:00:00Z", "TAG1", 10.5]}]}]},
-            tag_names=["TAG1"],
-            value_column="AVG",
-            max_rows=1000,
-        )
-        # Without cols, can't map columns properly
-        assert frames == []
-
-    def test_invalid_column_structure(self):
-        """Test when cols array has invalid structure."""
-        parser = SqlAggregatesResponseParser()
-        frames, descriptions = parser.parse(
-            response={
-                "data": [
-                    {
-                        "cols": [
-                            {"i": 0},  # Missing 'n' field
-                            {"n": "NAME"},  # Missing 'i' field
-                            {"i": 2, "n": "AVG"},
-                        ],
-                        "rows": [{"fld": ["2025-01-01T00:00:00Z", "TAG1", 10.5]}],
-                    }
-                ]
-            },
-            tag_names=["TAG1"],
-            value_column="AVG",
-            max_rows=1000,
-        )
-        # Should handle gracefully - may skip invalid columns
-        assert isinstance(frames, list)
-        assert isinstance(descriptions, dict)
-
-    def test_row_missing_fld_field(self):
-        """Test when row record is missing 'fld' field."""
-        parser = SqlAggregatesResponseParser()
-        frames, _descriptions = parser.parse(
-            response={
-                "data": [
-                    {
-                        "cols": [
-                            {"i": 0, "n": "TIME_STAMP"},
-                            {"i": 1, "n": "NAME"},
-                            {"i": 2, "n": "AVG"},
-                        ],
-                        "rows": [
-                            {"other": "data"},  # Missing 'fld'
-                            {"fld": ["2025-01-01T00:00:00Z", "TAG1", 10.5]},  # Valid
-                        ],
-                    }
-                ]
-            },
-            tag_names=["TAG1"],
-            value_column="AVG",
-            max_rows=1000,
-        )
-        # Should process valid row and skip invalid one
-        assert isinstance(frames, list)
-
-    def test_missing_timestamp_in_row(self):
-        """Test when row is missing timestamp field."""
-        parser = SqlAggregatesResponseParser()
-        frames, descriptions = parser.parse(
-            response={
-                "data": [
-                    {
-                        "cols": [
-                            {"i": 0, "n": "TIME_STAMP"},
-                            {"i": 1, "n": "NAME"},
-                            {"i": 2, "n": "AVG"},
-                        ],
-                        "rows": [
-                            {"fld": [None, "TAG1", 10.5]},  # Null timestamp
-                        ],
-                    }
-                ]
-            },
-            tag_names=["TAG1"],
-            value_column="AVG",
-            max_rows=1000,
-        )
-        # Should handle missing timestamp gracefully
-        assert isinstance(frames, list)
-        assert isinstance(descriptions, dict)
-
-    def test_missing_value_column(self):
-        """Test when value column (AVG/MIN/MAX) is missing from response."""
-        parser = SqlAggregatesResponseParser()
-        frames, descriptions = parser.parse(
-            response={
-                "data": [
-                    {
-                        "cols": [
-                            {"i": 0, "n": "TIME_STAMP"},
-                            {"i": 1, "n": "NAME"},
-                            # Missing AVG column
-                        ],
-                        "rows": [
-                            {"fld": ["2025-01-01T00:00:00Z", "TAG1"]},
-                        ],
-                    }
-                ]
-            },
-            tag_names=["TAG1"],
-            value_column="AVG",  # Requesting AVG but not in cols
-            max_rows=1000,
-        )
-        # Should handle missing value column
-        assert isinstance(frames, list)
-        assert isinstance(descriptions, dict)
+        assert counts == {"TAG1": 1}
+        assert warnings(caplog) == [
+            (
+                "Skipped 1 record(s) without value column 'max' for TAG1, "
+                "e.g. fields ['ts', 'name', 'avg']"
+            ),
+            "No valid rows extracted for tag TAG1",
+        ]
 
     @pytest.mark.parametrize("value", [0, 0.0])
     def test_zero_aggregate_value_is_kept(self, value):
@@ -395,42 +320,33 @@ class TestSqlAggregatesResponseParser:
         assert frames[0]["TAG1"].tolist() == [value]
 
     def test_null_aggregate_value_is_skipped(self):
-        """IP.21 returns avg=null for tags that cannot be averaged (e.g. text values)."""
-        parser = SqlAggregatesResponseParser()
-        frames, _ = parser.parse(
-            response=[{"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "avg": None}],
-            tag_names=["TAG1"],
+        """IP.21 returns avg=null for periods and tags without an average (e.g. text values)."""
+        frames, _ = SqlAggregatesResponseParser().parse(
+            response=[
+                {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "avg": None},
+                {"ts": "2025-01-01T01:00:00Z", "name": "TAG1", "avg": 10.5},
+                {"ts": "2025-01-01T00:00:00Z", "name": "TAG2", "avg": None},
+            ],
+            tag_names=["TAG1", "TAG2"],
             value_column="avg",
             max_rows=1000,
         )
+        assert [list(frame.columns) for frame in frames] == [["TAG1"]]
+        assert rows_of(frames[0]) == [("2025-01-01 01:00:00+00:00", [10.5])]
 
-        assert frames == []
-
-    def test_tag_name_field_variations(self):
-        """Test tag name extraction from different field names."""
-        parser = SqlAggregatesResponseParser()
-        # Some responses use 'NAME', others use 'IP_TAG_NAME'
-        frames, _descriptions = parser.parse(
-            response={
-                "data": [
-                    {
-                        "cols": [
-                            {"i": 0, "n": "TIME_STAMP"},
-                            {"i": 1, "n": "IP_TAG_NAME"},  # Alternative field name
-                            {"i": 2, "n": "AVG"},
-                        ],
-                        "rows": [
-                            {"fld": ["2025-01-01T00:00:00Z", "TAG1", 10.5]},
-                        ],
-                    }
-                ]
-            },
-            tag_names=["TAG1"],
-            value_column="AVG",
-            max_rows=1000,
+    def test_alternative_field_names(self):
+        """The fields can also have the names of the table's columns."""
+        record = {
+            "ip_trend_time": "2025-01-01T00:00:00Z",
+            "ip_tag_name": "TAG1",
+            "ip_avg": 10.5,
+            "ip_description": "One",
+        }
+        frames, descriptions = SqlAggregatesResponseParser().parse(
+            response=[record], tag_names=["TAG1"], value_column="avg", max_rows=1000
         )
-        # Should handle IP_TAG_NAME field
-        assert isinstance(frames, list)
+        assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
+        assert descriptions == {"TAG1": "One"}
 
 
 def _aggregates_response(rows):
@@ -468,8 +384,9 @@ class TestAggregatesParserLogging:
 
     def test_no_info_messages(self, caplog):
         """Per-tag parse summaries are DEBUG; the formatter reports totals at INFO."""
-        self._parse([_row("2025-01-01 00:00:00")], caplog, level=logging.INFO)
+        frames, _ = self._parse([_row("2025-01-01 00:00:00")], caplog, level=logging.INFO)
 
+        assert len(frames[0]) == 1
         assert caplog.records == []
 
     def test_rows_without_value_summarized_once(self, caplog):
@@ -510,6 +427,7 @@ class TestAggregatesParserLogging:
         ]
 
     def test_response_body_not_logged_by_parser(self, caplog):
-        self._parse([_row("2025-01-01 00:00:00", value=123.456)], caplog)
+        frames, _ = self._parse([_row("2025-01-01 00:00:00", value=123.456)], caplog)
 
+        assert frames[0]["TAG1"].tolist() == [123.456]
         assert "123.456" not in caplog.text

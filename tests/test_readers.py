@@ -1,6 +1,7 @@
 """Tests for reader exception handling (HTTP errors, JSON parse errors, empty responses)."""
 
 import logging
+import xml.etree.ElementTree as ET
 
 import httpx
 import pytest
@@ -13,44 +14,6 @@ from aspy21.readers.sql_history_reader import SqlHistoryReader
 
 class TestAggregatesReaderExceptions:
     """Tests for AggregatesReader exception handling."""
-
-    def test_interval_auto_calculation(self, mock_api):
-        """Test that period is calculated from time range when interval not provided."""
-        mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "cols": [
-                                {"i": 0, "n": "TIME_STAMP"},
-                                {"i": 1, "n": "NAME"},
-                                {"i": 2, "n": "AVG"},
-                            ],
-                            "rows": [],
-                        }
-                    ]
-                },
-            )
-        )
-
-        client = AspenClient(
-            base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
-            datasource="IP21",
-        )
-
-        # Call without interval - should auto-calculate from time range
-        result = client.read(
-            tags=["TAG1"],
-            start="2025-01-01 00:00:00",
-            end="2025-01-01 01:00:00",
-            # No interval parameter
-            read_type=ReaderType.AVG,
-        )
-
-        # Should succeed with auto-calculated interval
-        assert result is not None
-        client.close()
 
     def test_http_request_exception(self, mock_api):
         """Test handling of HTTP request exception (network error)."""
@@ -468,40 +431,31 @@ class TestReaderEdgeCases:
 
         client.close()
 
-    def test_reader_selection_priority(self, mock_api):
-        """Test that readers are selected in correct priority order."""
-        mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL").mock(
-            return_value=httpx.Response(200, json=[])
-        )
+    @pytest.mark.parametrize(
+        ("read_args", "kind"),
+        [
+            ({}, "aspy21_snapshot"),
+            ({"read_type": ReaderType.SNAPSHOT}, "aspy21_snapshot"),
+            ({"read_type": ReaderType.AVG}, "aspy21_snapshot"),
+            ({"start": "2025-01-01"}, "aspy21_history"),
+            ({"start": "2025-01-01", "read_type": ReaderType.RAW}, "aspy21_history"),
+            ({"start": "2025-01-01", "read_type": ReaderType.INT}, "aspy21_history"),
+            ({"start": "2025-01-01", "read_type": ReaderType.AVG}, "aspy21_aggregates"),
+            ({"start": "2025-01-01", "read_type": ReaderType.MIN}, "aspy21_aggregates"),
+            ({"start": "2025-01-01", "read_type": ReaderType.MAX}, "aspy21_aggregates"),
+            ({"start": "2025-01-01", "read_type": ReaderType.RNG}, "aspy21_aggregates"),
+        ],
+    )
+    def test_kind_of_query_for_each_read(self, mock_api, read_args, kind):
+        """The read type and the time range decide which query is sent."""
+        base_url = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
+        route = mock_api.post(f"{base_url}/SQL").mock(return_value=httpx.Response(200, json=[]))
 
-        client = AspenClient(
-            base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
-            datasource="IP21",
-        )
+        with AspenClient(base_url, datasource="IP21") as client:
+            assert client.read(["TAG1"], **read_args) == []
 
-        # Request SNAPSHOT - should use SnapshotReader
-        client.read(tags=["TAG1"], read_type=ReaderType.SNAPSHOT)
-
-        # Request RAW with time range - should use SqlHistoryReader
-        client.read(
-            tags=["TAG1"],
-            start="2025-01-01",
-            end="2025-01-02",
-            interval=600,
-            read_type=ReaderType.RAW,
-        )
-
-        # Request AVG with time range - should use AggregatesReader
-        client.read(
-            tags=["TAG1"],
-            start="2025-01-01",
-            end="2025-01-02",
-            interval=600,
-            read_type=ReaderType.AVG,
-        )
-
-        # All should succeed without errors
-        client.close()
+        queries = [ET.fromstring(call.request.content.decode()) for call in route.calls]
+        assert [query.get("g") for query in queries] == [kind]
 
 
 class TestReaderLogVolume:

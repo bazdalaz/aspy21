@@ -272,34 +272,6 @@ class TestAspenClientCache:
 
         client.close()
 
-    @respx.mock
-    def test_different_parameters_different_cache(self, mock_api):
-        """Test that different parameters create separate cache entries."""
-        mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL").mock(
-            return_value=httpx.Response(200, json=[])
-        )
-
-        client = AspenClient(
-            base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
-            datasource="IP21",
-            cache=True,
-        )
-
-        # Different tags
-        client.read(["TAG1"], start="2025-01-01", end="2025-01-02")
-        client.read(["TAG2"], start="2025-01-01", end="2025-01-02")
-
-        # Different time ranges
-        client.read(["TAG1"], start="2025-01-03", end="2025-01-04")
-
-        # Different read types
-        client.read(["TAG1"], start="2025-01-01", end="2025-01-02", read_type=ReaderType.RAW)
-
-        # Should have made 4 API calls (no cache hits due to different params)
-        assert len(mock_api.calls) == 4
-
-        client.close()
-
     def test_clear_cache(self):
         """Test clearing cache."""
         client = AspenClient(
@@ -435,6 +407,37 @@ class TestReadCacheKey:
         assert isinstance(as_df, pd.DataFrame)
         assert isinstance(as_json, list)
         assert len(mock_api.calls) == 2
+
+    # Another value for every argument of read()
+    OTHER_VALUES: ClassVar[dict[str, Any]] = {
+        "tags": ["TAG2"],
+        "start": "2025-01-01 00:30:00",
+        "end": "2025-01-01 03:00:00",
+        "interval": 60,
+        "read_type": ReaderType.RAW,
+        "include": IncludeFields.STATUS,
+        "limit": 1,
+        "output": OutputFormat.DATAFRAME,
+    }
+
+    def test_every_argument_is_covered(self):
+        """Guard against new read() arguments being left out of the key."""
+        arguments = set(inspect.signature(AspenClient.read).parameters) - {"self"}
+        assert arguments == set(self.OTHER_VALUES)
+
+    @pytest.mark.usefixtures("definitions_known")
+    @pytest.mark.parametrize("argument", OTHER_VALUES)
+    @respx.mock
+    def test_reads_that_differ_in_one_argument_are_not_shared(self, mock_api, argument):
+        """Each read asks the server once, and then comes from the cache."""
+        _mock_sql(mock_api)
+        first = {"tags": ["TAG1"], "start": START, "end": END}
+        second = {**first, argument: self.OTHER_VALUES[argument]}
+        with _client() as client:
+            for _ in range(2):
+                client.read(**first)
+                client.read(**second)
+                assert len(mock_api.calls) == 2
 
     @pytest.mark.usefixtures("definitions_known")
     @respx.mock

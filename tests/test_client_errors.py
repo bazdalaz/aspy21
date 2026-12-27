@@ -49,30 +49,6 @@ class TestClientCloseBehavior:
 class TestReadParameterValidation:
     """Tests for read() parameter validation and edge cases."""
 
-    def test_auto_detect_end_time_when_missing(self, mock_api):
-        """Test that end time is set to current time when start provided but end is None."""
-        mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL").mock(
-            return_value=httpx.Response(200, json=[])
-        )
-
-        client = AspenClient(
-            base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
-            datasource="IP21",
-        )
-
-        # Call read with start but no end
-        result = client.read(
-            tags=["TAG1"],
-            start="2025-01-01 00:00:00",
-            # end is None - should auto-detect
-            interval=600,
-            read_type=ReaderType.RAW,
-        )
-
-        # Should succeed and auto-set end time to current time
-        assert result is not None
-        client.close()
-
     def test_datasource_required_for_historical_reads(self):
         """Test that ValueError is raised when datasource missing for historical reads."""
         client = AspenClient(
