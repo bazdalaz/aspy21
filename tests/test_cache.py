@@ -292,27 +292,36 @@ class TestAspenCache:
         assert isinstance(result, pd.DataFrame)
         pd.testing.assert_frame_equal(result, df)
 
-    def test_cache_operation_type_ttls(self):
-        """Test that different operations get different TTLs."""
-        config = CacheConfig(
-            ttl_search=100,
-            ttl_historical=200,
-            ttl_snapshot=50,
+    @pytest.mark.parametrize(
+        ("operation", "lifetime"),
+        [
+            ("search", 100),
+            ("metadata", 200),
+            ("read_historical", 300),
+            ("read_snapshot", 400),
+            ("read_aggregates", 500),
+            ("another operation", 3600),
+        ],
+    )
+    def test_lifetime_of_each_operation(self, monkeypatch, operation, lifetime):
+        """An entry is there until just before its lifetime ends, and gone just after it."""
+        now = 1000.0
+        monkeypatch.setattr("aspy21.cache.time.monotonic", lambda: now)
+        cache = AspenCache(
+            CacheConfig(
+                ttl_search=100,
+                ttl_metadata=200,
+                ttl_historical=300,
+                ttl_snapshot=400,
+                ttl_aggregates=500,
+            )
         )
-        cache = AspenCache(config)
+        cache.set(operation, "data", key=1)
 
-        # Set different operation types (without explicit TTL)
-        cache.set("search", "search_data", key=1)
-        cache.set("read_historical", "historical_data", key=2)
-        cache.set("read_snapshot", "snapshot_data", key=3)
-
-        # Check that entries exist
-        assert cache.get("search", key=1) is not None
-        assert cache.get("read_historical", key=2) is not None
-        assert cache.get("read_snapshot", key=3) is not None
-
-        # Wait and verify snapshot expires first (50s), but we'll use shorter times for test
-        # This is more of a design verification - actual TTL testing needs longer waits
+        now = 1000.0 + lifetime - 0.1
+        assert cache.get(operation, key=1) == "data"
+        now = 1000.0 + lifetime + 0.1
+        assert cache.get(operation, key=1) is None
 
 
 class TestCacheCopies:
