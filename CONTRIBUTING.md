@@ -195,7 +195,7 @@ ruff format .
 # Lint and auto-fix
 ruff check --fix .
 
-# Type checking
+# Type checking (src and tests, as in the pre-commit hook and in CI)
 pyright
 
 # Run all checks and tests
