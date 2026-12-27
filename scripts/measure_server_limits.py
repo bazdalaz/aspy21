@@ -55,13 +55,12 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 import httpx
 import pandas as pd
-from dotenv import load_dotenv
+from live_checks import Masker, connection_secrets, load_env, load_settings
 
 import aspy21
 from aspy21 import AspenError, ReaderType, retry
@@ -107,47 +106,6 @@ VALUE_ROWS = 100_000  # rows per request when reading a day of values
 KEY_TAGS = 50
 MAP_LOOKUPS = 10
 DEFINITIONS = ("IP_ANALOGDEF", "IP_DISCRETEDEF", "IP_TEXTDEF")
-# Words in capitals or with an underscore that error texts may show
-SAFE_WORDS = frozenset(
-    [
-        "SQL",
-        "API",
-        "SQLPLUS",
-        "HTTP",
-        "SELECT",
-        "FROM",
-        "WHERE",
-        "AND",
-        "OR",
-        "IN",
-        "NOT",
-        "AS",
-        "UNION",
-        "ALL",
-        "BETWEEN",
-        "CAST",
-        "INTEGER",
-        "NAME",
-        "TS",
-        "VALUE",
-        "STATUS",
-        "AVG",
-        "PERIOD",
-        "REQUEST",
-        "HISTORY",
-        "AGGREGATES",
-        "ALL_RECORDS",
-        "DEFINITION",
-        "NULL",
-        "ID",
-        "IP_INPUT_VALUE",
-        "IP_INPUT_QUALITY",
-        "IP_DESCRIPTION",
-        "IP_ANALOGDEF",
-        "IP_DISCRETEDEF",
-        "IP_TEXTDEF",
-    ]
-)
 # Search for tags that make a RAW read fail: requests in all, two of them for the last check
 SEARCH_REQUESTS = 25
 SEARCH_CHECKS = 2
@@ -361,81 +319,6 @@ def definition_class(label: str) -> str:
     """Return analog, discrete, text or other for a definition or map type name."""
     found = [kind for kind in ("analog", "discrete", "text") if kind.upper() in label.upper()]
     return found[0] if len(found) == 1 else "other"
-
-
-class Masker:
-    """Replaces tag names by T1, T2, ... and hides the server, datasource and user."""
-
-    def __init__(self, secrets: Iterable[str | None] = ()) -> None:
-        self.secrets = {secret for secret in secrets if secret}
-        self.numbers: dict[str, int] = {}
-        # Spellings that ignoring case does not match with the tag key: "Maße" is "MASSE"
-        self.spellings: dict[str, str] = {}
-        for secret in self.secrets:
-            self._add_spellings(secret)
-        self._pattern: re.Pattern[str] | None = None
-
-    def add(self, names: Iterable[str]) -> None:
-        for name in names:
-            self.numbers.setdefault(tag_key(name), len(self.numbers) + 1)
-            self._add_spellings(name)
-        self._pattern = None
-
-    def _add_spellings(self, name: str) -> None:
-        if not name.isascii():
-            self.spellings |= {name: tag_key(name), name.lower(): tag_key(name)}
-
-    def tag(self, name: str) -> str:
-        self.add([name])
-        return f"T{self.numbers[tag_key(name)]}"
-
-    def text(self, text: str, limit: int = 120) -> str:
-        """Return text with every known name replaced, and other quoted text left out."""
-        replace = {tag_key(secret): "***" for secret in self.secrets}
-        for key, number in self.numbers.items():
-            replace.setdefault(key, f"T{number}")
-        for spelling, key in self.spellings.items():
-            replace.setdefault(spelling, replace[key])
-        for key in list(replace):
-            replace.setdefault(key.replace("'", "''"), replace[key])  # as quoted in SQL
-        if replace:
-            if self._pattern is None:
-                self._pattern = re.compile(
-                    "|".join(self._regex(key) for key in sorted(replace, key=len, reverse=True)),
-                    re.IGNORECASE,
-                )
-            text = self._pattern.sub(lambda m: replace.get(tag_key(m[0]), "***"), text)
-        # A name the server cut short matches nothing above, but it is quoted in the query
-        text = re.sub(
-            r"(?<!\w)(['\"])(.*?)(\1|$)",
-            lambda m: m[0] if re.fullmatch(r"\s*(T\d+|\*\*\*)\s*", m[2]) else "'...'",
-            text,
-            flags=re.DOTALL,
-        )
-        text = " ".join(text.split())
-        return text if len(text) <= limit else text[:limit] + "..."
-
-    def error(self, text: str) -> str:
-        """Return an error text of the server with unknown names left out as well.
-
-        Hides text in parentheses ("Failed to connect to server ( HOST )") and words that
-        look like names: with a digit or an inner . _ - / in them, or in capitals.
-        """
-
-        def hide(match: re.Match[str]) -> str:
-            word = match[0].rstrip(".")
-            if word.upper() in SAFE_WORDS or re.fullmatch(r"T?\d+", word):
-                return match[0]
-            return "..." if re.search(r"\d|\w[._\-/\\@$#%&+]+\w|^[A-Z]{2,}$", word) else match[0]
-
-        text = re.sub(r"\([^()]*(\)|$)", "(...)", self.text(text, limit=1000))
-        text = re.sub(r"[^\s,;:='\"()*]+", hide, text)
-        return text if len(text) <= 120 else text[:120] + "..."
-
-    @staticmethod
-    def _regex(key: str) -> str:
-        # Short names ("A", "12") only as whole words, or they would match everywhere
-        return re.escape(key) if len(key) > 3 else rf"(?<!\w){re.escape(key)}(?!\w)"
 
 
 # --- Requests ---------------------------------------------------------------------------
@@ -1875,54 +1758,42 @@ def parse_args(argv: Sequence[str] | None = None) -> tuple[Options, bool]:
     return options, args.dry_run
 
 
-def connection_secrets(base_url: str, datasource: str, *others: str | None) -> set[str]:
-    """Return every text that must not be printed: addresses, names and credentials."""
-    url = urlsplit(base_url)
-    secrets = {base_url, datasource, url.netloc, *others}
-    secrets |= {unquote(part) for part in (url.username, url.password) if part}
-    if url.hostname:
-        secrets |= {url.hostname, url.hostname.split(".")[0]}
-    for value in list(filter(None, others)):
-        secrets |= set(re.split(r"[\\/@]", value))  # DOMAIN\user, user@domain
-    return {secret for secret in secrets if secret}
-
-
 def main() -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         # A character that a redirected output cannot hold must not end the run
         sys.stdout.reconfigure(errors="replace")
     options, dry_run = parse_args()
-    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+    load_env()
     names = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
     test_tags = sendable(names)[: options.max_tags]
     if dry_run:
         print_plan(options, len(test_tags))
         return 0
 
-    base_url = os.getenv("ASPEN_BASE_URL", "").rstrip("/")
-    datasource = os.getenv("ASPEN_DATASOURCE", "")
-    if not base_url or not datasource or not test_tags:
-        say("ERROR: set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS in .env")
+    settings = load_settings()
+    if isinstance(settings, str):
+        say(f"ERROR: {settings}")
         return 1
-    username, password = os.getenv("ASPEN_USERNAME"), os.getenv("ASPEN_PASSWORD")
+    if not test_tags:
+        say("ERROR: no name in ASPEN_TEST_TAGS can be sent")
+        return 1
     pattern_parts = [part for part in options.pattern.split("*") if len(part) > 2]
-    secrets = connection_secrets(base_url, datasource, username, password)
-    masker = Masker([*secrets, *pattern_parts])
+    masker = Masker([*connection_secrets(settings), *pattern_parts])
     masker.add(test_tags)
     http = httpx.Client(
-        auth=(username, password) if username and password else None,
-        verify=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
+        auth=settings.auth,
+        verify=settings.verify_ssl,
         timeout=HTTP_TIMEOUT,
     )
     say(
         f"aspy21 {aspy21.__version__}, {len(test_tags)} test tags, budget {options.budget:g} s, "
         f"stop after {options.stop_after:g} s"
     )
-    now = server_now(os.getenv("ASPEN_SERVER_TIMEZONE") or None)
+    now = server_now(settings.server_timezone)
     ctx = Context(
         options=options,
-        runner=Runner(http, base_url, masker, options),
-        requests=Requests(datasource, options.max_rows),
+        runner=Runner(http, settings.base_url.rstrip("/"), masker, options),
+        requests=Requests(settings.datasource, options.max_rows),
         masker=masker,
         test_tags=test_tags,
         now=now.to_pydatetime().replace(microsecond=0),

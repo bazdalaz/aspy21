@@ -20,9 +20,9 @@ import os
 import sys
 import urllib.parse
 
-from live_checks import Report, load_settings
+from live_checks import Report, describe_error, load_settings
 
-from aspy21 import AspenClient, IncludeFields, configure_logging, query_builder
+from aspy21 import AspenClient, IncludeFields, query_builder
 from aspy21.retry import send
 
 
@@ -87,14 +87,14 @@ def main() -> int:
     if isinstance(settings, str):
         print(f"ERROR: {settings}")
         return 1
-    configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
-    r, datasource = Report(), settings.datasource
+    r, datasource = Report(settings), settings.datasource
+    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
     tag = next((t for t in settings.tags if "_" in t), settings.tags[0])
 
-    r.emit(f"Server: {settings.base_url} ({datasource})")
+    r.emit(f"Server host: {settings.host}")
     r.emit(f"Tag: {tag}")
 
-    with settings.client() as client:
+    with r.run(), settings.client() as client:
         upper = tag.upper()
 
         r.emit("\n=== 1a. Browse server behaviour (raw patterns, no client filter)")
@@ -111,7 +111,6 @@ def main() -> int:
             r.info(
                 f"{label} ({pattern!r}): {len(found)} results, "
                 f"tag {'found' if upper in found else 'NOT found'}"
-                + (f", e.g. {found[:3]}" if found else "")
             )
 
         # SQLplus wildcards are % (any run) and _ (one character): does Browse take them?
@@ -127,7 +126,7 @@ def main() -> int:
                 underscore_hits.append(hit)
             r.info(
                 f"_ for one character ({pattern!r}): {len(found)} results, "
-                f"tag {'found' if hit else 'NOT found'}" + (f", e.g. {found[:3]}" if found else "")
+                f"tag {'found' if hit else 'NOT found'}"
             )
         for label, pattern in (
             ("% at the end", f"{tag[:-2]}%"),
@@ -137,7 +136,6 @@ def main() -> int:
             r.info(
                 f"{label} ({pattern!r}): {len(found)} results, "
                 f"tag {'found' if upper in found else 'NOT found'}"
-                + (f", e.g. {found[:3]}" if found else "")
             )
         if not underscore_hits:
             r.info("_ as a Browse wildcard: undetermined (the replaced characters are _)")
@@ -150,13 +148,12 @@ def main() -> int:
 
         entries = raw_browse_entries(client, datasource, tag)
         entry = next((e for e in entries if str(e.get("t", "")).upper() == upper), None)
-        r.info(f"raw Browse entry for {tag}: {entry!r}")
-        r.info(f"Browse 'n' field: {entry.get('n') if entry else None!r}")
+        r.info(f"fields of the Browse entry for {tag}: {sorted(entry) if entry else 'no entry'}")
         try:
             description = sql_description(client, datasource, tag)
         except Exception as e:
             description = None
-            r.check("SQL returns the tag", False, f"{type(e).__name__}: {e}")
+            r.check("SQL returns the tag", False, describe_error(e))
         else:
             r.check("SQL returns the tag", description is not None)
             r.info(f"ip_description via SQL: {description!r}")
@@ -234,7 +231,7 @@ def main() -> int:
             try:
                 text = raw_sql(client, datasource, sql)
             except Exception as e:
-                r.check("LIKE ... ESCAPE finds the tag", False, f"{type(e).__name__}: {e}")
+                r.check("LIKE ... ESCAPE finds the tag", False, describe_error(e))
             else:
                 records = json.loads(text) if text.startswith("[") else []
                 supported = any(str(r.get("name", "")).upper() == upper for r in records)

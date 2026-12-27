@@ -1,5 +1,6 @@
 """The live check scripts against a mock server: exit codes, settings and what they print."""
 
+import base64
 import logging
 import os
 import re
@@ -56,17 +57,27 @@ class Server:
     def __init__(self) -> None:
         self.empty = False
         self.sql_status = 200
+        self.reply = None  # answers every request when set
+        self.others: list[str] = []  # tags that are not in ASPEN_TEST_TAGS
         self.requests: list[httpx.Request] = []
+
+    @property
+    def tags(self) -> list[str]:
+        return ["TAG_A", "TAG_B", *self.others]
 
     def browse(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if self.reply:
+            return self.reply()
         pattern = re.escape(request.url.params["tag"]).replace(r"\*", ".*").replace(r"\?", ".")
-        tags = [t for t in ("TAG_A", "TAG_B") if re.fullmatch(pattern, t, re.IGNORECASE)]
+        tags = [t for t in self.tags if re.fullmatch(pattern, t, re.IGNORECASE)]
         found = [] if self.empty else [{"t": tag} for tag in tags]
         return httpx.Response(200, json={"data": {"tags": found}})
 
     def sql(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if self.reply:
+            return self.reply()
         if self.sql_status != 200:
             return httpx.Response(self.sql_status)
         query = request.content.decode()
@@ -75,14 +86,14 @@ class Server:
             return httpx.Response(200, json=[])
         if "= 'O'Brien'" in query:
             return httpx.Response(200, json={"data": [{"r": "E", "er": 1, "es": "Bad query"}]})
-        named = [t for t in ("TAG_A", "TAG_B") if f"'{t.lower()}'" in lower]
+        named = [t for t in self.tags if f"'{t.lower()}'" in lower]
         if literal := re.search(r"Select name, '(.*)' q from", query):
             return self.rows({"name": named[0], "q": literal[1].replace("''", "'")})
         if "' or name like" in query and "'' or name like" not in query:
             return self.rows({"name": "OTHER_1"}, {"name": "OTHER_2"})
         if 'response="Original"' in query:  # descriptions by name, or a description search
             words = re.findall(r"ip_description like '%?(.*?)%?'", query)
-            found = named if named else ["TAG_A", "TAG_B"]
+            found = named or self.tags
             return self.original(found if not words or words[0].lower() == "tank" else [])
         if "from history" in lower:
             minutes = range(0, 60, 10)
@@ -167,11 +178,11 @@ def test_search_patterns_fail_when_nothing_came_back(server, capsys):
 def run_smoke(monkeypatch, error=None):
     """Run the smoke test with its checks replaced by one that passes and one with `error`."""
 
-    def checks(ctx, client):
+    def checks(r, ctx, client):
         return 2, 1 if error else 0
 
     monkeypatch.setattr(smoke_test, "run_checks", checks)
-    monkeypatch.setattr(smoke_test, "timezone_diagnostics", lambda ctx, client: None)
+    monkeypatch.setattr(smoke_test, "timezone_diagnostics", lambda r, ctx, client: None)
     return smoke_test.main()
 
 
@@ -308,3 +319,149 @@ def test_child_environment(monkeypatch):
     monkeypatch.setenv(live_checks.SETTINGS_COMPLETE, "1")
     live_checks.load_env()
     assert len(loaded) == 1
+
+
+# --- What is printed
+
+
+def run_all_scripts(tmp_path, monkeypatch) -> None:
+    """Every script that uses the server, except the children of the release check."""
+    # Without the handlers of pytest, the library prints its messages as in a real run
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    monkeypatch.setenv("ASPEN_LOG_LEVEL", "DEBUG")
+    env_file = tmp_path / "private_folder.env"
+    env_file.write_text("")
+    check_release.main(["--env-file", str(env_file), "--days", "0.1", "--many-tags", "3"])
+    smoke_test.main()
+    check_read_speed.main([])
+    check_row_limits.main(["--limit", "2"])
+    check_search_patterns.main()
+    check_aggregates.main(["--round-tags", "3", "--batch-tags", "3"])
+
+
+@pytest.fixture
+def secret_settings(monkeypatch):
+    """Two logins with special characters, one of them in the URL; returns what must not show."""
+    login = r"DOM%5csvc_url:p%40ss!w%C3%B6rd"
+    monkeypatch.setenv("ASPEN_BASE_URL", BASE_URL.replace("//", f"//{login}@"))
+    monkeypatch.setenv("ASPEN_USERNAME", "svc_user@corp.example")
+    monkeypatch.setenv("ASPEN_PASSWORD", "it's \\ secret")
+    monkeypatch.setattr(smoke_test, "retry_unreachable", lambda ctx: "not tried")
+    return ("svc_url", "svc_user", "corp.example", "ss!w", "secret", "FAKEDS", "AtProcessData")
+
+
+@pytest.mark.parametrize("reply", ["data", "error", "page", "refused"])
+def test_no_secret_is_printed(server, secret_settings, monkeypatch, tmp_path, capfd, reply):
+    monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
+    page = "<html>Welcome Jane at PLANTHOST, svc_user</html>"
+    message = {"es": "Failed to connect to Planthost for svc_user"}
+    server.reply = {
+        "data": None,
+        "error": lambda: httpx.Response(200, json={"data": [{"r": "E", "er": 1, **message}]}),
+        "page": lambda: httpx.Response(200, text=page),
+        "refused": lambda: httpx.Response(403, text=page),
+    }[reply]
+    run_all_scripts(tmp_path, monkeypatch)
+    out = "".join(capfd.readouterr())
+    assert "aspen.local" in out
+    assert "aspy21.client - INFO - Initialized AspenClient for <url>" in out
+    for hidden in (*secret_settings, "Jane", "PLANTHOST", str(tmp_path), str(Path.home())):
+        assert hidden.lower() not in out.lower(), hidden
+
+
+def test_tags_found_by_a_search_are_not_named(server, monkeypatch, tmp_path, capfd):
+    server.others = ["TAG_FOREIGN1", "TAG_FOREIGN2"]
+    monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
+    monkeypatch.setattr(smoke_test, "retry_unreachable", lambda ctx: "not tried")
+    run_all_scripts(tmp_path, monkeypatch)
+    out = "".join(capfd.readouterr())
+    assert "TAG_A" in out
+    assert "found tag 1" in out
+    assert "FOREIGN" not in out
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "p@ss!wörd'\\",
+        "p%40ss!w%c3%b6rd'%5c",
+        "p%40ss%21w%C3%B6rd%27%5C",
+        r"p@ss!w\u00f6rd'\\",
+        ascii("p@ss!wörd'\\"),
+        "p@ss!wörd''\\",
+        "p@ss!wörd&#x27;\\",
+        repr(("svc", "p@ss!wörd'\\")),
+        base64.b64encode("svc:p@ss!wörd'\\".encode()).decode(),
+    ],
+)
+def test_every_spelling_of_the_password_is_hidden(monkeypatch, spelling):
+    monkeypatch.setenv("ASPEN_USERNAME", "svc")
+    monkeypatch.setenv("ASPEN_PASSWORD", "p@ss!wörd'\\")
+    report = live_checks.Report(live_checks.load_settings())
+    text = report.redact(f"before {spelling} after")
+    assert "***" in text
+    assert "ss" not in text and "rd" not in text and spelling not in text
+
+
+def test_connection_secrets(monkeypatch):
+    monkeypatch.setenv("ASPEN_BASE_URL", "http://u:p%40w@srv.example.com:80/x")
+    monkeypatch.setenv("ASPEN_USERNAME", "DOM\\user")
+    secrets = live_checks.connection_secrets(live_checks.load_settings())
+    assert {"srv.example.com", "srv", "FAKEDS", "user", "DOM", "u", "p@w"} <= secrets
+    assert "" not in secrets
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "svc:pw1234@aspen.local/x",
+        "https://svc:pw/1234@aspen.local/x",
+        "https://svc:12/pw34@aspen.local/x",
+        "https://svc:pw#1234@aspen.local/x",
+        "https://[pw1234",
+    ],
+)
+def test_an_unusable_url_is_refused_without_repeating_it(monkeypatch, url, capsys):
+    monkeypatch.setenv("ASPEN_BASE_URL", url)
+    assert check_row_limits.main([]) == 1
+    out = capsys.readouterr().out
+    assert "ASPEN_BASE_URL is not a usable URL" in out
+    assert "1234" not in out and "pw" not in out
+
+
+def test_an_unexpected_error_ends_a_script_without_a_traceback(server, monkeypatch, capfd):
+    def broken(*args, **kwargs):
+        raise RuntimeError("for s3cret-pw")
+
+    monkeypatch.setattr(check_row_limits, "counts", broken)
+    assert check_row_limits.main([]) == 1
+    out, err = capfd.readouterr()
+    assert "[FAIL] the script ran to its end: RuntimeError: for *** at check_row_limits.py:" in out
+    assert "Traceback" not in out + err
+
+
+def test_paths_are_short():
+    assert live_checks.short_path(live_checks.ROOT / "src" / "a.py") == "src/a.py"
+    installed = Path("/home/jane/venv/lib/site-packages/aspy21/__init__.py")
+    assert live_checks.short_path(installed) == ".../site-packages/aspy21/__init__.py"
+    line = f'File "{Path.home() / "x" / "y.py"}", line 1, in {live_checks.ROOT / "z.py"}'
+    shown = live_checks.Report().redact(line)
+    assert str(Path.home()) not in shown
+    assert "<project>" in shown
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ('[{"name": "FIC1", "value": 1.5}, {}]', "[{name: str, value: float}, ... 2 items]"),
+        ("<html>Welcome Jane</html>", "not JSON, 25 characters"),
+        ("", "empty"),
+    ],
+)
+def test_outline_shows_no_content(text, shown):
+    assert live_checks.outline(text) == shown
+
+
+def test_output_is_ascii(capsys):
+    live_checks.Report().info("level", "80 °C")
+    assert capsys.readouterr().out == "  [INFO] level: 80 \\xb0C\n"

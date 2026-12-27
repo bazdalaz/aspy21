@@ -38,9 +38,9 @@ from typing import Self
 
 import httpx
 import pandas as pd
-from live_checks import Report, load_settings
+from live_checks import Report, describe_error, load_settings, outline
 
-from aspy21 import AspenClient, OutputFormat, ReaderType, configure_logging
+from aspy21 import AspenClient, OutputFormat, ReaderType
 from aspy21.query_builder import (
     SqlAggregatesQueryBuilder,
     SqlHistoryQueryBuilder,
@@ -316,13 +316,14 @@ def timed(fn) -> tuple[float, object, str]:
         result = fn()
         error = ""
     except Exception as e:
-        result, error = None, f"{type(e).__name__}: {e}"[:200]
+        result, error = None, describe_error(e)
     return time.perf_counter() - started, result, error
 
 
 def measure_batches(client, n_tags, chunk, hours) -> None:
     r.emit(f"\n=== 4. Batching: {n_tags} tags in one query vs chunks of {chunk}")
     tags = client.search("*", limit=n_tags)
+    r.hide_tags(tags)
     r.emit(f"  [INFO] {len(tags)} tags from search('*')")
     if not tags:
         return
@@ -358,18 +359,22 @@ NO_SUCH_TAG = "ASPY21_NO_SUCH_TAG_7F3C"
 
 
 def raw_shape(client: AspenClient, xml: str) -> str:
-    """Describe a raw SQL response: status, content-length and the start of the body."""
-    response = post_raw(client, xml)
+    """Describe a raw SQL response: status, content-length and structure of the body."""
+    try:
+        response = post_raw(client, xml)
+    except Exception as e:
+        return describe_error(e)
     length = response.headers.get("content-length", "?")
-    return f"HTTP {response.status_code}, content-length {length}, body {response.text[:300]!r}"
+    return f"HTTP {response.status_code}, content-length {length}, body {outline(response.text)}"
 
 
-def client_result(fn, as_repr: bool = True) -> str:
+def client_result(fn) -> str:
+    """What a read or search returned, without names and values, or its error."""
     try:
         result = fn()
-        return (repr(result) if as_repr else str(result))[:400]
+        return f"{len(result)} result(s)"
     except Exception as e:
-        return f"{type(e).__name__}: {e}"[:200]
+        return describe_error(e)
 
 
 def probe_no_data_shapes(client: AspenClient, no_data_tag: str) -> None:
@@ -418,8 +423,7 @@ def probe_no_data_shapes(client: AspenClient, no_data_tag: str) -> None:
     }
     for name, (xml, read) in probes.items():
         r.emit(f"  [INFO] {name}")
-        raw = client_result(lambda xml=xml: raw_shape(client, xml), as_repr=False)
-        r.emit(f"         raw:    {raw}")
+        r.emit(f"         raw:    {raw_shape(client, xml)}")
         r.emit(f"         client: {client_result(read)}")
 
 
@@ -457,7 +461,7 @@ def tags_with_values(client: AspenClient, tags: list[str], wanted: int, end) -> 
         try:
             df = client.read([tag], start=start, end=end.isoformat(), output=OutputFormat.DATAFRAME)
         except Exception as e:
-            r.emit(f"  [INFO] read of {tag} failed, tag dropped: {type(e).__name__}: {e}")
+            r.emit(f"  [INFO] read of {tag} failed, tag dropped: {describe_error(e)}")
             continue
         if tag in df.columns and df[tag].notna().any():
             found.append(tag)
@@ -476,6 +480,7 @@ def check_re_read_rounds(client: AspenClient, test_tag: str, n_tags: int, hours:
         for t in client.search(pattern, limit=max(50, n_tags * 5))
         if not t.startswith("#") and " " not in t
     ]
+    r.hide_tags(candidates)
     tags = tags_with_values(client, candidates[: min(n_tags * 3, 60)], n_tags, end)
     r.emit(f"  [INFO] {len(tags)} tags with values in the range, from search({pattern!r})")
     if len(tags) < 2:
@@ -536,14 +541,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(settings, str):
         print(f"ERROR: {settings}")
         return 1
-    configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
+    global r
+    r = Report(settings)
+    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
     tags, tz = settings.tags, settings.server_timezone
 
-    with settings.client() as client:
+    with r.run(), settings.client() as client:
         end = server_now(tz).replace(microsecond=0)
         start = end - pd.Timedelta(hours=args.hours)
         span = (start.isoformat(), end.isoformat())
-        r.emit(f"Server: {settings.base_url} ({settings.datasource}), time zone {tz}")
+        r.emit(f"Server host: {settings.host}, time zone {tz}")
         r.emit(f"Range: {start} to {end}")
 
         reference = avg(client, tags, *span, interval=60)

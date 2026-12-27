@@ -4,6 +4,7 @@ import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values, load_dotenv
@@ -52,8 +53,7 @@ assert base_url is not None
 assert username is not None
 assert password is not None
 
-print(f"Base URL: {base_url}")
-print(f"Username: {username}")
+print(f"Server: {urlsplit(base_url).hostname}")
 print(f"Datasource: {datasource}\n")
 
 # Basic Auth - works on all platforms

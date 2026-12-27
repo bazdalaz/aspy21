@@ -119,7 +119,7 @@ def test_missing_settings(check_release, monkeypatch, tmp_path, capsys):
 
 
 def test_redact(check_release):
-    report = check_release.Report(["pw1234", "user:pw1234"])
+    report = check_release.Report(secrets=["pw1234", "user:pw1234"])
     assert report.redact("auth user:pw1234 and pw1234") == "auth *** and ***"
 
 
@@ -242,7 +242,8 @@ def test_many_tags_one_failing_tag_only_drops_itself(check_release, env, mock_se
     browse = BrowseHandler(["tag_bad", "tag_c", "tag_d"])
     sql = raw_for(["tag_c", "tag_d"], failing=["tag_bad"])
     out = many_tags_out(check_release, env, mock_server, capsys, browse, sql)
-    assert "read of tag_bad failed, tag dropped" in out
+    assert "read of found tag 1 failed, tag dropped" in out
+    assert "tag_bad" not in out
     assert "2 with values in the range" in out
 
 
@@ -286,7 +287,7 @@ def test_run_existing_leaves_out_the_website_check(check_release, monkeypatch):
 
     monkeypatch.setattr(check_release.subprocess, "run", fake_run)
 
-    check_release.run_existing(check_release.Report([]))
+    check_release.run_existing(check_release.Report())
 
     others = {p.name for p in SCRIPT.parent.glob("check_*.py")}
     others -= {"check_release.py", "check_site.py"}

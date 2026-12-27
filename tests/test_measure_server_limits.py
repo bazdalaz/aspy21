@@ -213,17 +213,19 @@ def test_masker_keeps_numbers_when_names_are_added():
         ("Invalid name FIC101.P in query", "Invalid name ... in query"),
         ("Unknown host PLANTHOST", "Unknown host ..."),
         ("SQL API error: Column k of IP_TEXTDEF, line 12.", None),
-        ("Too many SELECT statements at T3.", None),
+        ("Too many SELECT statements at T3.", "Too many SELECT statements at ..."),
+        ("Unknown host Planthost, port 4711", "Unknown host ..., port ..."),
+        (r"near 'O\'NEIL level' and 'O''NEIL level'", "near '...' and '...'"),
     ],
 )
 def test_error_hides_unknown_names(text, shown):
     assert m.Masker().error(text) == (shown or text)
 
 
-def test_connection_secrets():
-    secrets = m.connection_secrets("http://u:p%40w@srv.example.com:80/x", "ds", "DOM\\user", None)
-    assert {"srv.example.com", "srv", "ds", "user", "DOM", "u", "p@w"} <= secrets
-    assert "" not in secrets
+def test_masker_tells_its_labels_from_a_tag_with_such_a_name():
+    masker = m.Masker()
+    masker.add(["foo.pv"])
+    assert masker.error("no foo.pv, no T2") == "no T1, no ..."
 
 
 def test_failures_print_no_server_text():
@@ -445,7 +447,7 @@ def test_interrupt_keeps_the_results(capsys, monkeypatch):
 
 def test_dry_run_sends_nothing(capsys, monkeypatch):
     monkeypatch.setattr(sys, "argv", [SCRIPT.name, "--dry-run", "--pattern", "PUMP_12*"])
-    monkeypatch.setattr(m, "load_dotenv", lambda path: None)
+    monkeypatch.setattr(m, "load_env", lambda: None)
     monkeypatch.setattr(httpx, "Client", None)
     monkeypatch.setenv("ASPEN_TEST_TAGS", "a.pv, b.pv")
     assert m.main() == 0
@@ -941,7 +943,7 @@ def test_output_replaces_characters_it_cannot_encode(monkeypatch):
     raw = io.BytesIO()
     monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
     monkeypatch.setattr(sys, "argv", [SCRIPT.name, "--dry-run"])
-    monkeypatch.setattr(m, "load_dotenv", lambda path: None)
+    monkeypatch.setattr(m, "load_env", lambda: None)
     assert m.main() == 0
     m.say("a \u2265 b")
     assert raw.getvalue().rstrip().endswith(b"a ? b")

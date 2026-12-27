@@ -25,14 +25,13 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from live_checks import Settings, load_settings
+from live_checks import Report, Settings, describe_error, load_settings, outline, short_path
 
 import aspy21
 from aspy21 import (
     AspenClient,
     AspenSqlError,
     ReaderType,
-    configure_logging,
     query_builder,
     utils,
 )
@@ -87,8 +86,8 @@ def round_trip(client: AspenClient, tag: str, value: str) -> str:
     text = raw_sql(client, sql)
     records = json.loads(text) if text.startswith("[") else []
     if not records or records[0].get("q") != value:
-        raise AssertionError(f"{literal} did not come back as {value!r}. Raw response: {text}")
-    return text
+        raise AssertionError(f"{literal} did not come back as {value!r}. Reply: {outline(text)}")
+    return f"{literal} came back as {value!r}"
 
 
 # Read-only injection payload: if it escaped the literal, it would match every record
@@ -100,8 +99,8 @@ def injection_control(client: AspenClient) -> str:
     sql = f"Select name from all_records where name->ip_description like '%{INJECTION}%'"
     text = raw_sql(client, sql)
     if '"name"' not in text:
-        raise AssertionError(f"Unescaped payload returned no rows, control is invalid: {text}")
-    return text
+        raise AssertionError(f"No rows, the control is invalid. Reply: {outline(text)}")
+    return "rows returned"
 
 
 def sql_error_detected(client: AspenClient, mode: str) -> str:
@@ -110,16 +109,16 @@ def sql_error_detected(client: AspenClient, mode: str) -> str:
     try:
         raise_for_sql_error(json.loads(text))
     except AspenSqlError as e:
-        return f"{e} | raw: {text[:300]}"
-    raise AssertionError(f"Error response not recognized. Raw response: {text[:500]}")
+        return f"{describe_error(e)} | reply: {outline(text)}"
+    raise AssertionError(f"Error response not recognized. Reply: {outline(text)}")
 
 
-def timezone_diagnostics(ctx: Smoke, client: AspenClient) -> None:
+def timezone_diagnostics(r: Report, ctx: Smoke, client: AspenClient) -> None:
     """Print raw server timestamps next to this machine's clock (read-only, never fails)."""
     now = datetime.now().astimezone()
-    print("Timezone diagnostics")
-    print(f"  local now: {now.isoformat()} ({now.tzname()})")
-    print(f"  utc now:   {now.astimezone(UTC).isoformat()}")
+    r.emit("Timezone diagnostics")
+    r.emit(f"  local now: {now.isoformat()} ({now.tzname()})")
+    r.emit(f"  utc now:   {now.astimezone(UTC).isoformat()}")
     w_start = query_builder.sql_timestamp(str(ctx.start))
     w_end = query_builder.sql_timestamp(str(ctx.start + timedelta(minutes=10)))
     window = f"ts between '{w_start}' and '{w_end}'"
@@ -131,13 +130,15 @@ def timezone_diagnostics(ctx: Smoke, client: AspenClient) -> None:
         f"from all_records where name={name}",
         "db time": f"Select name, getdbtime t from all_records where name={name}",
     }
-    print(f"  requested window: {w_start} to {w_end} (sent as local time)")
+    r.emit(f"  requested window: {w_start} to {w_end} (sent as local time)")
     for label, sql in queries.items():
         try:
-            print(f"  {label}: {raw_sql(client, sql)[:400]}")
+            text = raw_sql(client, sql)
+            # Rows of the test tag as the server sent them; anything else can be any page
+            r.emit(f"  {label}: {text[:400] if text.startswith('[{') else outline(text)}")
         except Exception as e:
-            print(f"  {label}: {type(e).__name__}: {e}")
-    print()
+            r.emit(f"  {label}: {describe_error(e)}")
+    r.emit()
 
 
 class FlakyTransport(httpx.BaseTransport):
@@ -279,7 +280,7 @@ def accepted(result: list) -> str:
     return f"{len(result)} result(s)"
 
 
-def run_checks(ctx: Smoke, c: AspenClient) -> tuple[int, int]:
+def run_checks(r: Report, ctx: Smoke, c: AspenClient) -> tuple[int, int]:
     """Run every check; return how many there are and how many failed."""
     tag, agg_tag, span = ctx.tag, ctx.agg_tag, ctx.span
     avg = {**span, "read_type": ReaderType.AVG}
@@ -325,10 +326,10 @@ def run_checks(ctx: Smoke, c: AspenClient) -> tuple[int, int]:
     failed = 0
     for name, fn in checks.items():
         try:
-            print(f"OK    {name}: {fn()}")
+            r.emit(f"OK    {name}: {fn()}")
         except Exception as e:
             failed += 1
-            print(f"FAIL  {name}: {type(e).__name__}: {e}")
+            r.emit(f"FAIL  {name}: {describe_error(e)}")
     return len(checks), failed
 
 
@@ -340,7 +341,8 @@ def main() -> int:
     if settings.auth is None:
         print("ERROR: this script needs ASPEN_USERNAME and ASPEN_PASSWORD")
         return 1
-    configure_logging()  # level from ASPEN_LOG_LEVEL
+    r = Report(settings)
+    r.start_logging()  # level from ASPEN_LOG_LEVEL
     try:
         utils.check_timezone(settings.server_timezone)
     except ValueError as e:
@@ -348,18 +350,17 @@ def main() -> int:
         return 1
 
     ctx = Smoke(settings)
-    print(f"aspy21 {aspy21.__version__} from {aspy21.__file__}")
-    print(f"Base URL: {settings.base_url}")
-    print(f"Datasource: {settings.datasource}")
-    print(f"Tag: {ctx.tag}")
-    print(f"Aggregate tag (last in ASPEN_TEST_TAGS, use a numeric tag): {ctx.agg_tag}")
+    r.emit(f"aspy21 {aspy21.__version__} from {short_path(aspy21.__file__)}")
+    r.emit(f"Server host: {settings.host}")
+    r.emit(f"Tag: {ctx.tag}")
+    r.emit(f"Aggregate tag (last in ASPEN_TEST_TAGS, use a numeric tag): {ctx.agg_tag}")
     zone = settings.server_timezone or "not set, naive"
-    print(f"Server timezone (ASPEN_SERVER_TIMEZONE): {zone}\n")
+    r.emit(f"Server timezone (ASPEN_SERVER_TIMEZONE): {zone}\n")
 
     with settings.client() as client:
-        timezone_diagnostics(ctx, client)
-        total, failed = run_checks(ctx, client)
-    print(f"\n{total - failed}/{total} checks passed")
+        timezone_diagnostics(r, ctx, client)
+        total, failed = run_checks(r, ctx, client)
+    r.emit(f"\n{total - failed}/{total} checks passed")
     return 1 if failed else 0
 
 

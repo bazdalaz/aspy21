@@ -22,7 +22,7 @@ from datetime import timedelta
 
 from live_checks import Report, load_settings
 
-from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType, configure_logging
+from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
 from aspy21.utils import server_now
 
 
@@ -65,17 +65,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(settings, str):
         print(f"ERROR: {settings}")
         return 1
-    configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
-    r, tags = Report(), settings.tags
+    r, tags = Report(settings), settings.tags
+    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
     end = server_now(settings.server_timezone).replace(microsecond=0)
     start = end - timedelta(hours=args.hours)
     span = (str(start), str(end))
     limit = args.limit
 
-    r.emit(f"Server: {settings.base_url} ({settings.datasource})")
+    r.emit(f"Server host: {settings.host}")
     r.emit(f"Range: {start} to {end}, limit={limit}")
 
-    with settings.client() as client:
+    with r.run(), settings.client() as client:
         r.emit("\n=== 1. Values per tag, one tag per read, no limit (reference)")
         reference = {tag: counts(client, [tag], span)[tag] for tag in tags}
         for tag, n in reference.items():

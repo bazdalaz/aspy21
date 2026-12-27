@@ -24,7 +24,7 @@ from datetime import timedelta
 from live_checks import Report, load_settings, server_timer
 
 import aspy21
-from aspy21 import AspenClient, OutputFormat, ReaderType, configure_logging
+from aspy21 import AspenClient, OutputFormat, ReaderType
 from aspy21.utils import server_now
 
 
@@ -49,15 +49,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(settings, str):
         print(f"ERROR: {settings}")
         return 1
-    configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
-    r, tags = Report(), settings.tags
+    r, tags = Report(settings), settings.tags
+    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
     end = server_now(settings.server_timezone).replace(microsecond=0) - timedelta(hours=1)
     start = end - timedelta(days=args.days)
     span = (str(start), str(end))
 
     r.emit(f"aspy21 {aspy21.__version__}, {len(tags)} tag(s), {start} to {end}")
 
-    with settings.client(timeout=300.0) as client:
+    with r.run(), settings.client(timeout=300.0) as client:
         r.emit("\n=== 1. DataFrame")
         df = timed_read(r, client, tags, span, OutputFormat.DATAFRAME)
         df_counts = {tag: int(df[tag].count()) if tag in df.columns else 0 for tag in tags}
