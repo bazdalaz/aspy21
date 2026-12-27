@@ -71,6 +71,39 @@ jobs:
           files: ./coverage.xml
           fail_ci_if_error: false
 
+  # With pyarrow installed, pandas 3 stores text in it
+  pyarrow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.14.0"  # the same in all workflows, see CONTRIBUTING.md
+
+      - name: Run tests with pyarrow
+        run: uv run --python 3.13 --locked --all-extras --group pyarrow pytest
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.14.0"  # the same in all workflows, see CONTRIBUTING.md
+
+      - name: Run tests
+        run: uv run --python 3.13 --locked --all-extras pytest
+
   # The release build, so that stale or broken pins show before a tag is pushed
   build:
     runs-on: ubuntu-latest

@@ -59,6 +59,10 @@ dev = [
   "setuptools-scm>=8",     # for bump_version.py script
   "python-dotenv>=1.0"     # for .env file support
 ]
+# pandas 3 stores text in pyarrow when it is installed. CI runs the tests with it, too
+pyarrow = [
+  "pyarrow>=17.0"
+]
 # The documentation website: `just docs`. Not installed by default
 docs = [
   "zensical==0.1.8",       # pinned: before 1.0, any release can change the build

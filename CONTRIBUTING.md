@@ -204,6 +204,7 @@ just ci  # If using just; `just --list` shows the other commands
 
 GitHub Actions runs the linter, the format check, pyright and the tests on Python 3.11 to 3.15
 with the versions in `uv.lock`, and on 3.11 with the oldest versions `pyproject.toml` allows.
+Two more jobs run the tests on Windows and with pyarrow installed.
 Coverage is reported to Codecov.
 
 ### Quality Standards
