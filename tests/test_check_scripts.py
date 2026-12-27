@@ -60,6 +60,7 @@ class Server:
         self.empty = False
         self.sql_status = 200
         self.reply = None  # answers every request when set
+        self.unknown_datasource: httpx.Response | None = None  # answers Browse for another one
         self.others: list[str] = []  # tags that are not in ASPEN_TEST_TAGS
         self.requests: list[httpx.Request] = []
 
@@ -71,6 +72,8 @@ class Server:
         self.requests.append(request)
         if self.reply:
             return self.reply()
+        if self.unknown_datasource and request.url.params["dataSource"] != "FAKEDS":
+            return self.unknown_datasource
         pattern = re.escape(request.url.params["tag"]).replace(r"\*", ".*").replace(r"\?", ".")
         tags = [t for t in self.tags if re.fullmatch(pattern, t, re.IGNORECASE)]
         found = [] if self.empty else [{"t": tag} for tag in tags]
@@ -604,3 +607,28 @@ def test_checks_over_a_clock_change_at_midnight(server, monkeypatch, tz, tmp_pat
     assert "the script ran to its end" not in out
     assert "Repeated-hour probe" in out
     assert out.count("[PASS] period sent is the wall-clock") == 3
+
+
+# --- Requests
+
+
+def test_requests_of_the_scripts_are_retried(server):
+    replies = iter([httpx.Response(503), httpx.Response(200, text="[]")])
+    server.reply = lambda: next(replies)
+    with live_checks.load_settings().client() as client:
+        assert live_checks.raw_sql(client, "Select name from all_records").text == "[]"
+    assert len(server.requests) == 2
+    assert all(request.headers["Authorization"] for request in server.requests)
+
+
+def test_no_script_sends_requests_past_the_retries():
+    for path in SCRIPTS.glob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        assert not re.search(r"_client\.(get|post|request|send|stream)\(", source), path.name
+
+
+def test_an_http_error_is_an_answer_to_the_browse_probe(server, tmp_path, capsys):
+    server.unknown_datasource = httpx.Response(500, text="<html>")
+    check_release.main(["--env-file", str(tmp_path / "none.env"), "--section", "errors"])
+    out = capsys.readouterr().out
+    assert "[INFO] raw Browse error response: HTTP 500: not JSON, 6 characters" in out

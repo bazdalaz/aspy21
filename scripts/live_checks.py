@@ -23,8 +23,9 @@ import pandas as pd
 from dotenv import load_dotenv
 
 import aspy21.client as client_module
-from aspy21 import AspenClient, AspenError, configure_logging
+from aspy21 import AspenClient, AspenError, configure_logging, query_builder
 from aspy21.readers import base_reader
+from aspy21.retry import send
 from aspy21.utils import check_timezone, tag_key
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -655,6 +656,29 @@ def last_dst_change(
 
 
 # --- Requests ---------------------------------------------------------------------------
+
+
+def post_sql(client: AspenClient, xml: str) -> httpx.Response:
+    """Send a request to the SQL endpoint as the client does (auth, retries)."""
+    return send(
+        client._client,
+        "POST",
+        f"{client.base_url}/SQL",
+        retries=client.retries,
+        content=xml,
+        headers={"Content-Type": "text/xml"},
+    )
+
+
+def raw_sql(client: AspenClient, sql: str, mode: str = "Record") -> httpx.Response:
+    """Send a query of its own, for at most 5 rows, and return the reply unread."""
+    datasource = query_builder.xml_attr(client.datasource or "")
+    return post_sql(
+        client,
+        f'<SQL g="aspy21_check" t="SQLplus" ds={datasource} '
+        f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
+        f'm="5" to="30" response="{mode}" s="1">{query_builder.cdata(sql)}</SQL>',
+    )
 
 
 @contextmanager

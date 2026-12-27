@@ -63,6 +63,8 @@ from live_checks import (
     last_dst_change,
     load_settings,
     outline,
+    post_sql,
+    raw_sql,
     server_timer,
     short_path,
 )
@@ -84,6 +86,7 @@ from aspy21 import (
     query_builder,
 )
 from aspy21.readers import base_reader
+from aspy21.retry import send
 from aspy21.utils import server_now, tag_key
 
 NO_SUCH_TAG = "ASPY21_NO_SUCH_TAG_7Q"
@@ -382,15 +385,6 @@ def last_fall_back(tz: str) -> tuple[pd.Timestamp, pd.Timedelta] | None:
                 if t.tz_convert(tz).utcoffset() == after:
                     return t.tz_convert(tz).tz_localize(None), before - after
     return None
-
-
-def post_xml(ctx: Context, xml: str) -> httpx.Response:
-    """POST a SQL envelope with the main client's auth (read-only queries only)."""
-    response = ctx.client._client.post(
-        f"{ctx.client.base_url}/SQL", content=xml, headers={"Content-Type": "text/xml"}
-    )
-    response.raise_for_status()
-    return response
 
 
 def shape(response: httpx.Response) -> str:
@@ -877,7 +871,7 @@ def section_rowlimits(ctx: Context) -> None:
                     **span,
                 )
                 what = "nonexistent tag" if tag == NO_SUCH_TAG else "tag without data in 1990"
-                r.info(f"{read_type} {what}, raw response", shape(post_xml(ctx, xml)))
+                r.info(f"{read_type} {what}, raw response", shape(post_sql(ctx.client, xml)))
 
     with r.guard(f"RAW limit={limit}"):
         if len(dense) < 2:
@@ -1440,15 +1434,6 @@ class Always503(httpx.BaseTransport):
         return httpx.Response(503, request=request)
 
 
-def raw_sql(ctx: Context, sql: str) -> httpx.Response:
-    xml = (
-        f'<SQL g="aspy21_release" t="SQLplus" ds={query_builder.xml_attr(ctx.s.datasource)} '
-        f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-        f'm="5" to="30" response="Record" s="1">{query_builder.cdata(sql)}</SQL>'
-    )
-    return post_xml(ctx, xml)
-
-
 def section_errors(ctx: Context) -> None:
     r, tag = ctx.r, ctx.tag
 
@@ -1478,7 +1463,7 @@ def section_errors(ctx: Context) -> None:
             r.info("SNAPSHOT with a bad datasource", describe_error(e))
 
     with r.guard("bad SQL"):
-        response = raw_sql(ctx, "Select name from all_records where name = 'O'Brien'")
+        response = raw_sql(ctx.client, "Select name from all_records where name = 'O'Brien'")
         r.info("raw error response", outline(response.text))
         try:
             if ctx.features[EMPTY_BODY]:
@@ -1496,7 +1481,10 @@ def section_errors(ctx: Context) -> None:
     with r.guard("Browse response shape"):
         query = f"dataSource={quote(NO_SUCH_DATASOURCE)}&tag=*&max=1&getTrendable=0"
         url = f"{ctx.client.base_url}/Browse?{query}"
-        response = ctx.client._client.get(url)
+        try:
+            response = send(ctx.client._client, "GET", url, retries=ctx.client.retries)
+        except httpx.HTTPStatusError as e:  # an HTTP status is an answer here
+            response = e.response
         r.info(
             "raw Browse error response", f"HTTP {response.status_code}: {outline(response.text)}"
         )
@@ -1570,7 +1558,7 @@ def read_definitions(ctx: Context, names: list[str]) -> tuple[dict[str, str], fl
     builder = query_builder.SqlDefinitionQueryBuilder()  # type: ignore[attr-defined]
     xml = builder.build(tags=names, datasource=ctx.s.datasource)
     started = time.perf_counter()
-    records = errors.sql_response_json(post_xml(ctx, xml))
+    records = errors.sql_response_json(post_sql(ctx.client, xml))
     seconds = time.perf_counter() - started
     rows = records if isinstance(records, list) else []
     kinds = {key: kind for key, kind in definition_kinds(rows).items() if kind != "none"}
@@ -1885,7 +1873,7 @@ def works_without_width(ctx: Context, tag: str, read_type: ReaderType, span: dic
     )
     xml = builder.build([tag], datasource=ctx.s.datasource, read_type=read_type, **span)
     try:
-        errors.sql_response_json(post_xml(ctx, re.sub(r"name width \d+", "name", xml)))
+        errors.sql_response_json(post_sql(ctx.client, re.sub(r"name width \d+", "name", xml)))
     except AspenSqlError:
         return False
     return True

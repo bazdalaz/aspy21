@@ -38,7 +38,15 @@ from typing import Self
 
 import httpx
 import pandas as pd
-from live_checks import Report, day_start, describe_error, last_dst_change, load_settings, outline
+from live_checks import (
+    Report,
+    day_start,
+    describe_error,
+    last_dst_change,
+    load_settings,
+    outline,
+    post_sql,
+)
 
 from aspy21 import AspenClient, OutputFormat, ReaderType
 from aspy21.query_builder import (
@@ -49,7 +57,6 @@ from aspy21.query_builder import (
     sql_timestamp,
 )
 from aspy21.readers.response_parser import SqlAggregatesResponseParser
-from aspy21.retry import send
 from aspy21.utils import chunked, server_now, tag_key
 
 r = Report()
@@ -78,22 +85,9 @@ class Warnings(logging.Handler):
         logger.setLevel(self.level_before)
 
 
-def post_raw(client: AspenClient, xml: str) -> httpx.Response:
-    """Send a request to the SQL endpoint as the client does (retries, auth)."""
-    return send(
-        client._client,
-        "POST",
-        f"{client.base_url}/SQL",
-        retries=client.retries,
-        auth=client._call_auth()[0],
-        content=xml,
-        headers={"Content-Type": "text/xml"},
-    )
-
-
 def post(client: AspenClient, xml: str) -> object:
     """Send a raw request to the SQL endpoint; return the parsed body ([] if empty)."""
-    response = post_raw(client, xml)
+    response = post_sql(client, xml)
     return response.json() if response.content else []
 
 
@@ -345,7 +339,7 @@ NO_SUCH_TAG = "ASPY21_NO_SUCH_TAG_7F3C"
 def raw_shape(client: AspenClient, xml: str) -> str:
     """Describe a raw SQL response: status, content-length and structure of the body."""
     try:
-        response = post_raw(client, xml)
+        response = post_sql(client, xml)
     except Exception as e:
         return describe_error(e)
     length = response.headers.get("content-length", "?")

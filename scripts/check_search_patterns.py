@@ -20,7 +20,7 @@ import os
 import sys
 import urllib.parse
 
-from live_checks import Report, describe_error, load_settings
+from live_checks import Report, describe_error, load_settings, raw_sql
 
 from aspy21 import AspenClient, IncludeFields, query_builder
 from aspy21.retry import send
@@ -49,32 +49,13 @@ def raw_browse(client: AspenClient, datasource: str, pattern: str) -> list[str]:
     return [str(t.get("t", "")).upper() for t in raw_browse_entries(client, datasource, pattern)]
 
 
-def raw_sql(client: AspenClient, datasource: str, sql: str) -> str:
-    """Send SQL directly to the SQL endpoint and return the raw response text."""
-    xml = (
-        f'<SQL g="aspy21_check" t="SQLplus" ds={query_builder.xml_attr(datasource)} '
-        f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-        f'm="5" to="30" response="Record" s="1">'
-        f"{query_builder.cdata(sql)}</SQL>"
-    )
-    response = send(
-        client._client,
-        "POST",
-        f"{client.base_url}/SQL",
-        retries=client.retries,
-        content=xml,
-        headers={"Content-Type": "text/xml"},
-    )
-    return response.text
-
-
-def sql_description(client: AspenClient, datasource: str, tag: str) -> str | None:
+def sql_description(client: AspenClient, tag: str) -> str | None:
     """Return the tag's ip_description from a raw SQL query, None if the tag is not found."""
     sql = (
         "Select name, name->ip_description d from all_records "
         f"where name = {query_builder.sql_literal(tag)}"
     )
-    text = raw_sql(client, datasource, sql)
+    text = raw_sql(client, sql).text
     records = json.loads(text) if text.startswith("[") else []
     for record in records:
         if isinstance(record, dict) and str(record.get("name", "")).upper() == tag.upper():
@@ -150,7 +131,7 @@ def main() -> int:
         entry = next((e for e in entries if str(e.get("t", "")).upper() == upper), None)
         r.info(f"fields of the Browse entry for {tag}: {sorted(entry) if entry else 'no entry'}")
         try:
-            description = sql_description(client, datasource, tag)
+            description = sql_description(client, tag)
         except Exception as e:
             description = None
             r.check("SQL returns the tag", False, describe_error(e))
@@ -229,7 +210,7 @@ def main() -> int:
                 f"and name = {query_builder.sql_literal(tag)}"
             )
             try:
-                text = raw_sql(client, datasource, sql)
+                text = raw_sql(client, sql).text
             except Exception as e:
                 r.check("LIKE ... ESCAPE finds the tag", False, describe_error(e))
             else:

@@ -25,7 +25,15 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from live_checks import Report, Settings, describe_error, load_settings, outline, short_path
+from live_checks import (
+    Report,
+    Settings,
+    describe_error,
+    load_settings,
+    outline,
+    raw_sql,
+    short_path,
+)
 
 import aspy21
 from aspy21 import (
@@ -63,27 +71,11 @@ class Smoke:
         self.span = {"start": self.start.isoformat(), "end": self.end.isoformat()}
 
 
-def raw_sql(client: AspenClient, sql: str, mode: str = "Record") -> str:
-    """Send SQL directly to the SQL endpoint and return the raw response text."""
-    datasource = query_builder.xml_attr(client.datasource or "")
-    xml = (
-        f'<SQL g="aspy21_smoke" t="SQLplus" ds={datasource} '
-        f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-        f'm="5" to="30" response="{mode}" s="1">'
-        f"{query_builder.cdata(sql)}</SQL>"
-    )
-    response = client._client.post(
-        f"{client.base_url}/SQL", content=xml, headers={"Content-Type": "text/xml"}
-    )
-    response.raise_for_status()
-    return response.text
-
-
 def round_trip(client: AspenClient, tag: str, value: str) -> str:
     """Select an escaped literal; the server must return exactly the original value."""
     literal = query_builder.sql_literal(value)
     sql = f"Select name, {literal} q from all_records where name = {query_builder.sql_literal(tag)}"
-    text = raw_sql(client, sql)
+    text = raw_sql(client, sql).text
     records = json.loads(text) if text.startswith("[") else []
     if not records or records[0].get("q") != value:
         raise AssertionError(f"{literal} did not come back as {value!r}. Reply: {outline(text)}")
@@ -97,7 +89,7 @@ INJECTION = "zzz_no_such_text' or name like '%"
 def injection_control(client: AspenClient) -> str:
     """Send the payload UNESCAPED (as aspy21 0.0.4 did) to show it would return rows."""
     sql = f"Select name from all_records where name->ip_description like '%{INJECTION}%'"
-    text = raw_sql(client, sql)
+    text = raw_sql(client, sql).text
     if '"name"' not in text:
         raise AssertionError(f"No rows, the control is invalid. Reply: {outline(text)}")
     return "rows returned"
@@ -105,7 +97,7 @@ def injection_control(client: AspenClient) -> str:
 
 def sql_error_detected(client: AspenClient, mode: str) -> str:
     """Send invalid SQL; aspy21 must recognize the server's error response."""
-    text = raw_sql(client, "Select name from all_records where name = 'O'Brien'", mode)
+    text = raw_sql(client, "Select name from all_records where name = 'O'Brien'", mode).text
     try:
         raise_for_sql_error(json.loads(text))
     except AspenSqlError as e:
@@ -133,7 +125,7 @@ def timezone_diagnostics(r: Report, ctx: Smoke, client: AspenClient) -> None:
     r.emit(f"  requested window: {w_start} to {w_end} (sent as local time)")
     for label, sql in queries.items():
         try:
-            text = raw_sql(client, sql)
+            text = raw_sql(client, sql).text
             # Rows of the test tag as the server sent them; anything else can be any page
             r.emit(f"  {label}: {text[:400] if text.startswith('[{') else outline(text)}")
         except Exception as e:
