@@ -123,6 +123,28 @@ SENTENCE_WORDS = frozenset(
 SETTINGS_COMPLETE = "ASPEN_SETTINGS_COMPLETE"
 
 
+# --- Refused login ----------------------------------------------------------------------
+
+REFUSED = 3  # exit code of a script that ended at a refused login
+
+
+class LoginRefused(BaseException):
+    """The server answered 401 or 403. Ends the run: more tries can lock the account.
+
+    No Exception, so that a check that expects or reports errors does not go on after it.
+    """
+
+
+def stop_at_refused_login(response: httpx.Response) -> None:
+    """httpx response hook of every client that is used against the server."""
+    if response.status_code in (401, 403):
+        raise LoginRefused(
+            f"the server refused the login or the access (HTTP {response.status_code}). Stopped "
+            "at once, as more tries can lock the account: check ASPEN_USERNAME, ASPEN_PASSWORD "
+            "and the rights of the user"
+        )
+
+
 # --- Results ----------------------------------------------------------------------------
 
 
@@ -306,7 +328,7 @@ def plain(text: str) -> str:
 
 
 class Report:
-    """Prints check results without secrets and counts them.
+    """Prints check results without secrets and counts them; finish() gives the exit code.
 
     Shown are the host of the server, and names and values of the tags in ASPEN_TEST_TAGS.
     """
@@ -327,6 +349,7 @@ class Report:
         self._test_tags = {tag_key(tag) for tag in settings.tags} if settings else set()
         self._found_tags: dict[str, int] = {}
         self._found_pattern: re.Pattern[str] | None = None
+        self.refused = False
         self.counts: Counter[str] = Counter()
         self.failed: list[str] = []
 
@@ -403,6 +426,9 @@ class Report:
         """Run a whole script; an exception ends it as a failed check, without a traceback."""
         try:
             yield
+        except LoginRefused as e:
+            self.refused = True
+            self.check("login", False, e)
         except Exception as e:
             frames = traceback.extract_tb(e.__traceback__)
             here = [f for f in frames if Path(f.filename).parent == Path(__file__).parent]
@@ -414,6 +440,10 @@ class Report:
         """True if something was checked and nothing failed."""
         return self.counts["PASS"] > 0 and not self.failed
 
+    @property
+    def exit_code(self) -> int:
+        return 0 if self.ok else REFUSED if self.refused else 1
+
     def finish(self) -> int:
         """Print the result of the run and return the exit code."""
         passed, failed = self.counts["PASS"], len(self.failed)
@@ -424,7 +454,7 @@ class Report:
             self.emit(f"\n{failed} of {passed + failed} checks failed{skipped}")
         else:
             self.emit(f"\nFAILED: nothing was checked{skipped}")
-        return 0 if self.ok else 1
+        return self.exit_code
 
 
 class RedactingFormatter(logging.Formatter):
@@ -499,7 +529,9 @@ class Settings:
         }
         if "http_client" in kwargs:  # brings its own
             del settings["timeout"], settings["verify_ssl"]
-        return AspenClient(**(settings | kwargs))
+        client = AspenClient(**(settings | kwargs))
+        client._client.event_hooks["response"].append(stop_at_refused_login)
+        return client
 
 
 def load_env(env_file: Path = ROOT / ".env") -> None:

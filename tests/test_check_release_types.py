@@ -265,7 +265,7 @@ def test_section_passes(run):
             200,
             json=[{"AtPD_ErrorCode": 1, "AtPD_ErrorString": "ANALOG1.PV at aspen.local denied"}],
         ),
-        httpx.Response(403),
+        httpx.Response(500),
     ],
 )
 def test_rejected_definitions_fail_without_naming_anything(run, reply):
@@ -278,7 +278,7 @@ def test_rejected_definitions_fail_without_naming_anything(run, reply):
     assert "[FAIL] the server answers the definition request" in out
     assert out.count("[FAIL]") == 1
     assert_nothing_named(out)
-    assert ("HTTP 403" in out) == (reply.status_code == 403)
+    assert ("HTTP 500" in out) == (reply.status_code == 500)
 
 
 @pytest.mark.parametrize(

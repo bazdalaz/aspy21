@@ -280,8 +280,7 @@ def accepted(result: list) -> str:
     return f"{len(result)} result(s)"
 
 
-def run_checks(r: Report, ctx: Smoke, c: AspenClient) -> tuple[int, int]:
-    """Run every check; return how many there are and how many failed."""
+def run_checks(r: Report, ctx: Smoke, c: AspenClient) -> None:
     tag, agg_tag, span = ctx.tag, ctx.agg_tag, ctx.span
     avg = {**span, "read_type": ReaderType.AVG}
     checks: dict[str, Callable[[], object]] = {
@@ -323,14 +322,11 @@ def run_checks(r: Report, ctx: Smoke, c: AspenClient) -> tuple[int, int]:
         "retries=0 fails on first 503 (retries)": lambda: retry_gives_up(ctx, 1, 0),
         "closed local port, retried then ConnectError (retries)": lambda: retry_unreachable(ctx),
     }
-    failed = 0
     for name, fn in checks.items():
         try:
-            r.emit(f"OK    {name}: {fn()}")
+            r.check(name, True, fn())
         except Exception as e:
-            failed += 1
-            r.emit(f"FAIL  {name}: {describe_error(e)}")
-    return len(checks), failed
+            r.check(name, False, describe_error(e))
 
 
 def main() -> int:
@@ -357,11 +353,10 @@ def main() -> int:
     zone = settings.server_timezone or "not set, naive"
     r.emit(f"Server timezone (ASPEN_SERVER_TIMEZONE): {zone}\n")
 
-    with settings.client() as client:
+    with r.run(), settings.client() as client:
         timezone_diagnostics(r, ctx, client)
-        total, failed = run_checks(r, ctx, client)
-    r.emit(f"\n{total - failed}/{total} checks passed")
-    return 1 if failed else 0
+        run_checks(r, ctx, client)
+    return r.finish()
 
 
 if __name__ == "__main__":

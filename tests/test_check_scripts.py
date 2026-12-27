@@ -175,23 +175,6 @@ def test_search_patterns_fail_when_nothing_came_back(server, capsys):
     assert "[PASS]" not in capsys.readouterr().out
 
 
-def run_smoke(monkeypatch, error=None):
-    """Run the smoke test with its checks replaced by one that passes and one with `error`."""
-
-    def checks(r, ctx, client):
-        return 2, 1 if error else 0
-
-    monkeypatch.setattr(smoke_test, "run_checks", checks)
-    monkeypatch.setattr(smoke_test, "timezone_diagnostics", lambda r, ctx, client: None)
-    return smoke_test.main()
-
-
-def test_smoke_exit_code(monkeypatch, capsys):
-    assert run_smoke(monkeypatch) == 0
-    assert run_smoke(monkeypatch, error=True) == 1
-    assert "1/2 checks passed" in capsys.readouterr().out
-
-
 def test_smoke_passes_against_a_good_server(server, monkeypatch, capsys):
     monkeypatch.setattr(smoke_test, "retry_unreachable", lambda ctx: "not tried")
     monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
@@ -203,9 +186,9 @@ def test_smoke_fails_when_nothing_came_back(server, monkeypatch, capsys):
     monkeypatch.setattr(smoke_test, "retry_unreachable", lambda ctx: "not tried")
     assert smoke_test.main() == 1
     out = capsys.readouterr().out
-    assert "FAIL  snapshot read" in out
-    assert "FAIL  history read (INT)" in out
-    assert "FAIL  browse search" in out
+    assert "[FAIL] snapshot read" in out
+    assert "[FAIL] history read (INT)" in out
+    assert "[FAIL] browse search" in out
 
 
 def test_row_limits_and_aggregates_fail_when_nothing_came_back(server):
@@ -465,3 +448,62 @@ def test_outline_shows_no_content(text, shown):
 def test_output_is_ascii(capsys):
     live_checks.Report().info("level", "80 °C")
     assert capsys.readouterr().out == "  [INFO] level: 80 \\xb0C\n"
+
+
+# --- Refused login
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize(
+    "run",
+    [
+        smoke_test.main,
+        check_search_patterns.main,
+        lambda: check_read_speed.main([]),
+        lambda: check_row_limits.main([]),
+        lambda: check_aggregates.main([]),
+    ],
+)
+def test_a_script_stops_at_the_first_refused_login(server, run, status, capsys):
+    server.reply = lambda: httpx.Response(status)
+    assert run() == live_checks.REFUSED
+    assert len(server.requests) == 1
+    out = capsys.readouterr().out
+    assert f"[FAIL] login: the server refused the login or the access (HTTP {status})" in out
+
+
+def test_release_check_starts_no_other_script_after_a_refused_login(
+    server, monkeypatch, tmp_path, capsys
+):
+    server.reply = lambda: httpx.Response(401)
+    monkeypatch.setattr(check_release, "run_existing", lambda r: pytest.fail("started"))
+    code = check_release.main(["--env-file", str(tmp_path / "none.env"), "--run-existing"])
+    assert code == live_checks.REFUSED
+    assert len(server.requests) == 1
+    out = capsys.readouterr().out
+    assert "[SKIP] existing check scripts: the server refused the login" in out
+    assert "Result: FAIL" in out
+
+
+def test_no_more_scripts_after_one_was_refused(monkeypatch, capsys):
+    started = []
+
+    def refused(command, **kwargs):
+        started.append(command)
+        code = live_checks.REFUSED
+        return check_release.subprocess.CompletedProcess(command, code, stdout="", stderr="")
+
+    monkeypatch.setattr(check_release.subprocess, "run", refused)
+    report = check_release.Report()
+    check_release.run_existing(report)
+    assert len(started) == 1
+    assert report.summary() == live_checks.REFUSED
+
+
+def test_a_retry_check_stops_at_a_refused_login(server, monkeypatch):
+    """The clients of these checks bring their own connection."""
+    server.reply = lambda: httpx.Response(401)
+    monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
+    ctx = smoke_test.Smoke(live_checks.load_settings())
+    with pytest.raises(live_checks.LoginRefused):
+        smoke_test.retry_recovers(ctx, 1, "503", "read")

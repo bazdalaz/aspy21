@@ -52,6 +52,7 @@ import httpx
 import live_checks
 import pandas as pd
 from live_checks import (
+    REFUSED,
     ROOT,
     Masker,
     Settings,
@@ -140,7 +141,7 @@ class Report(live_checks.Report):
         if not self.failed and not self.ok:
             self.emit("  FAILED: nothing was checked")
         self.emit("  Result: " + ("PASS" if self.ok else "FAIL"))
-        return 0 if self.ok else 1
+        return self.exit_code
 
 
 # --- Settings, features and helpers ------------------------------------------------------
@@ -2028,6 +2029,9 @@ def run_existing(r: Report) -> None:
     env["ASPEN_LOG_LEVEL"] = os.getenv("ASPEN_LOG_LEVEL_EXISTING") or "WARNING"
     for script in scripts:
         name = f"scripts/{script.name}"
+        if r.refused:
+            r.skip(name, "the server refused the login")
+            continue
         r.emit(f"  --- {name}")
         started = time.perf_counter()
         try:
@@ -2046,6 +2050,7 @@ def run_existing(r: Report) -> None:
             continue
         for line in (done.stdout + done.stderr).splitlines():
             r.emit(f"    | {line}")
+        r.refused = done.returncode == REFUSED
         seconds = time.perf_counter() - started
         r.check(
             f"{name} exits with 0", done.returncode == 0, f"exit {done.returncode}, {seconds:.1f}s"
@@ -2168,7 +2173,7 @@ def main(argv: list[str] | None = None) -> int:
 
     with LogCapture() as construction:
         client = settings.client()
-    with client:
+    with r.run(), client:
         ctx = Context(
             s=settings,
             r=r,
@@ -2191,7 +2196,9 @@ def main(argv: list[str] | None = None) -> int:
                 with r.section(number, name, title):
                     function(ctx)
 
-    if args.run_existing:
+    if args.run_existing and r.refused:
+        r.skip("existing check scripts", "the server refused the login")
+    elif args.run_existing:
         with r.section(len(SECTIONS) + 1, "existing", "Existing check scripts"):
             run_existing(r)
     return r.summary()
