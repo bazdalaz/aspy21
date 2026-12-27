@@ -20,6 +20,7 @@ repos:
       rev: v1.1.414
       hooks:
           - id: pyright
+            pass_filenames: false  # the files in pyproject.toml, as in `just typecheck` and CI
             additional_dependencies:
                 - httpx>=0.27
                 - pandas>=2.2.2

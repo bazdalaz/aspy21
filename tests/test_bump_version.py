@@ -176,3 +176,25 @@ def test_main_without_push_skips_checks(monkeypatch):
     bump_version.main()
     assert calls == []
     assert not [c for c in recorder.commands if c[:2] == ["git", "push"]]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--dry-run"],
+        ["--yes", "--dry-run"],
+        ["--dry-run", "--yes", "--push"],
+        ["--yes", "--pus"],
+        ["--yes", "--push=no"],
+        ["--yes", "minor"],
+        ["--yes", ""],
+    ],
+)
+def test_main_unknown_option_runs_nothing(monkeypatch, capsys, options):
+    git, _ = _fake_git()
+    recorder = _run_main(monkeypatch, ["patch", *options], git)
+    with pytest.raises(SystemExit) as exc:
+        bump_version.main()
+    assert exc.value.code == 1
+    assert "unknown option" in capsys.readouterr().err
+    assert recorder.commands == []

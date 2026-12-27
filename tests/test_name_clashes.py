@@ -218,8 +218,8 @@ class TestDataFrame:
             with pytest.raises(ValueError, match="'pump_status'"):
                 client.read(
                     ["pump", "pump_status"],
-                    include="STATUS",
-                    output="DATAFRAME",
+                    include=IncludeFields.STATUS,
+                    output=OutputFormat.DATAFRAME,
                     **read_args(ReaderType.RAW),
                 )
 

@@ -123,6 +123,7 @@ class TestByteTotal:
         frame = make_frame(2, 10, number).rename_axis(index="time", columns="tag")
         cache.set("read", frame, n=0)
         result = cache.get("read", n=0)
+        assert result is not None
         pd.testing.assert_frame_equal(result, frame, check_freq=True)
 
     def test_replacing(self):

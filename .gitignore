@@ -19,6 +19,7 @@ htmlcov/
 
 # Virtual environments
 .venv/
+.venv-docs/
 venv/
 env/
 ENV/
@@ -26,6 +27,8 @@ ENV/
 # Environment files (may contain secrets)
 .env
 .env.*
+*.env
+.envrc
 !.env.example
 
 # IDE
@@ -44,8 +47,7 @@ src/aspy21/_version.py
 
 # coverage
 .coverage
-.coverage.xml
-.coverage.xml.gz
+coverage.xml
 coverage.json
 
 # Benchmark results
