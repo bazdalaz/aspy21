@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, ClassVar
 
 import httpx
@@ -734,6 +735,58 @@ class TestSearchCacheKey:
             client.search(tag="PRES*")
 
         assert route.call_count == 2
+
+    # Another value for every argument that changes the result of a search without start
+    OTHER_VALUES: ClassVar[dict[str, Any]] = {
+        "tag": "TEMP_1*",
+        "description": "level",
+        "case_sensitive": True,
+        "limit": 1,
+        "include": IncludeFields.DESCRIPTION,
+    }
+    # Arguments of the read: they have no effect without start, or are rejected without it
+    READ_ARGUMENTS: ClassVar[set[str]] = {
+        "start",
+        "end",
+        "interval",
+        "read_type",
+        "output",
+        "max_tags",
+    }
+
+    def test_every_search_argument_is_covered(self):
+        """Guard against new search() arguments being left out of the key."""
+        arguments = set(inspect.signature(AspenClient.search).parameters) - {"self"}
+        assert arguments == set(self.OTHER_VALUES) | self.READ_ARGUMENTS
+
+    @pytest.mark.parametrize("base", [{}, {"description": "temp"}], ids=["name", "description"])
+    @pytest.mark.parametrize("argument", OTHER_VALUES)
+    @respx.mock
+    def test_searches_that_differ_in_one_argument_are_not_shared(self, mock_api, argument, base):
+        """Each search asks the server once, and gets its own result from the cache."""
+        rows = [("TEMP_101", "Temp of level 1"), ("TEMP_102", "Temp 2"), ("temp_201", "Level temp")]
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                tags = [{"t": name} for name, _ in rows]
+                return httpx.Response(200, json={"data": {"tags": tags}})
+            fields = [{"fld": [{"i": i, "v": v} for i, v in enumerate(row)]} for row in rows]
+            return httpx.Response(200, json={"data": [{"rows": fields}]})
+
+        mock_api.route().mock(side_effect=answer)
+        first = {"tag": "TEMP*", **base}
+        second = {**first, argument: self.OTHER_VALUES[argument]}
+
+        with _client(cache=False) as uncached:
+            expected = [uncached.search(**first), uncached.search(**second)]
+        assert expected[0] != expected[1]
+        requests = len(mock_api.calls)
+
+        with _client() as client:
+            assert [client.search(**first), client.search(**second)] == expected
+            assert len(mock_api.calls) == 2 * requests
+            assert [client.search(**first), client.search(**second)] == expected
+            assert len(mock_api.calls) == 2 * requests
 
 
 class TestReadCacheKeyParams:
