@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 import aspy21.client as client_module
 from aspy21 import AspenClient, AspenError, configure_logging
 from aspy21.readers import base_reader
-from aspy21.utils import tag_key
+from aspy21.utils import check_timezone, tag_key
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_DETAIL = 1500
@@ -551,6 +551,20 @@ def child_environment() -> dict[str, str]:
     return {**os.environ, **unset, SETTINGS_COMPLETE: "1"}
 
 
+def verify_ssl_setting(value: str | None) -> bool:
+    """Whether certificates are checked: only false, 0, no and off turn the check off.
+
+    Raises:
+        ValueError: For any other text, which may be a mistyped "true" as well as "false"
+    """
+    text = (value or "").strip().lower()
+    if text in ("false", "0", "no", "off"):
+        return False
+    if text in ("", "true", "1", "yes", "on"):
+        return True
+    raise ValueError("ASPEN_VERIFY_SSL must be true, 1, yes or on, or false, 0, no or off")
+
+
 def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
     """Read the settings from the environment and env_file; a string is an error message."""
     load_env(env_file)
@@ -584,15 +598,28 @@ def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
             "set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS "
             f"(and ASPEN_USERNAME, ASPEN_PASSWORD) in {env_file.name}"
         )
+    server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
+    try:
+        check_timezone(server_timezone)
+    except ValueError:
+        return "ASPEN_SERVER_TIMEZONE must be an IANA name such as Europe/Berlin, or unset"
+    try:
+        verify_ssl = verify_ssl_setting(os.getenv("ASPEN_VERIFY_SSL"))
+    except ValueError as e:
+        return str(e)
+    try:
+        timeout = float(os.getenv("ASPEN_TIMEOUT") or "60")
+    except ValueError:
+        return "ASPEN_TIMEOUT must be a number of seconds"
     return Settings(
         base_url=raw_url,
         username=username,
         password=password,
         datasource=datasource,
         tags=tags,
-        server_timezone=os.getenv("ASPEN_SERVER_TIMEZONE") or None,
-        verify_ssl=(os.getenv("ASPEN_VERIFY_SSL") or "True").lower() == "true",
-        timeout=float(os.getenv("ASPEN_TIMEOUT") or "60"),
+        server_timezone=server_timezone,
+        verify_ssl=verify_ssl,
+        timeout=timeout,
         url_login=url_login,
     )
 

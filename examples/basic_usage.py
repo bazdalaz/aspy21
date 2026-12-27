@@ -11,6 +11,15 @@ from dotenv import dotenv_values, load_dotenv
 
 from aspy21 import AspenClient, OutputFormat, configure_logging
 
+
+def verify_ssl_setting() -> bool:
+    """ASPEN_VERIFY_SSL: only false, 0, no and off turn the certificate check off."""
+    value = os.getenv("ASPEN_VERIFY_SSL", "").strip().lower()
+    if value not in ("", "true", "1", "yes", "on", "false", "0", "no", "off"):
+        sys.exit("ERROR: ASPEN_VERIFY_SSL must be true or false")
+    return value not in ("false", "0", "no", "off")
+
+
 # Load .env from project root
 env_path = Path(__file__).parent.parent / ".env"
 # Variables already set in the environment take precedence over .env, so say which differ
@@ -34,7 +43,7 @@ password = os.getenv("ASPEN_PASSWORD")
 datasource = os.getenv("ASPEN_DATASOURCE", "")
 timeout = float(os.getenv("ASPEN_TIMEOUT", "60.0"))
 test_tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-verify_ssl = os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true"
+verify_ssl = verify_ssl_setting()
 server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
 
 # Validate required variables

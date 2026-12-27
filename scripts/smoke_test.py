@@ -339,12 +339,6 @@ def main() -> int:
         return 1
     r = Report(settings)
     r.start_logging()  # level from ASPEN_LOG_LEVEL
-    try:
-        utils.check_timezone(settings.server_timezone)
-    except ValueError as e:
-        print(f"ERROR: {e}. Use an IANA name such as Europe/Berlin, or leave it unset.")
-        return 1
-
     ctx = Smoke(settings)
     r.emit(f"aspy21 {aspy21.__version__} from {short_path(aspy21.__file__)}")
     r.emit(f"Server host: {settings.host}")

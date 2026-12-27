@@ -1,5 +1,6 @@
 """The live check scripts against a mock server: exit codes, settings and what they print."""
 
+import ast
 import base64
 import logging
 import os
@@ -507,3 +508,54 @@ def test_a_retry_check_stops_at_a_refused_login(server, monkeypatch):
     ctx = smoke_test.Smoke(live_checks.load_settings())
     with pytest.raises(live_checks.LoginRefused):
         smoke_test.retry_recovers(ctx, 1, "503", "read")
+
+
+# --- ASPEN_VERIFY_SSL
+
+ON = ["true", "True", " TRUE ", "1", "yes", "on", "", " "]
+OFF = ["false", "False", " FALSE ", "0", "no", "Off"]
+
+
+def example_function(name: str):
+    """verify_ssl_setting() of an example, which cannot be imported without running it."""
+    source = (SCRIPTS.parent / "examples" / name).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    tree.body = [n for n in tree.body if getattr(n, "name", "") == "verify_ssl_setting"]
+    scope = {"os": os, "sys": sys}
+    exec(compile(tree, name, "exec"), scope)  # noqa: S102
+    return scope["verify_ssl_setting"]
+
+
+@pytest.mark.parametrize("example", ["basic_usage.py", "multi_tag_merge.py"])
+def test_verify_ssl(monkeypatch, example):
+    in_example = example_function(example)
+    for value in ON + OFF:
+        monkeypatch.setenv("ASPEN_VERIFY_SSL", value)
+        assert live_checks.load_settings().verify_ssl is (value in ON), value
+        assert in_example() is (value in ON), value
+    monkeypatch.delenv("ASPEN_VERIFY_SSL")
+    assert live_checks.load_settings().verify_ssl is True
+    assert in_example() is True
+    monkeypatch.setenv("ASPEN_VERIFY_SSL", "flase")
+    assert "ASPEN_VERIFY_SSL" in live_checks.load_settings()
+    with pytest.raises(SystemExit, match="ASPEN_VERIFY_SSL"):
+        in_example()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("ASPEN_TIMEOUT", "soon"), ("ASPEN_SERVER_TIMEZONE", "Not/A_Zone")]
+)
+def test_unusable_settings_are_named(monkeypatch, name, value, capsys):
+    monkeypatch.setenv(name, value)
+    assert check_read_speed.main([]) == 1
+    assert f"ERROR: {name} must be" in capsys.readouterr().out
+
+
+def test_every_script_reads_the_shared_settings():
+    """A script with its own reading of ASPEN_VERIFY_SSL could turn the check off by mistake."""
+    users = [p for p in SCRIPTS.glob("*.py") if "ASPEN_" in p.read_text(encoding="utf-8")]
+    assert len(users) == 8
+    for path in users:
+        source = path.read_text(encoding="utf-8")
+        assert ('getenv("ASPEN_VERIFY_SSL")' in source) == (path.name == "live_checks.py")
+        assert "load_settings(" in source
