@@ -292,6 +292,22 @@ ALICE = httpx.BasicAuth("alice", "a")
 BOB = httpx.BasicAuth("bob", "b")
 
 
+# One reply for the data request of any read and for the look-up of definitions
+ROW_OF_ANY_READ = {
+    "ts": "2025-01-01T00:00:00Z",
+    "name": "TAG1",
+    "value": 10.5,
+    "avg": 10.5,
+    "name->ip_input_value": 10.5,
+    "definition": "IP_AnalogDef",
+}
+READS: dict[str, dict[str, Any]] = {
+    "history": {"start": START, "end": END},
+    "aggregates": {"start": START, "end": END, "read_type": ReaderType.AVG},
+    "snapshot": {},
+}
+
+
 def _change_datasource(client: AspenClient, http: httpx.Client) -> None:
     client.datasource = "OTHER"
 
@@ -383,55 +399,32 @@ class TestAuthChangeDuringCall:
             assert len(entries) == 1
             assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
 
-    @pytest.mark.usefixtures("definitions_known")
+    @pytest.mark.parametrize("read_args", READS.values(), ids=READS)
+    @pytest.mark.parametrize(
+        ("auth", "header"),
+        [(ALICE, _basic("alice", "a")), (None, None)],
+        ids=["login", "no_login"],
+    )
     @respx.mock
-    def test_retries_keep_starting_credentials(self, mock_api, monkeypatch):
-        """A retried request is sent with the same auth as the first attempt."""
-        monkeypatch.setattr("aspy21.retry._sleep", lambda seconds: None)
-        client_ref: list = []
+    def test_every_request_of_a_read_sends_the_same_login(self, mock_api, auth, header, read_args):
+        """The repeated data request and the look-up of definitions included."""
         with (
-            httpx.Client(auth=ALICE) as http,
+            httpx.Client(auth=auth) as http,
             _client(cache=False, http_client=http, retries=1) as client,
         ):
-            client_ref.append(client)
 
-            def to_bob(client: AspenClient, http: httpx.Client) -> None:
+            def fail_once_and_switch(request: httpx.Request) -> httpx.Response:
+                if http.auth is BOB:
+                    return httpx.Response(200, json=[ROW_OF_ANY_READ])
                 http.auth = BOB
+                return httpx.Response(503)
 
-            route = mock_api.post(f"{BASE_URL}/SQL").mock(
-                side_effect=[
-                    _respond_after(to_bob, client_ref, http, httpx.Response(503)),
-                    httpx.Response(200, json=SQL_ROWS),
-                ]
-            )
-            client.read(["TAG1"], start=START, end=END)
+            route = mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=fail_once_and_switch)
+            assert client.read(["TAG1"], **read_args)
 
-        assert route.call_count == 2
-        for call in route.calls:
-            assert call.request.headers["Authorization"] == _basic("alice", "a")
-
-    @pytest.mark.usefixtures("definitions_known")
-    @respx.mock
-    def test_no_auth_call_sends_no_credentials(self, mock_api):
-        """Auth set on a shared client during an unauthenticated call is not sent by it."""
-        client_ref: list = []
-        with httpx.Client() as http, _client(cache=False, http_client=http) as client:
-            client_ref.append(client)
-
-            def to_bob(client: AspenClient, http: httpx.Client) -> None:
-                http.auth = BOB
-
-            route = mock_api.post(f"{BASE_URL}/SQL").mock(
-                side_effect=[
-                    _respond_after(to_bob, client_ref, http, httpx.Response(503)),
-                    httpx.Response(200, json=SQL_ROWS),
-                ]
-            )
-            client.retries = 1
-            client.read(["TAG1"], start=START, end=END)
-
-        assert route.call_count == 2
-        assert all("Authorization" not in call.request.headers for call in route.calls)
+        is_aggregate = "read_type" in read_args
+        sent = [call.request.headers.get("Authorization") for call in route.calls]
+        assert sent == [header] * (2 if is_aggregate else 3)
 
     @pytest.mark.parametrize("description", [None, "temp"])
     @respx.mock

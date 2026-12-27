@@ -162,6 +162,15 @@ def test_aggregates_query_converts_timestamps_to_ip21_format():
     assert "BETWEEN '21-Oct-26 13:35:59' AND '21-Oct-26 14:35:59'" in _cdata_sql(xml)
 
 
+def test_timestamp_of_every_month():
+    from aspy21.query_builder import sql_timestamp
+
+    names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    assert [sql_timestamp(f"2025-{month:02d}-09 08:07:06") for month in range(1, 13)] == [
+        f"09-{name}-25 08:07:06" for name in names
+    ]
+
+
 @pytest.mark.parametrize("loc", ["de_DE.UTF-8", "fr_FR.UTF-8", "pl_PL.UTF-8"])
 def test_timestamp_month_names_do_not_depend_on_locale(loc):
     import locale
