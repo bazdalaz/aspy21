@@ -288,6 +288,32 @@ class TestCredentialsInCacheKey:
             assert PASSWORD not in repr(entry)
 
 
+class TestOneIdentity:
+    """Cache keys, invalidate_cache() and the remembered tag types tell clients apart alike."""
+
+    @respx.mock
+    def test_new_part_counts_everywhere(self, mock_api, monkeypatch):
+        rows = [{**row, "definition": "IP_AnalogDef"} for row in SQL_ROWS]
+        route = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=rows))
+        _mock_browse(mock_api)
+        original = AspenClient._client_cache_identity
+        with _client(auth=("alice", "a")) as client:
+            client.read(["TAG1"], start=START, end=END)
+            client.search(tag="TEMP*")
+            assert route.call_count == 2  # values and definitions
+            monkeypatch.setattr(
+                AspenClient,
+                "_client_cache_identity",
+                lambda self, *args: {**original(self, *args), "new": "part"},
+            )
+            assert client.invalidate_cache(tags=["TAG1"]) == 0
+            client.read(["TAG1"], start=START, end=END)
+            assert route.call_count == 4
+            client.search(tag="TEMP*")
+            assert len(mock_api.calls) == 6
+            assert client.invalidate_cache(tags=["TAG1"]) == 1
+
+
 ALICE = httpx.BasicAuth("alice", "a")
 BOB = httpx.BasicAuth("bob", "b")
 

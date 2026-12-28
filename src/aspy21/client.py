@@ -358,7 +358,7 @@ class AspenClient:
 
         # Cached results are only shared with clients that send the same credentials.
         # Fixed for an own client; a provided one is checked each time (see
-        # _credentials_identity), as its auth can be replaced
+        # _call_auth), as its auth can be replaced
         self._auth_identity = _auth_identity(auth)
 
         self._fallback_auth = (
@@ -612,8 +612,10 @@ class AspenClient:
     ) -> dict[str, str | None]:
         """Return the server, datasource and credentials that cached results come from.
 
-        A cache can be shared across clients, so keys must tell servers, datasources
-        and users apart: results may depend on the user's permissions. Credentials are
+        The only place that says what sets clients apart: the keys of cached results,
+        invalidate_cache() and the remembered tag types all use it. A cache can be
+        shared across clients, so keys must tell servers, datasources and users apart:
+        results may depend on the user's permissions. Credentials are
         a keyed digest of a (user, password) tuple, or a token for an Auth object or
         provided http_client (shared only by clients using the same object), never the
         password itself.
@@ -623,10 +625,6 @@ class AspenClient:
             "datasource": self.datasource,
             "credentials": (call_auth or self._call_auth())[1],
         }
-
-    def _credentials_identity(self) -> str | None:
-        """Return the identity of the credentials requests are sent with now."""
-        return self._call_auth()[1]
 
     def _call_auth(self) -> tuple[Auth, str | None]:
         """Return the auth to send with every request of one call, and its identity.
@@ -1116,7 +1114,7 @@ class AspenClient:
 
         # Another thread may change the settings during the read: the definitions must come
         # from the server and datasource that the values come from
-        identity = (self.base_url, self.datasource, call_auth[1])
+        base_url, datasource = self.base_url, self.datasource
 
         # Select appropriate reader strategy
         for reader in self._readers:
@@ -1143,7 +1141,7 @@ class AspenClient:
         if not is_aggregate:
             with_data = {column for frame in frames for column in frame.columns}
             types, types_complete = self._read_tag_types(
-                [tag for tag in tags if tag in with_data], identity, call_auth[0]
+                [tag for tag in tags if tag in with_data], base_url, datasource, call_auth
             )
         # Numeric tags as numbers, text tags as stripped text (the server pads values)
         frames = numeric_tag_values(
@@ -1184,7 +1182,11 @@ class AspenClient:
         return result
 
     def _read_tag_types(
-        self, tags: list[str], identity: tuple[str, str, str | None], auth: Auth
+        self,
+        tags: list[str],
+        base_url: str,
+        datasource: str,
+        call_auth: tuple[Auth, str | None],
     ) -> tuple[dict[str, TagType], bool]:
         """Return the types of tags by their definition, asking IP.21 for the unknown ones.
 
@@ -1194,8 +1196,9 @@ class AspenClient:
 
         Args:
             tags: Tag names
-            identity: Server URL, datasource and credentials identity the values came from
-            auth: Auth to send (see _call_auth)
+            base_url: Server the values came from
+            datasource: Datasource the values came from
+            call_auth: Auth to send, and its identity (see _call_auth)
 
         Returns:
             Types by ``tag_key(name)``, without the tags the server does not know, and
@@ -1208,7 +1211,8 @@ class AspenClient:
                 error status counts as a rejection, as the data request has worked
             httpx.RequestError: For a connection failure or timeout, after any retries
         """
-        base_url, datasource, _ = identity
+        origin = {"base_url": base_url, "datasource": datasource}
+        identity = tuple({**self._client_cache_identity(call_auth), **origin}.values())
         types = TAG_TYPES.get(identity, map(tag_key, tags))
         unknown = [tag for tag in tags if tag_key(tag) not in types]
         if not unknown:
@@ -1227,7 +1231,7 @@ class AspenClient:
                 "POST",
                 f"{base_url}/SQL",
                 retries=self.retries,
-                auth=auth,
+                auth=call_auth[0],
                 content=xml,
                 headers={"Content-Type": "text/xml"},
             )

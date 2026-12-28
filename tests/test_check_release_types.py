@@ -304,9 +304,7 @@ def test_reply_without_definitions_shows_its_fields(run, rows, fields):
 
 def test_wrong_types_are_found(cr, run, monkeypatch):
     """Without the types, the values decide as they did before: the section must fail."""
-    monkeypatch.setattr(
-        cr.AspenClient, "_read_tag_types", lambda self, tags, identity, auth: ({}, True)
-    )
+    monkeypatch.setattr(cr.AspenClient, "_read_tag_types", lambda self, tags, *args: ({}, True))
 
     code, out = run(Server())
 

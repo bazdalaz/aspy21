@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable
 from enum import Enum
 
 from .errors import AspenSqlError
@@ -25,8 +25,9 @@ _DEFINITIONS = {
     "IP_DISCRETEDEF": TagType.TEXT,
 }
 
-# Server, datasource and credentials, as in the cache keys of results
-Identity = tuple[str | None, ...]
+# What sets clients apart, as in the cache keys of results: the values of
+# AspenClient._client_cache_identity()
+Identity = tuple[Hashable, ...]
 
 
 def parse_definitions(response: object) -> dict[str, TagType]:

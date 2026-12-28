@@ -511,8 +511,7 @@ class TestLookup:
     def test_tag_name_is_escaped(self, server):
         server.add("O'B&<", "IP_TextDef", ["1"])
         with new_client() as client:
-            auth, credentials = client._call_auth()
-            client._read_tag_types(["O'B&<"], (BASE_URL, "IP21", credentials), auth)
+            client._read_tag_types(["O'B&<"], BASE_URL, "IP21", client._call_auth())
 
         assert b"'O''B&<'" in server.lookup_requests[0].content
 
