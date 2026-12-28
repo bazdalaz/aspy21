@@ -1,9 +1,14 @@
 import re
+import sys
+from pathlib import Path
 
 import pytest
 import respx
 
 from aspy21.tag_types import TAG_TYPES, TagType, TagTypeStore
+
+# The scripts import their shared module from their own folder
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 
 
 def reply_name(name: str, query: str) -> str:

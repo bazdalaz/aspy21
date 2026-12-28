@@ -4,11 +4,22 @@ import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import httpx
 from dotenv import dotenv_values, load_dotenv
 
 from aspy21 import AspenClient, OutputFormat, configure_logging
+
+
+def verify_ssl_setting() -> bool:
+    """ASPEN_VERIFY_SSL: only false, 0, no and off turn the certificate check off."""
+    value = os.getenv("ASPEN_VERIFY_SSL", "").strip().lower()
+    if value not in ("", "true", "1", "yes", "on", "false", "0", "no", "off"):
+        sys.exit("ERROR: ASPEN_VERIFY_SSL must be true or false")
+    return value not in ("false", "0", "no", "off")
+
 
 # Load .env from project root
 env_path = Path(__file__).parent.parent / ".env"
@@ -18,7 +29,8 @@ for name, value in dotenv_values(env_path).items():
         print(f"WARNING: {name} is set in the environment and differs from .env; using it")
 load_dotenv(env_path)
 
-# Configure logging from ASPEN_LOG_LEVEL environment variable
+# Log level from the ASPEN_LOG_LEVEL environment variable, WARNING if it is not set.
+# INFO messages show the address of the server
 configure_logging()
 
 
@@ -33,7 +45,7 @@ password = os.getenv("ASPEN_PASSWORD")
 datasource = os.getenv("ASPEN_DATASOURCE", "")
 timeout = float(os.getenv("ASPEN_TIMEOUT", "60.0"))
 test_tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-verify_ssl = os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true"
+verify_ssl = verify_ssl_setting()
 server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
 
 # Validate required variables
@@ -52,9 +64,7 @@ assert base_url is not None
 assert username is not None
 assert password is not None
 
-print(f"Base URL: {base_url}")
-print(f"Username: {username}")
-print(f"Datasource: {datasource}\n")
+print(f"Server: {urlsplit(base_url).hostname}\n")
 
 # Basic Auth - works on all platforms
 # Using context manager (recommended) - automatically closes connection
@@ -103,9 +113,9 @@ except Exception as e:
     print("\n" + "=" * 80)
     print("ERROR!")
     print("=" * 80)
-    print(f"\n{type(e).__name__}: {e}\n")
-    import traceback
-
-    traceback.print_exc()
+    # The text of the error can hold the whole request URL
+    status = f": HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else ""
+    print(f"\n{type(e).__name__}{status}\n")
+    sys.exit(1)
 
 print("Done.\n")

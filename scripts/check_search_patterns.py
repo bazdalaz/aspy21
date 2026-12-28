@@ -19,27 +19,11 @@ import json
 import os
 import sys
 import urllib.parse
-from pathlib import Path
 
-from dotenv import load_dotenv
+from live_checks import Report, describe_error, load_settings, raw_sql
 
-from aspy21 import AspenClient, IncludeFields, configure_logging, query_builder
+from aspy21 import AspenClient, IncludeFields, query_builder
 from aspy21.retry import send
-
-load_dotenv(Path(__file__).parent.parent / ".env")
-configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
-
-failures: list[str] = []
-
-
-def check(name: str, ok: bool, detail: object = "") -> None:
-    print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
-    if not ok:
-        failures.append(name)
-
-
-def info(text: str) -> None:
-    print(f"  [INFO] {text}")
 
 
 def names(results: object) -> list[str]:
@@ -65,62 +49,36 @@ def raw_browse(client: AspenClient, datasource: str, pattern: str) -> list[str]:
     return [str(t.get("t", "")).upper() for t in raw_browse_entries(client, datasource, pattern)]
 
 
-def raw_sql(client: AspenClient, datasource: str, sql: str) -> str:
-    """Send SQL directly to the SQL endpoint and return the raw response text."""
-    xml = (
-        f'<SQL g="aspy21_check" t="SQLplus" ds={query_builder.xml_attr(datasource)} '
-        f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-        f'm="5" to="30" response="Record" s="1">'
-        f"{query_builder.cdata(sql)}</SQL>"
-    )
-    response = send(
-        client._client,
-        "POST",
-        f"{client.base_url}/SQL",
-        retries=client.retries,
-        content=xml,
-        headers={"Content-Type": "text/xml"},
-    )
-    return response.text
-
-
-def sql_description(client: AspenClient, datasource: str, tag: str) -> str:
-    """Return the tag's ip_description from a raw SQL query ("" if there is none)."""
+def sql_description(client: AspenClient, tag: str) -> str | None:
+    """Return the tag's ip_description from a raw SQL query, None if the tag is not found."""
     sql = (
-        "Select name, name->ip_description d from all_records "
+        f"Select {query_builder.name_column([tag])}, name->ip_description d from all_records "
         f"where name = {query_builder.sql_literal(tag)}"
     )
-    text = raw_sql(client, datasource, sql)
+    text = raw_sql(client, sql).text
     records = json.loads(text) if text.startswith("[") else []
     for record in records:
         if isinstance(record, dict) and str(record.get("name", "")).upper() == tag.upper():
             return str(record.get("d") or "")
-    return ""
+    return None
 
 
-def main() -> None:
-    base_url = os.getenv("ASPEN_BASE_URL")
-    datasource = os.getenv("ASPEN_DATASOURCE")
-    tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-    if not base_url or not datasource or not tags:
-        print("ERROR: set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS in .env")
-        sys.exit(1)
+def main() -> int:
+    settings = load_settings()
+    if isinstance(settings, str):
+        print(f"ERROR: {settings}")
+        return 1
+    r, datasource = Report(settings), settings.datasource
+    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
+    tag = next((t for t in settings.tags if "_" in t), settings.tags[0])
 
-    tag = next((t for t in tags if "_" in t), tags[0])
-    username, password = os.getenv("ASPEN_USERNAME"), os.getenv("ASPEN_PASSWORD")
+    r.emit(f"Server host: {settings.host}")
+    r.emit(f"Tag: {tag}")
 
-    print(f"Server: {base_url} ({datasource})")
-    print(f"Tag: {tag}")
-
-    with AspenClient(
-        base_url,
-        datasource=datasource,
-        auth=(username, password) if username and password else None,
-        verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
-    ) as client:
+    with r.run(), settings.client() as client:
         upper = tag.upper()
 
-        print("\n=== 1a. Browse server behaviour (raw patterns, no client filter)")
+        r.emit("\n=== 1a. Browse server behaviour (raw patterns, no client filter)")
         middle = tag[1:-1]
         for label, pattern in (
             ("exact name", tag),
@@ -131,10 +89,9 @@ def main() -> None:
             ("? for the second character", f"{tag[0]}?{tag[2:]}"),
         ):
             found = raw_browse(client, datasource, pattern)
-            info(
+            r.info(
                 f"{label} ({pattern!r}): {len(found)} results, "
                 f"tag {'found' if upper in found else 'NOT found'}"
-                + (f", e.g. {found[:3]}" if found else "")
             )
 
         # SQLplus wildcards are % (any run) and _ (one character): does Browse take them?
@@ -148,59 +105,60 @@ def main() -> None:
             hit = upper in found
             if replaced != "_":
                 underscore_hits.append(hit)
-            info(
+            r.info(
                 f"_ for one character ({pattern!r}): {len(found)} results, "
-                f"tag {'found' if hit else 'NOT found'}" + (f", e.g. {found[:3]}" if found else "")
+                f"tag {'found' if hit else 'NOT found'}"
             )
         for label, pattern in (
             ("% at the end", f"{tag[:-2]}%"),
             ("% in the middle", f"{tag[:3]}%{tag[-2:]}"),
         ):
             found = raw_browse(client, datasource, pattern)
-            info(
+            r.info(
                 f"{label} ({pattern!r}): {len(found)} results, "
                 f"tag {'found' if upper in found else 'NOT found'}"
-                + (f", e.g. {found[:3]}" if found else "")
             )
         if not underscore_hits:
-            info("_ as a Browse wildcard: undetermined (the replaced characters are _)")
+            r.info("_ as a Browse wildcard: undetermined (the replaced characters are _)")
         elif all(underscore_hits):
-            info("_ as a Browse wildcard: YES, _ matches one character")
+            r.info("_ as a Browse wildcard: YES, _ matches one character")
         elif any(underscore_hits):
-            info("_ as a Browse wildcard: MIXED, found by one probe only")
+            r.info("_ as a Browse wildcard: MIXED, found by one probe only")
         else:
-            info("_ as a Browse wildcard: NO, _ is not a one-character wildcard")
+            r.info("_ as a Browse wildcard: NO, _ is not a one-character wildcard")
 
         entries = raw_browse_entries(client, datasource, tag)
         entry = next((e for e in entries if str(e.get("t", "")).upper() == upper), None)
-        info(f"raw Browse entry for {tag}: {entry!r}")
-        info(f"Browse 'n' field: {entry.get('n') if entry else None!r}")
+        r.info(f"fields of the Browse entry for {tag}: {sorted(entry) if entry else 'no entry'}")
         try:
-            description = sql_description(client, datasource, tag)
+            description = sql_description(client, tag)
         except Exception as e:
-            description = ""
-            info(f"ip_description request failed: {type(e).__name__}: {e}")
+            description = None
+            r.check("SQL returns the tag", False, describe_error(e))
         else:
-            info(f"ip_description via SQL: {description!r}")
+            r.check("SQL returns the tag", description is not None)
+            r.info(f"ip_description via SQL: {description!r}")
 
-        print("\n=== 1b. Browse through search() (tag name only)")
+        r.emit("\n=== 1b. Browse through search() (tag name only)")
         found = names(client.search(tag))
-        check("exact name finds the tag", upper in found, f"{len(found)} results")
+        r.check("exact name finds the tag", upper in found, f"{len(found)} results")
         found = names(client.search(middle))
-        check(
+        r.check(
             f"pattern without wildcards matches as substring ({middle!r})",
             upper in found,
             f"{len(found)} results",
         )
         found = names(client.search(tag.lower()))
-        check("lower-case pattern finds the tag (case_sensitive=False)", upper in found)
+        r.check("lower-case pattern finds the tag (case_sensitive=False)", upper in found)
         found = names(client.search(tag.lower(), case_sensitive=True))
-        info(f"lower-case pattern with case_sensitive=True: {len(found)} results")
+        r.info(f"lower-case pattern with case_sensitive=True: {len(found)} results")
         found = names(client.search(f"{tag[:2]}*"))
-        check(f"wildcard pattern {tag[:2]!r}* finds the tag", upper in found)
+        r.check(f"wildcard pattern {tag[:2]!r}* finds the tag", upper in found)
         for pattern in (f"{tag[:-1]}?", f"{tag[0]}?{tag[2:]}"):
             found = names(client.search(pattern))
-            check(f"? matches one character ({pattern!r})", upper in found, f"{len(found)} results")
+            r.check(
+                f"? matches one character ({pattern!r})", upper in found, f"{len(found)} results"
+            )
         # Browse sends no descriptions: search() fetches them through SQL
         results = client.search(tag, include=IncludeFields.DESCRIPTION)
         got = next(
@@ -211,60 +169,58 @@ def main() -> None:
             ),
             None,
         )
-        check(
-            "search(include=DESCRIPTION) returns the ip_description from SQL",
-            got == description,
-            f"search {got!r}, SQL {description!r}",
-        )
+        name = "search(include=DESCRIPTION) returns the ip_description from SQL"
+        if description or got:
+            r.check(name, got == description, f"search {got!r}, SQL {description!r}")
+        else:
+            r.skip(name, "no description to compare")
 
-        print("\n=== 2. Description search (SQL LIKE)")
+        r.emit("\n=== 2. Description search (SQL LIKE)")
         # Browse returns no descriptions: the word to search for comes from ip_description
-        words = [w for w in description.split() if len(w) >= 3 and "*" not in w and "?" not in w]
+        text = description or ""
+        words = [w for w in text.split() if len(w) >= 3 and "*" not in w and "?" not in w]
         if not words:
-            info(f"{tag} has no usable description ({description!r}); section skipped")
+            r.skip("description search", f"{tag} has no usable description")
         else:
             word = words[0]
-            info(f"description {description!r}, searching for {word!r}")
+            r.info(f"description {description!r}, searching for {word!r}")
             found = names(client.search(tag, description=word))
-            check("tag pattern with _ and description word find the tag", upper in found)
+            r.check("tag pattern with _ and description word find the tag", upper in found)
             found = names(client.search(tag.lower(), description=word))
-            info(
+            r.info(
                 f"lower-case tag pattern with description: "
                 f"{'found' if upper in found else 'NOT found'} "
                 "(found = the server's LIKE ignores case in tag names)"
             )
             found = names(client.search(tag, description=word.swapcase()))
-            info(
+            r.info(
                 f"description in swapped case ({word.swapcase()!r}): "
                 f"{'found' if upper in found else 'NOT found'} "
                 "(found = the server's LIKE ignores case)"
             )
 
-        print("\n=== 3. LIKE ... ESCAPE")
+        r.emit("\n=== 3. LIKE ... ESCAPE")
         if "_" not in tag:
-            info("tag has no underscore; probe skipped")
+            r.skip("LIKE ... ESCAPE", "no underscore in the tag")
         else:
             head = tag[: tag.index("_")]
             pattern = query_builder.sql_literal(f"{head}!_%")
             sql = (
-                f"Select name from all_records where name like {pattern} escape '!' "
+                f"Select {query_builder.name_column([tag])} from all_records "
+                f"where name like {pattern} escape '!' "
                 f"and name = {query_builder.sql_literal(tag)}"
             )
             try:
-                text = raw_sql(client, datasource, sql)
+                text = raw_sql(client, sql).text
             except Exception as e:
-                info(f"ESCAPE request failed: {type(e).__name__}: {e}")
+                r.check("LIKE ... ESCAPE finds the tag", False, describe_error(e))
             else:
                 records = json.loads(text) if text.startswith("[") else []
                 supported = any(str(r.get("name", "")).upper() == upper for r in records)
-                info(
-                    f"ESCAPE {'supported' if supported else 'NOT supported'}; "
-                    f"raw response: {text[:200]}"
-                )
+                r.check("LIKE ... ESCAPE finds the tag", supported, f"{len(records)} rows")
 
-    print(f"\n{'All checks passed' if not failures else f'{len(failures)} check(s) failed'}")
-    sys.exit(1 if failures else 0)
+    return r.finish()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

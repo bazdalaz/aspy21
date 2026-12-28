@@ -110,6 +110,14 @@ def run_offline() -> None:
     check("B appears once", df["B"].dropna().tolist() == [20])
 
 
+def verify_ssl_setting() -> bool:
+    """ASPEN_VERIFY_SSL: only false, 0, no and off turn the certificate check off."""
+    value = os.getenv("ASPEN_VERIFY_SSL", "").strip().lower()
+    if value not in ("", "true", "1", "yes", "on", "false", "0", "no", "off"):
+        sys.exit("ERROR: ASPEN_VERIFY_SSL must be true or false")
+    return value not in ("false", "0", "no", "off")
+
+
 def live_read(base_url: str, tags: list[str], start: str, end: str) -> tuple[pd.DataFrame, list]:
     """Read the tags as a DataFrame and as JSON."""
     username, password = os.getenv("ASPEN_USERNAME"), os.getenv("ASPEN_PASSWORD")
@@ -118,7 +126,7 @@ def live_read(base_url: str, tags: list[str], start: str, end: str) -> tuple[pd.
         datasource=os.getenv("ASPEN_DATASOURCE") or None,
         auth=(username, password) if username and password else None,
         server_timezone=os.getenv("ASPEN_SERVER_TIMEZONE") or None,
-        verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
+        verify_ssl=verify_ssl_setting(),
     ) as client:
         df = client.read(
             tags, start=start, end=end, read_type=ReaderType.RAW, output=OutputFormat.DATAFRAME
@@ -144,8 +152,10 @@ def run_live(hours: float) -> None:
 
     try:
         df, records = live_read(base_url, tags, str(start), str(end))
-    except httpx.HTTPError as e:
-        check("live read", False, f"{type(e).__name__}: {e}")
+    except Exception as e:
+        # The text of the error can hold the whole request URL
+        status = f": HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else ""
+        check("live read", False, f"{type(e).__name__}{status}")
         return
 
     print(df.head(10))

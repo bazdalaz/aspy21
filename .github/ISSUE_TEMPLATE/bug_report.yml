@@ -8,6 +8,8 @@ body:
       value: |
         Thanks for taking the time to report a bug! Please fill out the information below to help us reproduce and fix the issue.
 
+        **This form is public.** Before you submit it, remove server names and addresses, data source names, user names, passwords, tag names, descriptions and process values from code, error messages, logs and screenshots. Made-up names such as `TAG1` are fine.
+
   - type: textarea
     id: description
     attributes:
@@ -21,7 +23,7 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: Provide a minimal code example that reproduces the issue.
+      description: Provide a minimal code example that reproduces the issue, with made-up server and tag names.
       placeholder: |
         ```python
         from aspy21 import AspenClient
@@ -47,7 +49,7 @@ body:
     id: actual
     attributes:
       label: Actual behavior
-      description: What actually happened? Include any error messages or stack traces.
+      description: What actually happened? Include any error messages or stack traces, without server names, users, passwords, tag names and values.
       placeholder: |
         Instead, I got this error:
         ```
@@ -93,7 +95,15 @@ body:
     id: additional
     attributes:
       label: Additional context
-      description: Add any other context about the problem here (e.g., Aspen server version, network configuration).
+      description: Add any other context about the problem here (e.g., Aspen server version).
       placeholder: We're connecting to Aspen InfoPlus.21 version...
     validations:
       required: false
+
+  - type: checkboxes
+    id: private-data
+    attributes:
+      label: Private data
+      options:
+        - label: I have removed server names, users, passwords, tag names and values
+          required: true

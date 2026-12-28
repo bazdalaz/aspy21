@@ -42,7 +42,7 @@ def restore_logging():
 
 
 @pytest.fixture
-def env(monkeypatch, tmp_path):
+def env(monkeypatch):
     settings = {
         "ASPEN_BASE_URL": BASE_URL,
         "ASPEN_USERNAME": "user",
@@ -54,9 +54,8 @@ def env(monkeypatch, tmp_path):
     }
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
-    env_file = tmp_path / ".env"
-    env_file.write_text("")
-    return env_file
+    # The settings come from the environment, never from the .env of the project
+    monkeypatch.setattr("live_checks.load_dotenv", lambda path: None)
 
 
 def sql_response(request: httpx.Request) -> httpx.Response:
@@ -83,7 +82,7 @@ def mock_server():
 
 
 def test_main_runs_every_section(check_release, env, mock_server, capsys):
-    code = check_release.main(["--env-file", str(env), "--days", "0.1", "--many-tags", "2"])
+    code = check_release.main(["--days", "0.1", "--many-tags", "2"])
     out = capsys.readouterr().out
     assert code in (0, 1)
     assert "=== Summary" in out
@@ -97,7 +96,7 @@ def test_main_runs_every_section(check_release, env, mock_server, capsys):
 
 
 def test_quick_and_section(check_release, env, mock_server, capsys):
-    code = check_release.main(["--env-file", str(env), "--quick", "--section", "client"])
+    code = check_release.main(["--quick", "--section", "client"])
     out = capsys.readouterr().out
     assert code in (0, 1)
     assert "[client]" in out
@@ -106,20 +105,19 @@ def test_quick_and_section(check_release, env, mock_server, capsys):
 
 def test_unknown_section_is_an_argument_error(check_release, env):
     with pytest.raises(SystemExit):
-        check_release.main(["--env-file", str(env), "--section", "nope"])
+        check_release.main(["--section", "nope"])
 
 
-def test_missing_settings(check_release, monkeypatch, tmp_path, capsys):
+def test_missing_settings(check_release, monkeypatch, capsys):
     for name in ("ASPEN_BASE_URL", "ASPEN_DATASOURCE", "ASPEN_TEST_TAGS"):
         monkeypatch.delenv(name, raising=False)
-    env_file = tmp_path / ".env"
-    env_file.write_text("")
-    assert check_release.main(["--env-file", str(env_file)]) == 1
+    monkeypatch.setattr("live_checks.load_dotenv", lambda path: None)
+    assert check_release.main([]) == 1
     assert "ERROR" in capsys.readouterr().out
 
 
 def test_redact(check_release):
-    report = check_release.Report(["pw1234", "user:pw1234"])
+    report = check_release.Report(secrets=["pw1234", "user:pw1234"])
     assert report.redact("auth user:pw1234 and pw1234") == "auth *** and ***"
 
 
@@ -127,7 +125,7 @@ def test_credentials_in_base_url_are_decoded(check_release, env, monkeypatch):
     monkeypatch.setenv("ASPEN_BASE_URL", "https://us%40er:p%3Aw%25@aspen.local/ProcessData")
     monkeypatch.delenv("ASPEN_USERNAME")
     monkeypatch.delenv("ASPEN_PASSWORD")
-    settings = check_release.load_settings(env)
+    settings = check_release.load_settings()
     assert (settings.username, settings.password) == ("us@er", "p:w%")
     assert settings.base_url == "https://aspen.local/ProcessData"
 
@@ -136,7 +134,7 @@ def test_no_server_timezone_branch_does_not_crash(
     check_release, env, mock_server, monkeypatch, capsys
 ):
     monkeypatch.delenv("ASPEN_SERVER_TIMEZONE")
-    check_release.main(["--env-file", str(env), "--section", "timezones"])
+    check_release.main(["--section", "timezones"])
     out = capsys.readouterr().out
     assert "section timezones stopped" not in out
     assert "aware start/end in this machine's zone" in out
@@ -156,13 +154,13 @@ def test_aggregate_tag_is_the_first_one_with_values(check_release, env, mock_ser
         return httpx.Response(200, json=records)
 
     mock_server.post(f"{BASE_URL}/SQL").mock(side_effect=only_tag_b)
-    check_release.main(["--env-file", str(env), "--section", "reads"])
+    check_release.main(["--section", "reads"])
     assert "aggregate tag: tag_b" in capsys.readouterr().out.lower()
 
 
 def test_aggregates_are_skipped_when_no_tag_returns_values(check_release, env, mock_server, capsys):
     mock_server.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
-    check_release.main(["--env-file", str(env), "--section", "reads"])
+    check_release.main(["--section", "reads"])
     out = capsys.readouterr().out
     assert "aggregate tag: none" in out
     assert "no test tag returned AVG values" in out
@@ -170,7 +168,7 @@ def test_aggregates_are_skipped_when_no_tag_returns_values(check_release, env, m
 
 
 def test_range_ends_one_hour_before_the_servers_now(check_release, env, mock_server, capsys):
-    check_release.main(["--env-file", str(env), "--section", "client"])
+    check_release.main(["--section", "client"])
     out = capsys.readouterr().out
     assert "ends 1 h before the server's now" in out
     assert "Checkout: " in out or not check_release.git_revision()
@@ -219,7 +217,7 @@ def raw_for(with_values, failing=()):
 def many_tags_out(check_release, env, mock_server, capsys, browse, sql):
     mock_server.get(url__startswith=f"{BASE_URL}/Browse").mock(side_effect=browse)
     mock_server.post(f"{BASE_URL}/SQL").mock(side_effect=sql)
-    check_release.main(["--env-file", str(env), "--section", "rowlimits", "--many-tags", "2"])
+    check_release.main(["--section", "rowlimits", "--many-tags", "2"])
     return capsys.readouterr().out
 
 
@@ -242,7 +240,8 @@ def test_many_tags_one_failing_tag_only_drops_itself(check_release, env, mock_se
     browse = BrowseHandler(["tag_bad", "tag_c", "tag_d"])
     sql = raw_for(["tag_c", "tag_d"], failing=["tag_bad"])
     out = many_tags_out(check_release, env, mock_server, capsys, browse, sql)
-    assert "read of tag_bad failed, tag dropped" in out
+    assert "read of found tag 1 failed, tag dropped" in out
+    assert "tag_bad" not in out
     assert "2 with values in the range" in out
 
 
@@ -261,7 +260,7 @@ def test_probe_survives_network_and_http_errors(check_release, env, mock_server,
         return sql_response(request)
 
     mock_server.post(f"{BASE_URL}/SQL").mock(side_effect=failing)
-    check_release.main(["--env-file", str(env), "--section", "reads"])
+    check_release.main(["--section", "reads"])
     out = capsys.readouterr().out
     assert "aggregate probe of tag_a failed" in out
     assert "aggregate tag: none" in out
@@ -272,7 +271,7 @@ def test_1990_aggregate_read_is_skipped_without_an_aggregate_tag(
     check_release, env, mock_server, capsys
 ):
     mock_server.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=[]))
-    check_release.main(["--env-file", str(env), "--section", "reads"])
+    check_release.main(["--section", "reads"])
     out = capsys.readouterr().out
     assert "SKIP" in out and "AVG over 1990" in out
 
@@ -286,7 +285,7 @@ def test_run_existing_leaves_out_the_website_check(check_release, monkeypatch):
 
     monkeypatch.setattr(check_release.subprocess, "run", fake_run)
 
-    check_release.run_existing(check_release.Report([]))
+    check_release.run_existing(check_release.Report())
 
     others = {p.name for p in SCRIPT.parent.glob("check_*.py")}
     others -= {"check_release.py", "check_site.py"}

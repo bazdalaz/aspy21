@@ -212,7 +212,7 @@ class Server:
 
 
 @pytest.fixture
-def run(cr, monkeypatch, tmp_path, capsys):
+def run(cr, monkeypatch, capsys):
     settings = {
         "ASPEN_BASE_URL": BASE_URL,
         "ASPEN_USERNAME": "someuser",
@@ -224,13 +224,13 @@ def run(cr, monkeypatch, tmp_path, capsys):
     }
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
-    env = tmp_path / ".env"
-    env.write_text("")
+    # The settings come from the environment, never from the .env of the project
+    monkeypatch.setattr("live_checks.load_dotenv", lambda path: None)
 
     def start(server: Server, *extra: str) -> tuple[int, str]:
         with respx.mock:
             respx.route(host="aspen.local").mock(side_effect=server)
-            arguments = ["--env-file", str(env), "--section", "types", *extra]
+            arguments = ["--section", "types", *extra]
             code = cr.main(arguments)
         out = capsys.readouterr().out
         return code, out[out.index("[types]") :]
@@ -265,7 +265,7 @@ def test_section_passes(run):
             200,
             json=[{"AtPD_ErrorCode": 1, "AtPD_ErrorString": "ANALOG1.PV at aspen.local denied"}],
         ),
-        httpx.Response(403),
+        httpx.Response(500),
     ],
 )
 def test_rejected_definitions_fail_without_naming_anything(run, reply):
@@ -278,7 +278,7 @@ def test_rejected_definitions_fail_without_naming_anything(run, reply):
     assert "[FAIL] the server answers the definition request" in out
     assert out.count("[FAIL]") == 1
     assert_nothing_named(out)
-    assert ("HTTP 403" in out) == (reply.status_code == 403)
+    assert ("HTTP 500" in out) == (reply.status_code == 500)
 
 
 @pytest.mark.parametrize(

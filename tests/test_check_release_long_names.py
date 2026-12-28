@@ -38,7 +38,7 @@ def restore_logging():
 
 
 @pytest.fixture
-def run(cr, monkeypatch, tmp_path, capsys):
+def run(cr, monkeypatch, capsys):
     settings = {
         "ASPEN_BASE_URL": BASE_URL,
         "ASPEN_USERNAME": "someuser",
@@ -50,13 +50,13 @@ def run(cr, monkeypatch, tmp_path, capsys):
     }
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
-    env = tmp_path / ".env"
-    env.write_text("")
+    # The settings come from the environment, never from the .env of the project
+    monkeypatch.setattr("live_checks.load_dotenv", lambda path: None)
 
     def start(server) -> tuple[int, str]:
         with respx.mock:
             respx.route(host="aspen.local").mock(side_effect=server)
-            arguments = ["--env-file", str(env), "--section", "longnames", "--log-level", "DEBUG"]
+            arguments = ["--section", "longnames", "--log-level", "DEBUG"]
             code = cr.main(arguments)
         out = capsys.readouterr().out
         out = out[out.index("[longnames]") :]
@@ -111,8 +111,9 @@ def test_skipped_without_a_long_name(run, server):
 
     code, out = run(server)
 
-    assert code == 0
+    assert code == 1
     assert "[SKIP] reads of a long name: Browse found none" in out
+    assert "FAILED: nothing was checked" in out
 
 
 def test_skipped_when_no_history_is_readable(run, server):

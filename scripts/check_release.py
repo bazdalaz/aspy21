@@ -8,11 +8,11 @@ grouped by section, then a summary; exits with 1 if any check failed.
 Features that some versions of the library lack are detected from the installed code and
 their checks are skipped with a reason, so the same script runs on any branch.
 
-Only queries and Browse requests are sent. The password, the username:password pair and its
-Basic-auth encoding are replaced with *** in every printed line, and only the server host is
-shown, so the output can be shared. "types", "longnames" and the _ and % checks of "search"
-use tags found by a search and print no value, and no name except as T1, T2, ...; the other
-checks print names and values.
+Only queries and Browse requests are sent. Users, passwords, the datasource, URLs and local
+folders are replaced in every printed line, also in the output of the other scripts, and
+replies of the server are shown by their structure only. What is shown: the host of the
+server, and names, descriptions and values of the tags in ASPEN_TEST_TAGS. Tags found by a
+search have a number instead of a name, and no values.
 
 Reads connection settings from .env in the project root (see .env.example): ASPEN_BASE_URL,
 ASPEN_USERNAME, ASPEN_PASSWORD, ASPEN_DATASOURCE, ASPEN_TEST_TAGS, and optionally
@@ -28,7 +28,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
 import inspect
 import itertools
 import logging
@@ -40,18 +39,36 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
+import live_checks
 import pandas as pd
-from dotenv import load_dotenv
+from live_checks import (
+    REFUSED,
+    ROOT,
+    Masker,
+    Settings,
+    child_environment,
+    connection_secrets,
+    day_start,
+    describe_error,
+    last_dst_change,
+    load_settings,
+    outline,
+    post_sql,
+    raw_sql,
+    server_timer,
+    short_path,
+)
+from measure_server_limits import sendable
 
 import aspy21
 import aspy21.client as client_module
@@ -65,17 +82,12 @@ from aspy21 import (
     IncludeFields,
     OutputFormat,
     ReaderType,
-    configure_logging,
     errors,
     query_builder,
 )
 from aspy21.readers import base_reader
+from aspy21.retry import send
 from aspy21.utils import server_now, tag_key
-
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-
-from measure_server_limits import Masker, connection_secrets, sendable  # noqa: E402
 
 NO_SUCH_TAG = "ASPY21_NO_SUCH_TAG_7Q"
 NO_SUCH_DATASOURCE = "aspy21_no_such_datasource"
@@ -94,57 +106,23 @@ SECTIONS = (
     "perf",
 )
 SLOW_SECTIONS = ("perf",)
-MAX_DETAIL = 1500
 
 
 # --- Output -----------------------------------------------------------------------------
 
 
-class Report:
-    """Prints check results with secrets removed and keeps the counts for the summary."""
+class Report(live_checks.Report):
+    """Groups check results by section and prints a summary."""
 
-    def __init__(self, secrets: list[str]) -> None:
-        # Longest first, so a password inside the user:password pair is not replaced alone
-        self.secrets = sorted({s for s in secrets if s}, key=len, reverse=True)
-        self.counts: Counter[str] = Counter()
-        self.failed: list[str] = []
+    def __init__(self, settings: Settings | None = None, secrets: Sequence[str] = ()) -> None:
+        super().__init__(settings, secrets)
         self.timings: list[tuple[str, float]] = []
         self.section_name = ""
 
-    def redact(self, text: str) -> str:
-        for secret in self.secrets:
-            text = text.replace(secret, "***")
-        return text
-
-    def emit(self, line: str = "") -> None:
-        print(self.redact(line), flush=True)
-
-    def _line(self, status: str, name: str, detail: object = "") -> None:
-        self.counts[status] += 1
-        text = str(detail)
-        if len(text) > MAX_DETAIL:
-            text = text[:MAX_DETAIL] + f"... ({len(text)} chars)"
-        self.emit(f"  [{status}] {name}" + (f": {text}" if text != "" else ""))
-
     def check(self, name: str, ok: bool, detail: object = "") -> bool:
-        self._line("PASS" if ok else "FAIL", name, detail)
-        if not ok:
-            self.failed.append(f"{self.section_name}: {name}")
+        if not super().check(name, ok, detail):
+            self.failed[-1] = f"{self.section_name}: {name}"
         return ok
-
-    def info(self, name: str, detail: object = "") -> None:
-        self._line("INFO", name, detail)
-
-    def skip(self, name: str, reason: str) -> None:
-        self._line("SKIP", name, reason)
-
-    @contextmanager
-    def guard(self, name: str) -> Iterator[None]:
-        """Run a block of checks; an exception is reported as a failed check `name`."""
-        try:
-            yield
-        except Exception as e:
-            self.check(name, False, f"{type(e).__name__}: {e}")
 
     @contextmanager
     def section(self, number: int, name: str, title: str) -> Iterator[None]:
@@ -165,67 +143,13 @@ class Report:
         )
         for name in self.failed:
             self.emit(f"  FAILED: {name}")
-        self.emit("  Result: " + ("FAIL" if self.failed else "PASS"))
-        return 1 if self.failed else 0
+        if not self.failed and not self.ok:
+            self.emit("  FAILED: nothing was checked")
+        self.emit("  Result: " + ("PASS" if self.ok else "FAIL"))
+        return self.exit_code
 
 
 # --- Settings, features and helpers ------------------------------------------------------
-
-
-@dataclass
-class Settings:
-    base_url: str  # without credentials
-    username: str
-    password: str
-    datasource: str
-    tags: list[str]
-    server_timezone: str | None
-    verify_ssl: bool
-    timeout: float
-
-    @property
-    def host(self) -> str:
-        return urlsplit(self.base_url).hostname or "?"
-
-    def secrets(self) -> list[str]:
-        if not self.password:
-            return []
-        pair = f"{self.username}:{self.password}"
-        encoded = base64.b64encode(pair.encode()).decode()
-        return [self.password, quote(self.password, safe=""), pair, encoded]
-
-
-def load_settings(env_file: Path) -> Settings | str:
-    """Read the settings from the environment and env_file; a string is an error message."""
-    load_dotenv(env_file)
-    raw_url = os.getenv("ASPEN_BASE_URL", "")
-    username = os.getenv("ASPEN_USERNAME", "")
-    password = os.getenv("ASPEN_PASSWORD", "")
-    parts = urlsplit(raw_url)
-    if parts.username is not None:
-        # Credentials in the URL: use them unless given separately, and keep them out of output
-        # Percent-encoded in the URL; the library decodes them the same way
-        username = username or unquote(parts.username)
-        password = password or unquote(parts.password or "")
-        netloc = parts.netloc.rsplit("@", 1)[1]
-        raw_url = urlunsplit(parts._replace(netloc=netloc))
-    tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-    datasource = os.getenv("ASPEN_DATASOURCE", "")
-    if not raw_url or not datasource or not tags:
-        return (
-            "set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS "
-            f"(and ASPEN_USERNAME, ASPEN_PASSWORD) in {env_file}"
-        )
-    return Settings(
-        base_url=raw_url,
-        username=username,
-        password=password,
-        datasource=datasource,
-        tags=tags,
-        server_timezone=os.getenv("ASPEN_SERVER_TIMEZONE") or None,
-        verify_ssl=os.getenv("ASPEN_VERIFY_SSL", "True").lower() == "true",
-        timeout=float(os.getenv("ASPEN_TIMEOUT", "60")),
-    )
 
 
 def has_param(func: Callable[..., Any], name: str) -> bool:
@@ -349,16 +273,7 @@ class Context:
 
     def make_client(self, **kwargs: Any) -> AspenClient:
         """A new client with the .env settings; keyword arguments override them."""
-        settings: dict[str, Any] = {
-            "auth": (self.s.username, self.s.password) if self.s.username else None,
-            "datasource": self.s.datasource,
-            "timeout": self.s.timeout,
-            "verify_ssl": self.s.verify_ssl,
-            "server_timezone": self.s.server_timezone,
-        }
-        settings.update(kwargs)
-        base_url = settings.pop("base_url", self.s.base_url)
-        return AspenClient(base_url, **settings)
+        return self.s.client(**kwargs)
 
     def read(self, tags: list[str], client: AspenClient | None = None, **kwargs: Any) -> Any:
         """Read over the default range as a DataFrame unless kwargs say otherwise."""
@@ -378,7 +293,7 @@ def pick_agg_tag(ctx: Context) -> str | None:
         try:
             df = ctx.read([candidate], read_type=ReaderType.AVG, interval=600)
         except Exception as e:  # a bad tag or a network error must not end the run
-            ctx.r.info(f"aggregate probe of {candidate} failed", f"{type(e).__name__}: {e}")
+            ctx.r.info(f"aggregate probe of {candidate} failed", describe_error(e))
             continue
         if candidate in df.columns and df[candidate].notna().any():
             return candidate
@@ -456,20 +371,6 @@ def wildcard_regex(pattern: str, case_sensitive: bool) -> re.Pattern[str]:
     return re.compile(body, re.DOTALL if case_sensitive else re.DOTALL | re.IGNORECASE)
 
 
-def last_dst_change(tz: str) -> pd.Timestamp | None:
-    """Local midnight starting the most recent past day with a UTC offset change."""
-    now = pd.Timestamp.now(tz=tz)
-    day = now.normalize()
-    for _ in range(400):
-        next_day = (day.tz_localize(None) + pd.Timedelta(days=1)).tz_localize(tz)
-        if day.utcoffset() != next_day.utcoffset() and next_day < now:
-            return day
-        day = (day.tz_localize(None) - pd.Timedelta(days=1)).tz_localize(
-            tz, ambiguous=False, nonexistent="shift_forward"
-        )
-    return None
-
-
 def last_fall_back(tz: str) -> tuple[pd.Timestamp, pd.Timedelta] | None:
     """Wall-clock start and length of the most recent past repeated (fall-back) hour."""
     now = pd.Timestamp.now(tz="UTC").floor("h")
@@ -486,19 +387,10 @@ def last_fall_back(tz: str) -> tuple[pd.Timestamp, pd.Timedelta] | None:
     return None
 
 
-def post_xml(ctx: Context, xml: str) -> httpx.Response:
-    """POST a SQL envelope with the main client's auth (read-only queries only)."""
-    response = ctx.client._client.post(
-        f"{ctx.client.base_url}/SQL", content=xml, headers={"Content-Type": "text/xml"}
-    )
-    response.raise_for_status()
-    return response
-
-
 def shape(response: httpx.Response) -> str:
     content_type = response.headers.get("content-type", "?")
     size = len(response.content)
-    return f"HTTP {response.status_code}, {content_type}, {size} bytes: {response.text[:200]!r}"
+    return f"HTTP {response.status_code}, {content_type}, {size} bytes: {outline(response.text)}"
 
 
 # --- 1. Client ---------------------------------------------------------------------------
@@ -506,9 +398,10 @@ def shape(response: httpx.Response) -> str:
 
 def section_client(ctx: Context) -> None:
     r, s = ctx.r, ctx.s
-    r.info("aspy21", f"{aspy21.__version__} from {aspy21.__file__}")
+    location = short_path(aspy21.__file__)
+    r.info("aspy21", f"{aspy21.__version__} from {location}")
     in_checkout = Path(aspy21.__file__).resolve().is_relative_to(ROOT)
-    r.check("aspy21 is imported from this checkout", in_checkout, aspy21.__file__)
+    r.check("aspy21 is imported from this checkout", in_checkout, location)
     for warning in ctx.construction_warnings:
         r.info("warning at construction", warning)
 
@@ -534,7 +427,7 @@ def section_client(ctx: Context) -> None:
         r.check("snapshot read with the auth tuple returns the tag", len(result) == 1, result)
 
     with r.guard("credentials in base_url"):
-        if not s.username:
+        if s.auth is None:
             r.skip("credentials in base_url", "ASPEN_USERNAME is not set")
         else:
             parts = urlsplit(s.base_url)
@@ -714,7 +607,7 @@ def section_reads(ctx: Context) -> None:
         df_counts = counts(df, tags)
         r.check(
             "same values per tag",
-            all(json_counts.get(t, 0) == df_counts[t] for t in tags),
+            bool(records) and all(json_counts.get(t, 0) == df_counts[t] for t in tags),
             df_counts,
         )
         values_json = [
@@ -817,7 +710,7 @@ def section_timezones(ctx: Context) -> None:
             aware = ctx.read([tag], start=start, end=end, **int_read)
             r.check(
                 "UTC start/end give the same values as naive server times",
-                aware == naive,
+                bool(naive) and aware == naive,
                 f"{len(aware)} vs {len(naive)}",
             )
         else:
@@ -848,7 +741,7 @@ def section_timezones(ctx: Context) -> None:
             )
             r.check(
                 "same wall-clock times with and without",
-                wall_clock(df.index) == wall_clock(naive_df.index),
+                len(df) > 0 and wall_clock(df.index) == wall_clock(naive_df.index),
             )
             records = ctx.read(
                 [tag], read_type=ReaderType.INT, interval=600, output=OutputFormat.JSON
@@ -871,9 +764,9 @@ def section_timezones(ctx: Context) -> None:
         if day is None:
             r.skip("aggregate over a DST change", f"no DST change in the last 400 days in {tz}")
             return
-        start = day.tz_localize(None)
+        start = day.tz_localize(None).normalize()
         end = start + pd.Timedelta(days=1)
-        hours = (end.tz_localize(tz) - day).total_seconds() / 3600
+        hours = (day_start(end, tz) - day).total_seconds() / 3600
         with ctx.log.capture() as sent:
             df = ctx.read([ctx.agg_tag], start=str(start), end=str(end), read_type=ReaderType.AVG)
         periods = [q.get("period_s", "?") for q in sent if q["endpoint"] == "SQL"]
@@ -951,7 +844,8 @@ def compare_with_alone(
     for tag in tags:
         alone = ctx.read([tag], **kwargs)
         a, b = series(together, tag), series(alone, tag)
-        ctx.r.check(f"{label} {tag}: same rows as read alone", a == b, f"{len(a)} vs {len(b)}")
+        name = f"{label} {tag}: same rows as read alone"
+        ctx.r.check(name, a == b, f"{len(a)} vs {len(b)}")
 
 
 def section_rowlimits(ctx: Context) -> None:
@@ -977,7 +871,7 @@ def section_rowlimits(ctx: Context) -> None:
                     **span,
                 )
                 what = "nonexistent tag" if tag == NO_SUCH_TAG else "tag without data in 1990"
-                r.info(f"{read_type} {what}, raw response", shape(post_xml(ctx, xml)))
+                r.info(f"{read_type} {what}, raw response", shape(post_sql(ctx.client, xml)))
 
     with r.guard(f"RAW limit={limit}"):
         if len(dense) < 2:
@@ -1002,7 +896,7 @@ def section_rowlimits(ctx: Context) -> None:
             try:
                 agg_counts[t] = counts(ctx.read([t], **agg_read), [t])[t]
             except AspenError as e:  # e.g. a text tag has no aggregates
-                r.info(f"AVG of {t}", f"{type(e).__name__}: {e}")
+                r.info(f"AVG of {t}", describe_error(e))
         agg_tags = [t for t, n in agg_counts.items() if n > limit]
         if len(agg_tags) < 2:
             r.skip(
@@ -1057,6 +951,7 @@ def section_rowlimits(ctx: Context) -> None:
             for t in names_of(ctx.client.search(pattern, limit=max(50, n * 5)))
             if not t.startswith("#") and " " not in t
         ]
+        r.hide_tags(candidates)
         many = tags_with_values(ctx, candidates[: min(n * 3, 60)], n)
         r.info("tags for the re-reads", f"{len(many)} with values in the range, from {pattern!r}")
         if len(many) < 2:
@@ -1091,7 +986,7 @@ def tags_with_values(ctx: Context, tags: list[str], wanted: int) -> list[str]:
         try:
             df = ctx.read([t], start=start)
         except Exception as e:
-            ctx.r.info(f"read of {t} failed, tag dropped", f"{type(e).__name__}: {e}")
+            ctx.r.info(f"read of {t} failed, tag dropped", describe_error(e))
             continue
         if t in df.columns and df[t].notna().any():
             found.append(t)
@@ -1111,7 +1006,7 @@ def read_many(
             seconds = time.perf_counter() - started
     except AspenError as e:
         # The server's tag mix, not the library: reported, not failed
-        r.info(f"{label}: the server rejected the read", f"{type(e).__name__}: {e}")
+        r.info(f"{label}: the server rejected the read", describe_error(e))
         return None
     got = counts(df, tags)
     r.info(label, f"{request_count(sent)}, {seconds:.1f}s, {sum(got.values())} values")
@@ -1136,20 +1031,22 @@ def section_search(ctx: Context) -> None:
 
     with r.guard("wildcards"):
         found = names_of(c.search(prefix, limit=100))
-        r.check(f"'*': {prefix!r} finds the tag", ci_in(tag, found), found[:10])
+        r.check(f"'*': {prefix!r} finds the tag", ci_in(tag, found), f"{len(found)} results")
         regex = wildcard_regex(prefix, case_sensitive=False)
         r.check(
             f"'*': every result matches {prefix!r}",
             all(regex.fullmatch(n) for n in found),
-            found[:10],
+            f"{len(found)} results",
         )
         one = tag[:-1] + "?"
         found = names_of(c.search(one, limit=100))
-        r.check(f"'?': {one!r} finds the tag", ci_in(tag, found), found[:10])
+        r.check(f"'?': {one!r} finds the tag", ci_in(tag, found), f"{len(found)} results")
         if len(tag) > 2:
             middle = tag[0] + "?" + tag[2:]
             found = names_of(c.search(middle, limit=100))
-            r.check(f"'?' inside: {middle!r} finds the tag", ci_in(tag, found), found[:10])
+            r.check(
+                f"'?' inside: {middle!r} finds the tag", ci_in(tag, found), f"{len(found)} results"
+            )
 
     with r.guard("substring"):
         part = tag[1:-1] if len(tag) > 3 else tag
@@ -1167,26 +1064,32 @@ def section_search(ctx: Context) -> None:
         found = names_of(c.search(tag, limit=100))
         if ctx.features[SEARCH_MAX_TAGS]:
             r.check(
-                "exact name comes first", bool(found) and found[0].lower() == tag.lower(), found[:5]
+                "exact name comes first",
+                bool(found) and found[0].lower() == tag.lower(),
+                f"{len(found)} results",
             )
         else:
-            r.info("exact name search", found[:5])
+            r.info("exact name search", f"{len(found)} results")
             r.skip("exact name comes first", f"no {SEARCH_MAX_TAGS} in this build")
 
     with r.guard("case_sensitive"):
         other = prefix.swapcase()
         found = names_of(c.search(other, limit=100))
-        r.check(f"case_sensitive=False: {other!r} finds the tag", ci_in(tag, found), found[:10])
+        r.check(
+            f"case_sensitive=False: {other!r} finds the tag",
+            ci_in(tag, found),
+            f"{len(found)} results",
+        )
         found = names_of(c.search(other, case_sensitive=True, limit=100))
         regex = wildcard_regex(other, case_sensitive=True)
         if ctx.features[SEARCH_PATTERNS]:
             r.check(
                 f"case_sensitive=True: every result matches {other!r} in case",
                 all(regex.fullmatch(n) for n in found),
-                found[:10],
+                f"{len(found)} results",
             )
         else:
-            r.info(f"case_sensitive=True with {other!r}", found[:10])
+            r.info(f"case_sensitive=True with {other!r}", f"{len(found)} results")
             r.skip("case_sensitive=True filters by case", f"no {SEARCH_PATTERNS} in this build")
 
     with r.guard("description search"):
@@ -1208,7 +1111,7 @@ def section_search(ctx: Context) -> None:
             r.check(
                 f"description {word!r} finds the tag",
                 ci_in(tag, names_of(found)),
-                names_of(found)[:10],
+                f"{len(found)} results",
             )
             r.check(
                 "every result's description contains the word",
@@ -1220,7 +1123,7 @@ def section_search(ctx: Context) -> None:
                 ci_in(tag, names_of(found)),
             )
             none = c.search(prefix, description="zzz_aspy21_no_such_text", limit=10)
-            r.check("description matching nothing returns []", none == [], none)
+            r.check("description matching nothing returns []", none == [], f"{len(none)} results")
 
     with r.guard("hybrid search"):
         hybrid = {
@@ -1232,7 +1135,8 @@ def section_search(ctx: Context) -> None:
         }
         if ctx.features[SEARCH_MAX_TAGS]:
             # limit is rows per tag; max_tags caps the tags
-            df = c.search(tag, max_tags=50, **hybrid)  # type: ignore[call-overload]
+            with LogCapture():  # messages can name the tags found
+                df = c.search(tag, max_tags=50, **hybrid)  # type: ignore[call-overload]
         else:
             # limit caps the tags as well: run only if the exact name matches at most 5
             matching = names_of(c.search(tag, limit=1000))
@@ -1243,29 +1147,35 @@ def section_search(ctx: Context) -> None:
                     f"{tag!r} matches {len(matching)} tags and limit caps tags in this build",
                 )
             else:
-                df = c.search(tag, **hybrid)
+                with LogCapture():
+                    df = c.search(tag, **hybrid)
         if df is not None:
             values = [
                 col for col in df.columns if not str(col).endswith(("_status", "_description"))
             ]
             r.check(
-                "hybrid search reads the tag", ci_in(tag, [str(v) for v in values]), values[:10]
+                "hybrid search reads the tag",
+                ci_in(tag, [str(v) for v in values]),
+                f"{len(values)} tags",
             )
             most = max(counts(df, values).values(), default=0)
             r.check("hybrid limit=5: at most 5 rows per tag", most <= 5, most)
         if ctx.features[SEARCH_MAX_TAGS]:
             broad = tag[:2] + "*"
-            df = c.search(
-                broad,
-                start=ctx.start,
-                end=ctx.end,
-                read_type=ReaderType.RAW,
-                limit=3,
-                max_tags=2,
-                output=OutputFormat.DATAFRAME,
-            )  # type: ignore[call-overload]
+            with LogCapture():  # messages can name the tags found
+                df = c.search(
+                    broad,
+                    start=ctx.start,
+                    end=ctx.end,
+                    read_type=ReaderType.RAW,
+                    limit=3,
+                    max_tags=2,
+                    output=OutputFormat.DATAFRAME,
+                )  # type: ignore[call-overload]
             r.check(
-                "hybrid max_tags=2 reads at most 2 tags", len(df.columns) <= 2, list(df.columns)
+                "hybrid max_tags=2 reads at most 2 tags",
+                len(df.columns) <= 2,
+                f"{len(df.columns)} tags",
             )
             df = c.search(
                 tag,
@@ -1279,7 +1189,7 @@ def section_search(ctx: Context) -> None:
             r.check(
                 "hybrid max_tags=1 with the exact name reads that tag",
                 [str(x).lower() for x in df.columns] == [tag.lower()],
-                list(df.columns),
+                f"{len(df.columns)} tags",
             )
         else:
             r.skip("hybrid max_tags", f"no {SEARCH_MAX_TAGS} in this build")
@@ -1480,7 +1390,7 @@ def section_cache(ctx: Context) -> None:
             )
 
     with r.guard("credentials and shared cache"):
-        if not s.username:
+        if s.auth is None:
             r.skip("credentials and shared cache", "ASPEN_USERNAME is not set")
             return
         shared = AspenCache(CacheConfig())
@@ -1526,15 +1436,6 @@ class Always503(httpx.BaseTransport):
         return httpx.Response(503, request=request)
 
 
-def raw_sql(ctx: Context, sql: str) -> httpx.Response:
-    xml = (
-        f'<SQL g="aspy21_release" t="SQLplus" ds={query_builder.xml_attr(ctx.s.datasource)} '
-        f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-        f'm="5" to="30" response="Record" s="1">{query_builder.cdata(sql)}</SQL>'
-    )
-    return post_xml(ctx, xml)
-
-
 def section_errors(ctx: Context) -> None:
     r, tag = ctx.r, ctx.tag
 
@@ -1547,23 +1448,25 @@ def section_errors(ctx: Context) -> None:
                 f"no error, {len(result)} records",
             )
         except AspenSqlError as e:
-            r.check("read with a bad datasource raises AspenSqlError", True, e)
+            r.check("read with a bad datasource raises AspenSqlError", True, describe_error(e))
         try:
             result = c.search(tag[:-1] + "*", limit=5)
             r.check(
-                "Browse with a bad datasource raises AspenBrowseError", False, f"no error: {result}"
+                "Browse with a bad datasource raises AspenBrowseError",
+                False,
+                f"no error, {len(result)} results",
             )
         except AspenBrowseError as e:
-            r.check("Browse with a bad datasource raises AspenBrowseError", True, e)
+            r.check("Browse with a bad datasource raises AspenBrowseError", True, describe_error(e))
         try:
             result = c.read([tag])
             r.info("SNAPSHOT with a bad datasource", f"no error: {result}")
         except AspenError as e:
-            r.info("SNAPSHOT with a bad datasource", f"{type(e).__name__}: {e}")
+            r.info("SNAPSHOT with a bad datasource", describe_error(e))
 
     with r.guard("bad SQL"):
-        response = raw_sql(ctx, "Select name from all_records where name = 'O'Brien'")
-        r.info("raw error response", response.text[:200])
+        response = raw_sql(ctx.client, "Select name from all_records where name = 'O'Brien'")
+        r.info("raw error response", outline(response.text))
         try:
             if ctx.features[EMPTY_BODY]:
                 errors.sql_response_json(response)  # type: ignore[attr-defined]
@@ -1574,14 +1477,19 @@ def section_errors(ctx: Context) -> None:
             r.check(
                 "bad SQL raises AspenSqlError with the server's message",
                 len(str(e)) > len("SQL API error: "),
-                e,
+                describe_error(e),
             )
 
     with r.guard("Browse response shape"):
         query = f"dataSource={quote(NO_SUCH_DATASOURCE)}&tag=*&max=1&getTrendable=0"
         url = f"{ctx.client.base_url}/Browse?{query}"
-        response = ctx.client._client.get(url)
-        r.info("raw Browse error response", f"HTTP {response.status_code}: {response.text[:200]}")
+        try:
+            response = send(ctx.client._client, "GET", url, retries=ctx.client.retries)
+        except httpx.HTTPStatusError as e:  # an HTTP status is an answer here
+            response = e.response
+        r.info(
+            "raw Browse error response", f"HTTP {response.status_code}: {outline(response.text)}"
+        )
 
     with r.guard("retries"):
         r.info("retries on the main client", ctx.client.retries)
@@ -1652,7 +1560,7 @@ def read_definitions(ctx: Context, names: list[str]) -> tuple[dict[str, str], fl
     builder = query_builder.SqlDefinitionQueryBuilder()  # type: ignore[attr-defined]
     xml = builder.build(tags=names, datasource=ctx.s.datasource)
     started = time.perf_counter()
-    records = errors.sql_response_json(post_xml(ctx, xml))
+    records = errors.sql_response_json(post_sql(ctx.client, xml))
     seconds = time.perf_counter() - started
     rows = records if isinstance(records, list) else []
     kinds = {key: kind for key, kind in definition_kinds(rows).items() if kind != "none"}
@@ -1768,14 +1676,14 @@ class ReplyLog:
 def run_masked(ctx: Context, name: str, check: Callable[[Context, Masker], None]) -> None:
     """Run checks on tags found by a search: nothing printed may name them or show a value."""
     r, s = ctx.r, ctx.s
-    masker = Masker(connection_secrets(s.base_url, s.datasource, s.username, s.password))
+    masker = Masker(connection_secrets(s))
     masker.add(s.tags)
     try:
         # The library's own log messages name tags: captured, not printed
         with LogCapture():
             check(ctx, masker)
     except Exception as e:
-        r.check(f"{name} stopped", False, f"{type(e).__name__}: {masker.error(str(e))}")
+        r.check(f"{name} stopped", False, describe_error(e, masker))
 
 
 def section_types(ctx: Context) -> None:
@@ -1802,11 +1710,7 @@ def check_types(ctx: Context, masker: Masker) -> None:
     try:
         kinds, seconds, reply = read_definitions(ctx, names)
     except (AspenError, httpx.HTTPStatusError) as e:
-        if isinstance(e, httpx.HTTPStatusError):
-            message = f"HTTP {e.response.status_code}"
-        else:
-            message = f"{type(e).__name__}: {masker.error(str(e))}"
-        r.check("the server answers the definition request", False, message)
+        r.check("the server answers the definition request", False, describe_error(e, masker))
         r.skip("types of values", "they are decided from the values without definitions")
         return
     count = Counter(kinds.values())
@@ -1971,7 +1875,7 @@ def works_without_width(ctx: Context, tag: str, read_type: ReaderType, span: dic
     )
     xml = builder.build([tag], datasource=ctx.s.datasource, read_type=read_type, **span)
     try:
-        errors.sql_response_json(post_xml(ctx, re.sub(r"name width \d+", "name", xml)))
+        errors.sql_response_json(post_sql(ctx.client, re.sub(r"name width \d+", "name", xml)))
     except AspenSqlError:
         return False
     return True
@@ -2056,33 +1960,6 @@ def check_long_names(ctx: Context, masker: Masker) -> None:
 # --- 10. Performance ---------------------------------------------------------------------
 
 
-@contextmanager
-def server_timer() -> Iterator[list[float]]:
-    """Add the time of each request, body included, to the yielded list."""
-    seconds: list[float] = []
-
-    def timed(original: Callable[..., Any]) -> Callable[..., Any]:
-        def timed_send(*args: Any, **kwargs: Any) -> Any:
-            started = time.perf_counter()
-            try:
-                return original(*args, **kwargs)
-            finally:
-                seconds.append(time.perf_counter() - started)
-
-        return timed_send
-
-    # Readers send the data requests, the client the ones for definitions
-    modules = (base_reader, client_module)
-    originals = [module.send for module in modules]
-    for module, original in zip(modules, originals, strict=True):
-        module.send = timed(original)  # type: ignore[assignment]
-    try:
-        yield seconds
-    finally:
-        for module, original in zip(modules, originals, strict=True):
-            module.send = original  # type: ignore[assignment]
-
-
 def section_perf(ctx: Context) -> None:
     r, tags = ctx.r, ctx.s.tags
     end = pd.Timestamp(ctx.end)
@@ -2107,7 +1984,7 @@ def section_perf(ctx: Context) -> None:
         df_counts = counts(df, tags)
         r.check(
             "same values per tag in both outputs",
-            all(json_counts.get(t, 0) == df_counts[t] for t in tags),
+            bool(records) and all(json_counts.get(t, 0) == df_counts[t] for t in tags),
             df_counts,
         )
         r.check(
@@ -2126,9 +2003,13 @@ def run_existing(r: Report) -> None:
     smoke = ROOT / "scripts" / "smoke_test.py"
     if smoke.exists():
         scripts.insert(0, smoke)
-    env = {**os.environ, "ASPEN_LOG_LEVEL": os.getenv("ASPEN_LOG_LEVEL_EXISTING", "WARNING")}
+    env = child_environment()
+    env["ASPEN_LOG_LEVEL"] = os.getenv("ASPEN_LOG_LEVEL_EXISTING") or "WARNING"
     for script in scripts:
         name = f"scripts/{script.name}"
+        if r.refused:
+            r.skip(name, "the server refused the login")
+            continue
         r.emit(f"  --- {name}")
         started = time.perf_counter()
         try:
@@ -2138,6 +2019,7 @@ def run_existing(r: Report) -> None:
                 env=env,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=1800,
                 check=False,
             )
@@ -2146,6 +2028,7 @@ def run_existing(r: Report) -> None:
             continue
         for line in (done.stdout + done.stderr).splitlines():
             r.emit(f"    | {line}")
+        r.refused = done.returncode == REFUSED
         seconds = time.perf_counter() - started
         r.check(
             f"{name} exits with 0", done.returncode == 0, f"exit {done.returncode}, {seconds:.1f}s"
@@ -2201,8 +2084,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--env-file",
         type=Path,
-        default=ROOT / ".env",
-        help="settings file (default .env in the project root)",
+        help="settings file, used instead of all ASPEN_* variables (default: the variables, "
+        "then .env in the project root)",
     )
     parser.add_argument(
         "--log-level",
@@ -2229,14 +2112,22 @@ def git_revision() -> str:
     return f"{commit} on {branch}" if commit else ""
 
 
+def new_client(settings: Settings, warnings: list[str]) -> AspenClient:
+    """A client with these settings; what the library logs meanwhile goes to warnings."""
+    with LogCapture() as captured:
+        client = settings.client()
+    warnings += captured.messages
+    return client
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     settings = load_settings(args.env_file)
     if isinstance(settings, str):
         print(f"ERROR: {settings}")
         return 1
-    configure_logging(args.log_level)
-    r = Report(settings.secrets())
+    r = Report(settings)
+    r.start_logging(args.log_level)
     features = detect_features()
 
     end = server_now(settings.server_timezone).tz_localize(None).floor("s") - timedelta(hours=1)
@@ -2246,7 +2137,7 @@ def main(argv: list[str] | None = None) -> int:
         sections = [s for s in sections if s not in SLOW_SECTIONS]
 
     r.emit("aspy21 release check")
-    r.emit(f"  aspy21 {aspy21.__version__} (installed metadata) from {aspy21.__file__}")
+    r.emit(f"  aspy21 {aspy21.__version__} (installed metadata) from {short_path(aspy21.__file__)}")
     revision = git_revision()
     if revision:
         r.emit(f"  Checkout: {revision}")
@@ -2266,16 +2157,8 @@ def main(argv: list[str] | None = None) -> int:
     for name, present in features.items():
         r.emit(f"  Feature {name}: {'yes' if present else 'no'}")
 
-    with LogCapture() as construction:
-        client = AspenClient(
-            settings.base_url,
-            auth=(settings.username, settings.password) if settings.username else None,
-            datasource=settings.datasource,
-            timeout=settings.timeout,
-            verify_ssl=settings.verify_ssl,
-            server_timezone=settings.server_timezone,
-        )
-    with client:
+    warnings: list[str] = []
+    with r.run(), new_client(settings, warnings) as client:
         ctx = Context(
             s=settings,
             r=r,
@@ -2285,7 +2168,7 @@ def main(argv: list[str] | None = None) -> int:
             log=RequestLog.attach(client),
             start=str(start),
             end=str(end),
-            construction_warnings=construction.messages,
+            construction_warnings=warnings,
         )
         ctx.agg_tag = pick_agg_tag(ctx) if set(sections) & {"reads", "timezones"} else None
         if ctx.agg_tag:
@@ -2298,7 +2181,9 @@ def main(argv: list[str] | None = None) -> int:
                 with r.section(number, name, title):
                     function(ctx)
 
-    if args.run_existing:
+    if args.run_existing and r.refused:
+        r.skip("existing check scripts", "the server refused the login")
+    elif args.run_existing:
         with r.section(len(SECTIONS) + 1, "existing", "Existing check scripts"):
             run_existing(r)
     return r.summary()
