@@ -27,6 +27,7 @@ from .auth import (
     _basic_identity,
     _object_token,
     _origin,
+    _parse_base_url,
     _split_url_credentials,
 )
 from .cache import AspenCache, CacheConfig
@@ -146,10 +147,12 @@ class AspenClient:
 
         Args:
             base_url: URL of the ProcessData REST API, ending in AtProcessDataREST.dll,
-                e.g. "https://server/ProcessData/AtProcessDataREST.dll"
+                e.g. "https://server/ProcessData/AtProcessDataREST.dll". Must start with
+                http:// or https://
             auth: Authentication as (username, password) tuple or httpx Auth object.
                   If None, no authentication is used. Credentials in base_url
-                  (http://user:password@server/...) are removed from the URL, so they
+                  (http://user:password@server/..., with special characters such as
+                  / ? # percent-encoded) are removed from the URL, so they
                   never appear in log messages or cache keys, and used as the tuple
                   when auth is not given (auth takes precedence, as in httpx). With a
                   provided http_client they are sent when it has no auth of its own.
@@ -192,7 +195,9 @@ class AspenClient:
         plain http:// base_url, in clear text; also when base_url is changed to one.
 
         Raises:
-            ValueError: If retries is negative or server_timezone is not a known zone
+            ValueError: If base_url is not an http or https URL with a host, or has
+                credentials with special characters that are not percent-encoded; if
+                retries is negative or server_timezone is not a known zone
             TypeError: If cache is not None, a bool, a CacheConfig or an AspenCache
 
         Examples:
@@ -337,7 +342,7 @@ class AspenClient:
     def base_url(self, value: str) -> None:
         # Credentials in the URL are only taken apart at init, where they become auth;
         # the message leaves out the URL, which would show the password
-        url = httpx.URL(value)
+        url = _parse_base_url(value)
         if url.userinfo:
             raise ValueError(
                 "base_url must not contain credentials when changed after creation; "

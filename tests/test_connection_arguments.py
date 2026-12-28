@@ -1,0 +1,172 @@
+"""The connection settings of the client: what is accepted, and what the errors tell."""
+
+from __future__ import annotations
+
+import logging
+import traceback
+from typing import Any
+
+import httpx
+import pytest
+
+from aspy21 import AspenClient, OutputFormat, ReaderType
+
+HOST = "aspen.local"
+BASE_URL = f"https://{HOST}/ProcessData/AtProcessDataREST.dll"
+PASSWORD = "S3cret"
+
+
+def error_of(kind: type[Exception], call, *args: Any, **kwargs: Any) -> str:
+    """Return the message of the error a call raises; no part of the password may be shown."""
+    with pytest.raises(kind) as caught:
+        call(*args, **kwargs)
+    error = caught.value
+    shown = "".join(traceback.format_exception(error))
+    assert PASSWORD not in shown
+    assert PASSWORD[:3] not in shown
+    # Nor in an exception that a traceback hides but an error tracker may read
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    return str(error)
+
+
+def test_settings_of_a_typical_caller(mock_api):
+    """All settings given by keyword, with empty credentials and an integer timeout."""
+    rows = [{"ts": "2025-01-01T00:00:00Z", "name": "T1", "value": 1.5}]
+    mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=rows))
+    mock_api.get(f"{BASE_URL}/Browse").mock(side_effect=httpx.ReadTimeout("slow"))
+
+    with AspenClient(
+        base_url=BASE_URL,
+        auth=("", ""),
+        timeout=60,
+        datasource="IP21",
+        cache=False,
+        server_timezone="Europe/Berlin",
+    ) as client:
+        df = client.read(
+            ["T1"],
+            start="2025-01-01 00:00:00",
+            end="2025-01-01 01:00:00",
+            read_type=ReaderType.RAW,
+            output=OutputFormat.DATAFRAME,
+        )
+        with pytest.raises(httpx.TimeoutException):
+            client.search("T*")
+        mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(401))
+        with pytest.raises(httpx.HTTPStatusError):
+            client.read(["T1"])
+
+    assert df["T1"].tolist() == [1.5]
+    request = mock_api.calls[0].request
+    assert request.headers["Authorization"] == "Basic Og=="
+    assert request.extensions["timeout"]["read"] == 60
+
+
+# --- base_url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"http://{HOST}/x.dll",
+        f"HTTPS://{HOST}/x.dll",
+        f"http://{HOST}:8080/x.dll",
+        f"http://{HOST}",
+        "http://127.0.0.1:1/x.dll",
+        "http://[::1]/x.dll",
+        "http://[::1]:8080/x.dll",
+        # No credentials can be meant: no colon, or an IPv6 host
+        f"http://{HOST}/site@plant/x.dll",
+        "http://[::1]:8080/site@plant/x.dll",
+        f"http://{HOST}:8080/site%40plant/x.dll",
+    ],
+)
+def test_valid_base_url_is_kept(url):
+    with AspenClient(url + "/", datasource="IP21") as client:
+        assert client.base_url == url
+        assert client.auth is None
+        client.base_url = url
+        assert client.base_url == url
+
+
+@pytest.mark.parametrize(
+    ("credentials", "expected"),
+    [
+        ("user:pass", ("user", "pass")),
+        ("user:", ("user", "")),
+        ("user", ("user", "")),
+        ("us%20er:pa%20ss", ("us er", "pa ss")),
+        ("user:a%2Fb%3Fc%23d%40e%3Af", ("user", "a/b?c#d@e:f")),
+        ("user:p@ss", ("user", "p@ss")),
+        ("DOMAIN%5Cuser:pass", ("DOMAIN\\user", "pass")),
+    ],
+)
+@pytest.mark.parametrize("host", [HOST, f"{HOST}:8080", "[::1]:8080"])
+def test_credentials_in_base_url_are_taken_out(credentials, expected, host):
+    with AspenClient(f"http://{credentials}@{host}/x.dll", datasource="IP21") as client:
+        assert client.auth == expected
+        assert client.base_url == f"http://{host}/x.dll"
+
+
+BAD_CREDENTIALS = [
+    f"http://svc:1/{PASSWORD}@{HOST}/x.dll",
+    f"http://svc:/{PASSWORD}@{HOST}/x.dll",
+    f"http://svc:{PASSWORD}/x@{HOST}/x.dll",
+    f"http://svc:1?{PASSWORD}@{HOST}/x.dll",
+    f"http://svc:{PASSWORD}?x@{HOST}/x.dll",
+    f"http://svc:1#{PASSWORD}@{HOST}/x.dll",
+    f"http://svc:{PASSWORD}#x@{HOST}/x.dll",
+    f"http://svc:x@y/{PASSWORD}@{HOST}/x.dll",
+    f"http://DOMAIN/svc:{PASSWORD}@{HOST}/x.dll",
+]
+BAD_URLS = [
+    f"svc:{PASSWORD}@{HOST}/x.dll",
+    f"{HOST}/x.dll",
+    f"https//svc:{PASSWORD}@{HOST}/x.dll",
+    f"https:/svc:{PASSWORD}@{HOST}/x.dll",
+    f" https://svc:{PASSWORD}@{HOST}/x.dll",
+    f"'https://svc:{PASSWORD}@{HOST}/x.dll'",
+    f"ftp://svc:{PASSWORD}@{HOST}/x.dll",
+    f"https://svc:{PASSWORD}",
+    f"https://svc:{PASSWORD}\n@{HOST}/x.dll",
+    f"https://svc:{PASSWORD}\ud800@{HOST}/x.dll",
+    "https://",
+    "https:///x.dll",
+    "",
+]
+
+
+@pytest.mark.parametrize("url", BAD_CREDENTIALS)
+def test_credentials_that_are_not_encoded(url, caplog):
+    with caplog.at_level(logging.DEBUG):
+        message = error_of(ValueError, AspenClient, url, datasource="IP21")
+        assert "Percent-encode" in message
+        assert "auth" in message
+        # Also when auth is given
+        assert message == error_of(ValueError, AspenClient, url, auth=("user", "x"))
+        with AspenClient(BASE_URL) as client:
+            assert message == error_of(ValueError, setattr, client, "base_url", url)
+            assert client.base_url == BASE_URL
+    assert PASSWORD not in caplog.text
+
+
+@pytest.mark.parametrize("url", BAD_URLS)
+def test_base_url_without_scheme_or_host(url, caplog):
+    with caplog.at_level(logging.DEBUG):
+        message = error_of(ValueError, AspenClient, url, datasource="IP21")
+        assert "https://server/ProcessData/AtProcessDataREST.dll" in message
+        with AspenClient(BASE_URL) as client:
+            assert message == error_of(ValueError, setattr, client, "base_url", url)
+            assert client.base_url == BASE_URL
+    assert PASSWORD not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "url", [None, 5, f"https://svc:{PASSWORD}@{HOST}/".encode(), httpx.URL(BASE_URL)]
+)
+def test_base_url_that_is_not_text(url):
+    message = error_of(ValueError, AspenClient, url, datasource="IP21")
+    assert message == f"base_url must be a string, got {type(url).__name__}"
+    with AspenClient(BASE_URL) as client:
+        assert message == error_of(ValueError, setattr, client, "base_url", url)
