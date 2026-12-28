@@ -317,22 +317,44 @@ def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
     return current_time(server_tz).replace(tzinfo=None)
 
 
-# pandas 2 localizes to a ZoneInfo one time after another, but to a zone name in one step
+# pandas 2 localizes to a ZoneInfo one time after another
 _SLOW_ZONEINFO = int(pd.__version__.split(".")[0]) < 3
+
+# Number of times from which it is worth looking for quarter hours with many of them
+_MANY_TIMES = 1000
+
+
+def _localize_by_quarter(index: pd.DatetimeIndex, zone: ZoneInfo) -> pd.DatetimeIndex | None:
+    """Return naive server times in their zone, asking it only once for each quarter hour.
+
+    None if there are few times for each quarter hour, or if clocks change in one of them.
+    """
+    if len(index) < _MANY_TIMES or index.hasnans:
+        return None
+    codes, quarters = index.floor("15min").factorize()
+    count = len(quarters)
+    if count * 8 > len(index):
+        return None
+    edges = pd.DatetimeIndex(quarters.append(quarters + pd.Timedelta(seconds=899)))
+    try:
+        aware = edges.tz_localize(zone, ambiguous="raise", nonexistent="raise")
+    except Exception:  # noqa: BLE001 - a repeated or skipped time; pandas 2 raises pytz errors
+        return None
+    offsets = edges - aware.tz_convert(None)
+    if not offsets[:count].equals(offsets[count:]):
+        return None
+    utc = (index - offsets[:count].take(codes)).tz_localize("UTC")
+    return utc.tz_convert(zone).rename(index.name)
 
 
 def _localize(
     index: pd.DatetimeIndex, server_tz: str | tzinfo, ambiguous: np.ndarray | Literal["raise"]
 ) -> pd.DatetimeIndex:
     """Return naive server times in their zone; skipped times become the end of the gap."""
-    if _SLOW_ZONEINFO and type(server_tz) is ZoneInfo and server_tz.key:
-        with suppress(KeyError):  # pandas does not know the name
-            fast = index.tz_localize(
-                server_tz.key, ambiguous=ambiguous, nonexistent="shift_forward"
-            ).tz_convert(server_tz)
-            # pandas 2 has its own rules for a name: other times mean that they differ
-            if fast.tz_localize(None).equals(index):
-                return fast
+    if _SLOW_ZONEINFO and isinstance(server_tz, ZoneInfo):
+        result = _localize_by_quarter(index, server_tz)
+        if result is not None:
+            return result
     return index.tz_localize(server_tz, ambiguous=ambiguous, nonexistent="shift_forward")
 
 

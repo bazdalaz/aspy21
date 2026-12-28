@@ -74,8 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reads of many tags take less time in the client: current values of 5,000 tags 0.12 s instead of
   0.59 s, history of 500 tags with 20 values each 0.11 s instead of 0.36 s as a DataFrame
 - The index of a DataFrame never has a `freq`. Some aggregate reads had one by accident
-- With pandas 2, a `ZoneInfo` as `server_timezone` is nearly as fast as the name of the zone: 116,400
-  rows take 0.23 s in the client instead of 0.58 s
+- With pandas 2, a `ZoneInfo` as `server_timezone` is as fast as the name of the zone: 116,400 rows
+  take 0.20 s in the client instead of 0.58 s, if clocks do not change between them
 
 ### Fixed
 - With `server_timezone`, values of the hour that is repeated when clocks go back get the right

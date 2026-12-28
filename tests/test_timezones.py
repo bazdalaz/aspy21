@@ -506,45 +506,83 @@ def test_time_since_the_end_is_real_time(mock_api, monkeypatch, now, end, cached
     assert route.call_count == (1 if cached else 2)
 
 
+@pytest.fixture
+def slow_zoneinfo(monkeypatch):
+    """The way that is taken with pandas 2, tested with every version."""
+    monkeypatch.setattr(utils, "_SLOW_ZONEINFO", True)
+
+
+def zone_with_rules_of(path: str, key: str) -> ZoneInfo:
+    with files("tzdata").joinpath("zoneinfo", *path.split("/")).open("rb") as file:
+        return ZoneInfo.from_file(file, key=key)
+
+
 ZONE_DAYS = [
     ("Europe/Berlin", ["2026-10-25", "2026-03-29", "2026-07-01", "1980-04-06"]),
     ("Europe/Dublin", ["2026-10-25", "2026-03-29"]),
     ("Australia/Lord_Howe", ["2026-04-05", "2026-10-04"]),
+    ("Europe/Amsterdam", ["1937-07-01"]),  # by 28 seconds
     ("Asia/Kolkata", ["2026-10-25"]),
 ]
 
 
+@pytest.mark.usefixtures("slow_zoneinfo")
 @pytest.mark.parametrize(("name", "days"), ZONE_DAYS)
 def test_zoneinfo_gives_the_same_times_as_pandas(name, days):
-    """All minutes of a day, also those that clocks skipped, with either choice for the repeated."""
+    """A day in steps of 10 seconds, also the times that clocks skipped, with either choice."""
     zone = ZoneInfo(name)
     for day in days:
-        index = pd.date_range(day, periods=24 * 60, freq="min")
-        for first in (True, False):
-            choice = np.full(len(index), first)
-            expected = index.tz_localize(zone, ambiguous=choice, nonexistent="shift_forward")
-            result = utils._localize(index, zone, choice)
-            pd.testing.assert_index_equal(result, expected)
-            assert cast(Any, result).tz is zone
+        whole = pd.date_range(day, periods=24 * 360, freq="10s", name="time")
+        for index in (whole, whole[1500:]):
+            for first in (True, False):
+                choice = np.full(len(index), first)
+                expected = index.tz_localize(zone, ambiguous=choice, nonexistent="shift_forward")
+                result = utils._localize(index, zone, choice)
+                pd.testing.assert_index_equal(result, expected)
+                assert cast(Any, result).tz is zone
 
 
-def test_zoneinfo_with_other_rules_than_its_name():
-    """The rules of the object count, not those that pandas has for the name."""
-    with files("tzdata").joinpath("zoneinfo", "America", "New_York").open("rb") as file:
-        zone = ZoneInfo.from_file(file, key="Europe/Berlin")
-    index = pd.date_range("2026-10-25", periods=48, freq="h")
+def test_quarter_hours_are_used_only_without_a_clock_change():
+    zone = ZoneInfo("Europe/Berlin")
+    day = pd.date_range("2026-10-25", periods=24 * 360, freq="10s")
 
-    result = utils._localize(index, zone, np.zeros(48, bool))
+    assert utils._localize_by_quarter(day[3 * 360 :], zone) is not None
+    assert utils._localize_by_quarter(day, zone) is None
+    assert utils._localize_by_quarter(day[::100], zone) is None  # few times
+    sparse = pd.date_range("2026-01-01", periods=2000, freq="h")
+    assert utils._localize_by_quarter(sparse, zone) is None
 
-    assert result.tz_localize(None).equals(index)
-    assert [t.utcoffset() for t in result] == [t.replace(tzinfo=zone).utcoffset() for t in index]
+
+@pytest.mark.usefixtures("slow_zoneinfo")
+@pytest.mark.parametrize(
+    ("rules", "key", "expected"),
+    [
+        ("Europe/Berlin", "Africa/Algiers", [2, 1]),  # clocks do not change in Algiers
+        ("Africa/Algiers", "Europe/Berlin", [1, 1]),
+    ],
+)
+def test_the_rules_of_a_zoneinfo_decide_not_its_name(rules, key, expected):
+    """Both passes of the repeated hour and the time after it, without a time before it."""
+    zone = zone_with_rules_of(rules, key)
+    seconds = [*range(7200, 10800, 2), *range(7200, 14400, 2)]
+    index = pd.Timestamp("2026-10-25") + pd.to_timedelta(seconds, unit="s")
+    guessed: list[str] = []
+
+    result = localize_server_index(
+        pd.DataFrame({"T1": range(len(index))}, index=index), zone, guessed=guessed
+    )
+
+    hours = [cast(Any, t).utcoffset().total_seconds() / 3600 for t in result.index]
+    assert hours == [expected[0]] * 1800 + [expected[1]] * 3600
+    assert guessed == []
 
 
-def test_zoneinfo_with_a_name_pandas_does_not_know():
+def test_zoneinfo_without_a_name():
     with files("tzdata").joinpath("zoneinfo", "Europe", "Berlin").open("rb") as file:
-        zone = ZoneInfo.from_file(file, key="Plant/Clock")
-    index = pd.DatetimeIndex(["2026-07-01 12:00"])
+        zone = ZoneInfo.from_file(file)
+    index = pd.date_range("2026-07-01", periods=2000, freq="s")
 
-    result = utils._localize(index, zone, "raise")
+    result = utils._localize_by_quarter(index, zone)
 
+    assert result is not None
     assert cast(Any, result[0]).utcoffset() == timedelta(hours=2)
