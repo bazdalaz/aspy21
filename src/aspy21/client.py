@@ -1019,8 +1019,8 @@ class AspenClient:
             limit: Maximum number of rows to return per tag (default: 100000). A warning
                 names the tags that reach it, also when the result comes from the cache:
                 their values after the last returned row are not read. For several tags,
-                the tags cut short by the shared query are read again together in further
-                queries. At least 1; a float must be a whole number (100.0).
+                the tags cut short by the shared query are read again in further queries.
+                At least 1; a float must be a whole number (100.0).
             output: Output format (default: JSON)
 
                 - JSON: Return as list of dictionaries

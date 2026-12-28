@@ -358,8 +358,8 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 ## Row limits
 
 `limit` applies to each tag. All tags are read in one query; if a tag has more than
-`limit` values in the range, the tags that query cut short are read again together in
-further queries, so each tag gets up to `limit` values. Reads below the limit take a
+`limit` values in the range, the tags that query cut short are read again in
+further queries, together where that is faster, so each tag gets up to `limit` values. Reads below the limit take a
 single query.
 
 The default is 100,000 rows per tag. When tags reach the limit, a warning names some of them and
