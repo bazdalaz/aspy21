@@ -44,11 +44,13 @@ def _row_count(response: object) -> int:
 def _record_names(response: object) -> list[object]:
     """Return the tag name of each record of a "Record" or "Original" format response."""
     if isinstance(response, list):
-        return [record.get("name") if isinstance(record, dict) else None for record in response]
+        return [record.get("name") for record in response]
     if isinstance(response, dict):
         data = response.get("data")
         if isinstance(data, list) and data and isinstance(data[0], dict):
-            cols = data[0].get("cols") or []
+            cols, rows = data[0].get("cols"), data[0].get("rows")
+            if not isinstance(cols, list) or not isinstance(rows, list):
+                return []
             index = next(
                 (
                     col.get("i")
@@ -58,7 +60,7 @@ def _record_names(response: object) -> list[object]:
                 None,
             )
             names: list[object] = []
-            for row in data[0].get("rows") or []:
+            for row in rows:
                 fields = row.get("fld") if isinstance(row, dict) else None
                 name = None
                 for field in fields if isinstance(fields, list) else []:

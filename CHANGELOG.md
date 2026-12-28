@@ -123,6 +123,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The status of a tag in RAW and INT reads no longer changes from `8` to `8.0` because of a null status
   after the row limit
 - A search pattern with thousands of `*` in a row is as fast as one with a single `*`
+- A reply that is not what IP.21 sends raises `AspenSqlError`, or `AspenBrowseError` for a search by
+  tag name: deeply nested JSON, rows that are not records or have no tag name, time or value field,
+  lists and objects in place of a value, and times that are none. Some of these raised
+  `RecursionError` or `TypeError`, others were skipped with a warning or read as "no data", and a
+  number as time gave a date in 1970
+- An error record between the rows of a reply raises `AspenSqlError`. Before, only the first and the
+  last record were checked, and the other rows were returned and cached
 
 ## [0.6.0] - 2026-12-26
 

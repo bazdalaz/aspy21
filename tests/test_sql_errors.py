@@ -209,21 +209,6 @@ def test_history_trailing_error_record_raises(mock_api, client):
         client.read(["T1"], **HISTORY, read_type=ReaderType.RAW)
 
 
-def test_history_nameless_records_warn(mock_api, client, caplog):
-    rows = [
-        {"ts": "2025-01-01T00:00:00Z", "name": "T1", "value": 1.0},
-        {"ts": "2025-01-01T00:01:00Z", "value": 2.0},
-        {"ts": "2025-01-01T00:02:00Z", "name": "", "value": 3.0},
-    ]
-    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=rows))
-
-    with caplog.at_level(logging.WARNING):
-        result = client.read(["T1"], **HISTORY, read_type=ReaderType.RAW)
-
-    assert len(result) == 1
-    assert "Skipped 2 record(s) without a tag name" in caplog.text
-
-
 @pytest.mark.parametrize(
     "body",
     [
@@ -296,15 +281,9 @@ class TestDescriptionSearchResponses:
 
         assert client.search(description="temp") == []
 
-    def test_malformed_rows_skipped_with_one_warning(self, mock_api, client, caplog):
-        rows = [
-            search_row("T1", "Temp 1"),
-            "text",
-            {"no_fld": True},
-            {"fld": [{"i": 0, "v": "T2"}]},
-            {"fld": ["a", "b"]},
-            search_row("T3", "Temp 3"),
-        ]
+    def test_nameless_rows_skipped_with_one_warning(self, mock_api, client, caplog):
+        nameless = {"fld": [{"i": 0, "v": None}, {"i": 1, "v": "Temp 2"}]}
+        rows = [search_row("T1", "Temp 1"), nameless, nameless, search_row("T3", "Temp 3")]
         body = {"data": [{"rows": rows}]}
         mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=body))
 
@@ -314,9 +293,7 @@ class TestDescriptionSearchResponses:
         assert result == ["T1", "T3"]
         warnings = [r for r in caplog.records if "Unexpected search rows" in r.getMessage()]
         assert len(warnings) == 1
-        message = warnings[0].getMessage()
-        assert "skipped 4 without a text name" in message
-        assert "e.g. text" in message
+        assert "skipped 2 without a text name" in warnings[0].getMessage()
 
 
 NO_DATA_RESULTS = [
@@ -412,15 +389,3 @@ def test_history_record_with_null_value_is_kept():
     frames, _ = SqlHistoryResponseParser().parse(rows, ["T1"], include_status=False, max_rows=10)
 
     assert len(frames[0]) == 1
-
-
-def test_snapshot_skips_non_record_items(mock_api, client, caplog):
-    """Previously raised AttributeError for a null item."""
-    rows = [None, "text", {"name": "T1", "name->ip_input_value": 5.0}]
-    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=rows))
-
-    with caplog.at_level(logging.WARNING):
-        result = client.read(["T1"])
-
-    assert [record["value"] for record in result] == [5.0]
-    assert "Skipped 2 non-record item(s) in snapshot SQL response" in caplog.text

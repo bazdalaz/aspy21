@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import compress, repeat
+from operator import contains
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,13 +44,21 @@ def raise_for_sql_error(payload: object) -> None:
         payload: Parsed JSON response
 
     Raises:
-        AspenSqlError: If the response contains an error
+        AspenSqlError: If the response contains an error, or is a list with anything but
+            records in it
     """
     candidates: list[object] = []
     if isinstance(payload, list):
-        # Errors come back as a single record, alone or after partial rows: check the
-        # first and the last record rather than scanning large result sets
-        candidates = payload[:1] + (payload[-1:] if len(payload) > 1 else [])
+        # A reply can have more than 100,000 records: no Python code runs per record
+        others = set(map(type, payload)) - {dict}
+        if others:
+            kinds = ", ".join(sorted(kind.__name__ for kind in others))
+            message = f"Unexpected SQL response: expected records, got {kinds}"
+            # The cause sets a strange reply apart from an error that the server reports
+            raise AspenSqlError(message) from TypeError(kinds)
+        # An error is a record of its own, alone or among rows
+        errors = compress(payload, map(contains, payload, repeat("AtPD_ErrorCode")))
+        candidates = [next(errors, None), *payload[:1], *payload[-1:]]
     elif isinstance(payload, dict):
         candidates = [payload]
         data = payload.get("data")
@@ -109,14 +119,19 @@ def sql_response_json(response: httpx.Response) -> object | None:
         Parsed JSON, or None for an empty body
 
     Raises:
-        AspenSqlError: If the body is not JSON or reports an error
+        AspenSqlError: If the body is not JSON or is nested too deeply, reports an error, or
+            is a list with anything but records in it
     """
     if not response.content or response.headers.get("content-length") == "0":
         return None
     try:
         payload = response.json()
+        raise_for_sql_error(payload)
+    except AspenSqlError:
+        raise
     except ValueError as e:
         message = f"SQL endpoint returned non-JSON response: {response.text[:200]!r}"
         raise AspenSqlError(message) from e
-    raise_for_sql_error(payload)
+    except RecursionError as e:
+        raise AspenSqlError("Unexpected SQL response: nested too deeply") from e
     return payload

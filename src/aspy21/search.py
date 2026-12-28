@@ -164,15 +164,12 @@ def _exact_first(found: list[FoundTag], tag: str, *, case_sensitive: bool) -> li
     return sorted(found, key=lambda result: not is_exact(result[0]))
 
 
-def _warn_unexpected(
-    kind: str, skipped: int, blank_descriptions: int, *, example: object = None
-) -> None:
+def _warn_unexpected(kind: str, skipped: int, blank_descriptions: int) -> None:
     """Log one warning for search results with a name or description that is not text."""
     if skipped or blank_descriptions:
         logger.warning(
             f"Unexpected {kind}s: skipped {skipped} without a text name, "
             f"read {blank_descriptions} non-text description(s) as empty"
-            + (f", e.g. {example}" if example is not None else "")
         )
 
 
@@ -202,38 +199,47 @@ def _result_rows(payload: Any, kind: str) -> list:
         raise AspenSqlError(
             f"Unexpected {kind} response: result set is {type(result_set).__name__}"
         )
-    return result_set.get("rows") or []
+    rows = result_set.get("rows", [])
+    if not isinstance(rows, list):
+        raise AspenSqlError(f"Unexpected {kind} response: 'rows' is {type(rows).__name__}")
+    return rows
 
 
-def _parse_rows(rows: list, invalid_rows: list[object]) -> tuple[list[FoundTag], int]:
+def _parse_rows(rows: list, kind: str) -> tuple[list[FoundTag], int, int]:
     """Return the name and description of each row of a SQL reply.
 
     Args:
         rows: Rows with an array "fld" of {"i": index, "v": value}: name, then description
-        invalid_rows: Gets the rows without a text name, which are left out
+        kind: What the reply answers, for the error messages
 
     Returns:
-        Names and descriptions, and the number of descriptions that are not text (read
-        as "", like a missing one)
+        Names and descriptions, the number of rows without a text name, which are left out,
+        and the number of descriptions that are not text (read as "", like a missing one)
+
+    Raises:
+        AspenSqlError: If a row does not have the expected structure, or if no row has a name
     """
     found: list[FoundTag] = []
-    blank_descriptions = 0
+    nameless = blank_descriptions = 0
     for row in rows:
         fields = row.get("fld") if isinstance(row, dict) else None
         if (
             not isinstance(fields, list)
             or len(fields) < 2
             or not all(isinstance(field, dict) for field in fields[:2])
-            or not isinstance(fields[0].get("v"), str)
         ):
-            invalid_rows.append(row)
+            raise AspenSqlError(f"Unexpected {kind} response: row without 'fld' list of 2 fields")
+        if not isinstance(fields[0].get("v"), str):
+            nameless += 1
             continue
         description = fields[1].get("v")
         if description is not None and not isinstance(description, str):
             blank_descriptions += 1
             description = None
         found.append((fields[0]["v"], description or ""))
-    return found, blank_descriptions
+    if rows and not found:
+        raise AspenSqlError(f"Unexpected {kind} response: no row has a tag name")
+    return found, nameless, blank_descriptions
 
 
 def search_by_description(
@@ -278,25 +284,19 @@ def search_by_description(
             logger.info("SQL search returned 0 results")
             return []
         if not _has_data_list(data):
-            logger.debug(f"Full response: {data}")
+            logger.debug(f"Response content (first 500 chars): {response.text[:500]}")
         rows = _result_rows(data, "SQL search")
         if not rows:
             logger.info("SQL search returned 0 results")
             return []
         logger.debug(f"Found {len(rows)} rows in SQL response")
 
-        invalid_rows: list[object] = []
-        parsed, blank_descriptions = _parse_rows(rows, invalid_rows)
+        parsed, nameless, blank_descriptions = _parse_rows(rows, "SQL search")
         name_matches = pattern_matcher(tag, case_sensitive=case_sensitive)
         description_matches = pattern_matcher(description)
         found = [row for row in parsed if name_matches(row[0]) and description_matches(row[1])]
 
-        _warn_unexpected(
-            "search row",
-            len(invalid_rows),
-            blank_descriptions,
-            example=invalid_rows[0] if invalid_rows else None,
-        )
+        _warn_unexpected("search row", nameless, blank_descriptions)
         full_width = sum(len(name) >= MAX_NAME_LENGTH for name, _ in found)
         if full_width:
             # A longer name comes back cut to this length; the reply does not tell which
@@ -325,17 +325,25 @@ def _browse_entries(response: httpx.Response) -> list:
     except ValueError as e:
         message = f"Browse response is not JSON: {response.text[:200]!r}"
         raise AspenBrowseError(message) from e
+    except RecursionError as e:
+        raise AspenBrowseError("Unexpected Browse response: nested too deeply") from e
 
+    # Not an empty result: reporting "no tags" would hide a broken response
+    unexpected = f"Unexpected Browse response: {response.text[:200]}"
     if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
-        # Not an empty result: reporting "no tags" would hide a broken response
-        raise AspenBrowseError(f"Unexpected Browse response: {str(data)[:200]}")
+        raise AspenBrowseError(unexpected)
     data_obj = data["data"]
 
     result = data_obj.get("result")
     if isinstance(result, dict) and result.get("er", 0) != 0:
-        raise AspenBrowseError(f"Browse API error: {result.get('es', 'Unknown error')}")
+        message = result.get("es")
+        message = message if message and isinstance(message, str) else "Unknown error"
+        raise AspenBrowseError(f"Browse API error: {message}")
 
     if "tags" not in data_obj:
+        if not isinstance(result, dict) or "er" not in result:
+            # A search without a match reports success: {"result": {"er": 0, ...}}
+            raise AspenBrowseError(unexpected)
         logger.warning("No 'tags' key in response - search returned no results")
         return []
     entries = data_obj["tags"]
@@ -375,7 +383,8 @@ def browse_tags(
         found: list[FoundTag] = []
         invalid = 0
         blank_descriptions = 0
-        for entry in _browse_entries(response):
+        entries = _browse_entries(response)
+        for entry in entries:
             if not isinstance(entry, dict):
                 raise AspenBrowseError(
                     f"Unexpected Browse response: tag entry is {type(entry).__name__}"
@@ -393,6 +402,8 @@ def browse_tags(
             if name_matches(name):
                 found.append((name, description or ""))
 
+        if invalid and invalid == len(entries):
+            raise AspenBrowseError("Unexpected Browse response: no entry has a tag name")
         _warn_unexpected("Browse tag", invalid, blank_descriptions)
         logger.info(f"Found {len(found)} matching tags")
         return found
@@ -437,8 +448,7 @@ def fetch_descriptions(server: SearchServer, names: list[str]) -> dict[str, str]
         )
         names = [name for name in names if len(name) <= MAX_NAME_LENGTH]
     builder = SqlDescriptionQueryBuilder()
-    invalid_rows: list[object] = []
-    blank_descriptions = 0
+    nameless = blank_descriptions = 0
     for chunk in chunked(names, DESCRIPTION_CHUNK):
         xml = builder.build(tags=chunk, datasource=server.datasource)
         logger.info(f"SQL request: POST {server.sql_url} (descriptions of {len(chunk)} tags)")
@@ -447,13 +457,9 @@ def fetch_descriptions(server: SearchServer, names: list[str]) -> dict[str, str]
         if data is None or is_no_data_result(data):
             logger.info("Description query returned no rows")
             continue
-        found, blank = _parse_rows(_result_rows(data, "description"), invalid_rows)
+        found, skipped, blank = _parse_rows(_result_rows(data, "description"), "description")
+        nameless += skipped
         blank_descriptions += blank
         descriptions.update((tag_key(name), description) for name, description in found)
-    _warn_unexpected(
-        "description row",
-        len(invalid_rows),
-        blank_descriptions,
-        example=invalid_rows[0] if invalid_rows else None,
-    )
+    _warn_unexpected("description row", nameless, blank_descriptions)
     return descriptions

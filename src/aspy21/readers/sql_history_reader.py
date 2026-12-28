@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from typing import TYPE_CHECKING
+from operator import itemgetter
+from typing import TYPE_CHECKING, cast
 
 import pandas as pd
 
@@ -118,11 +119,9 @@ class SqlHistoryReader(BaseReader):
                 warn_missing=warn_missing,
             )
             # Records per requested tag, before the parser cuts each tag to max_rows
-            returned = Counter(
-                tag_key(record.get("name"))
-                for record in (records if isinstance(records, list) else [])
-                if isinstance(record, dict) and record.get("name")
-            )
+            returned: Counter[str] = Counter()
+            for name, count in Counter(map(itemgetter("name"), cast(list, records))).items():
+                returned[tag_key(name)] += count
             return frames, descriptions, {tag: returned[tag_key(tag)] for tag in parse_tags}
 
         frames, tag_descriptions = self._read_capped(tags, max_rows, query, parse, notes)

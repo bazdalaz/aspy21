@@ -63,10 +63,9 @@ class TestSqlSnapshotResponseParser:
         assert warnings(caplog) == ["No data in snapshot SQL response"]
 
     def test_only_records_of_requested_tags_are_used(self):
-        """Records without a name or of another tag are left out; columns as requested."""
+        """Records of another tag are left out; columns as requested."""
         df, descriptions = SqlSnapshotResponseParser().parse(
             response=[
-                {"name->ip_input_value": 10.5, "name->ip_description": "No name"},
                 {"name": "TAG1", "name->ip_input_value": 10.0, "name->ip_description": "One"},
                 {"name": "TAG2", "name->ip_input_value": 20.0, "name->ip_description": "Two"},
                 {"name": "TAG3", "name->ip_input_value": 30.0, "name->ip_description": None},
@@ -181,17 +180,6 @@ class TestSqlHistoryResponseParser:
 class TestSqlAggregatesResponseParser:
     """Tests for SqlAggregatesResponseParser - most critical for coverage."""
 
-    def test_items_that_are_not_records(self, caplog):
-        """Anything but a record in the list is skipped with a warning."""
-        frames, _ = SqlAggregatesResponseParser().parse(
-            response=[1, {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "avg": 10.5}, None],
-            tag_names=["TAG1"],
-            value_column="avg",
-            max_rows=1000,
-        )
-        assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
-        assert warnings(caplog) == ["Skipped 2 non-record item(s) in SQL aggregates response"]
-
     def test_response_missing_data_field(self):
         """Test when response dict has no 'data' field: an error, not an empty result."""
         parser = SqlAggregatesResponseParser()
@@ -258,52 +246,6 @@ class TestSqlAggregatesResponseParser:
             response=response, tag_names=["TAG1"], value_column="avg", max_rows=1000
         )
         assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
-
-    @pytest.mark.parametrize(
-        ("bad_row", "message", "count"),
-        [
-            (
-                {"other": "data"},
-                "Skipped 1 row(s) with invalid structure, e.g. {'other': 'data'}",
-                1,
-            ),
-            (
-                {"fld": [{"i": 0, "v": None}, {"i": 1, "v": "TAG1"}, {"i": 2, "v": 9.5}]},
-                "Skipped 1 record(s) without timestamp for TAG1",
-                2,
-            ),
-        ],
-        ids=["no_fields", "null_timestamp"],
-    )
-    def test_bad_row_is_skipped(self, caplog, bad_row, message, count):
-        """The rows around a bad one are used; a record of the tag counts for the row limit."""
-        frames, _, counts = SqlAggregatesResponseParser().parse_counted(
-            response=_aggregates_response([bad_row, _row("2025-01-01T00:00:00Z", value=10.5)]),
-            tag_names=["TAG1"],
-            value_column="avg",
-            max_rows=1000,
-        )
-        assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
-        assert counts == {"TAG1": count}
-        assert warnings(caplog) == [message]
-
-    def test_missing_value_column(self, caplog):
-        """A reply with another value than the one asked for gives no values."""
-        frames, _, counts = SqlAggregatesResponseParser().parse_counted(
-            response=_aggregates_response([_row("2025-01-01T00:00:00Z", value=10.5)]),
-            tag_names=["TAG1"],
-            value_column="max",
-            max_rows=1000,
-        )
-        assert frames == []
-        assert counts == {"TAG1": 1}
-        assert warnings(caplog) == [
-            (
-                "Skipped 1 record(s) without value column 'max' for TAG1, "
-                "e.g. fields ['ts', 'name', 'avg']"
-            ),
-            "No valid rows extracted for tag TAG1",
-        ]
 
     @pytest.mark.parametrize("value", [0, 0.0])
     def test_zero_aggregate_value_is_kept(self, value):
@@ -396,35 +338,7 @@ class TestAggregatesParserLogging:
 
         assert len(frames[0]) == 1
         messages = [r.getMessage() for r in caplog.records]
-        assert messages == [
-            "Skipped 50 record(s) without value column 'avg' for TAG1, e.g. fields ['ts', 'name']"
-        ]
-
-    def test_rows_without_timestamp_summarized_once(self, caplog):
-        rows = [{"fld": [{"i": 1, "v": "TAG1"}, {"i": 2, "v": 1.0}]} for _ in range(20)]
-        self._parse(rows, caplog, level=logging.WARNING)
-
-        messages = [r.getMessage() for r in caplog.records]
-        assert messages[0] == "Skipped 20 record(s) without timestamp for TAG1"
-        assert len(messages) == 2  # plus "No valid rows extracted for tag TAG1"
-
-    def test_invalid_rows_summarized_once(self, caplog):
-        rows = [{"bad": i} for i in range(30)] + [_row("2025-01-01 00:00:00")]
-        frames, _ = self._parse(rows, caplog, level=logging.WARNING)
-
-        assert len(frames[0]) == 1
-        messages = [r.getMessage() for r in caplog.records]
-        assert messages == ["Skipped 30 row(s) with invalid structure, e.g. {'bad': 0}"]
-
-    def test_records_without_tag_name_summarized_once(self, caplog):
-        rows = [{"fld": [{"i": 0, "v": "2025-01-01"}, {"i": 2, "v": 1.0}]} for _ in range(10)]
-        rows.append(_row("2025-01-01 00:00:00"))
-        self._parse(rows, caplog, level=logging.WARNING)
-
-        messages = [r.getMessage() for r in caplog.records]
-        assert messages == [
-            "Skipped 10 record(s) without a tag name field, e.g. fields ['ts', 'avg']"
-        ]
+        assert messages == ["Skipped 50 record(s) without a value for TAG1"]
 
     def test_response_body_not_logged_by_parser(self, caplog):
         frames, _ = self._parse([_row("2025-01-01 00:00:00", value=123.456)], caplog)

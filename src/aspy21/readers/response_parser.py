@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from abc import ABC
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,15 +42,41 @@ def _first_not_none(record: dict, *keys: str) -> Any:
     return None
 
 
+def _check_values(values: Iterable[object], field: str, tag: str) -> None:
+    """Raise AspenSqlError if a field holds a list or an object: IP.21 sends single values."""
+    nested = {list, dict}.intersection(map(type, values))
+    if nested:
+        raise AspenSqlError(f"Unexpected SQL response: {field} of {tag} is {nested.pop().__name__}")
+
+
 def _to_datetimes(values: list) -> pd.DatetimeIndex | list:
     """Parse response timestamps in one call (parsing them one by one is far slower).
 
     IP.21 returns ISO 8601 timestamps; any other format falls back to parsing each value.
+
+    Raises:
+        AspenSqlError: If a value is not a time. A number is none either: pandas would read
+            it as nanoseconds since 1970
     """
+    others = set(map(type, values)) - {str}
+    if others:
+        raise AspenSqlError(f"Unexpected SQL response: timestamp is {others.pop().__name__}")
     try:
-        return pd.to_datetime(values, format="ISO8601")
-    except (ValueError, TypeError):
-        return [pd.to_datetime(value) for value in values]
+        times = pd.to_datetime(values, format="ISO8601")
+        if not times.hasnans:
+            return times
+    except ValueError:
+        pass
+    parsed = []
+    for value in values:
+        try:
+            time = pd.to_datetime(value)
+        except (ValueError, OverflowError):
+            time = pd.NaT
+        if pd.isna(time):
+            raise AspenSqlError(f"Unexpected SQL response: {value[:50]!r} is not a timestamp")
+        parsed.append(time)
+    return parsed
 
 
 def _time_index(values: list) -> pd.Index:
@@ -61,7 +88,10 @@ def _time_index(values: list) -> pd.Index:
     if isinstance(times, pd.DatetimeIndex):
         return times.rename("time")
     # Parsed one by one: a Series picks the dtype, as it does for a DataFrame column
-    return pd.Index(pd.Series(times), name="time")
+    index = pd.Index(pd.Series(times), name="time")
+    if not isinstance(index, pd.DatetimeIndex):
+        raise AspenSqlError("Unexpected SQL response: timestamps with different UTC offsets")
+    return index
 
 
 def _value_column(values: list) -> Any:
@@ -81,12 +111,27 @@ def _record_list(response: object, kind: str) -> list:
     """Return response as a list of records (response="Record"), else raise AspenSqlError.
 
     An empty list is a well-formed "no data" response; any other shape is unexpected and
-    must not be mistaken for one.
+    must not be mistaken for one. That the list holds records only is known already (see
+    raise_for_sql_error).
     """
     if not isinstance(response, list):
         kind_name = type(response).__name__
         raise AspenSqlError(f"Unexpected {kind} SQL response: expected a list, got {kind_name}")
     return response
+
+
+def _record_name(record: dict, *fields: str) -> str:
+    """Return the tag name of a record, else raise AspenSqlError.
+
+    Every query asks for the name, so a record without one is not a row of the result.
+    """
+    for field in fields or ("name",):
+        name = record.get(field)
+        if name and type(name) is str:
+            return name
+    raise AspenSqlError(
+        f"Unexpected SQL response: record without a tag name, fields {list(record)[:10]}"
+    )
 
 
 class ResponseParser(ABC):  # noqa: B024
@@ -137,29 +182,25 @@ class SqlSnapshotResponseParser(ResponseParser):
         status_map: dict[str, object] = {}
 
         requested = {tag_key(name): name for name in tag_names}
-        not_records = 0
         for record in response:
-            if not isinstance(record, dict):
-                not_records += 1
-                continue
-            tag_name = requested.get(tag_key(record.get("name")))
+            tag_name = requested.get(tag_key(_record_name(record)))
             if not tag_name:
                 continue
-
-            # Extract value
-            if "name->ip_input_value" in record:
-                values[tag_name] = record.get("name->ip_input_value")
+            if "name->ip_input_value" not in record:
+                raise AspenSqlError(
+                    f"Unexpected snapshot SQL response: record without a value for {tag_name}, "
+                    f"fields {list(record)}"
+                )
+            _check_values(record.values(), "a field", tag_name)
+            values[tag_name] = record["name->ip_input_value"]
 
             # Extract description
-            if "name->ip_description" in record and record["name->ip_description"] is not None:
+            if record.get("name->ip_description") is not None:
                 descriptions[tag_name] = record["name->ip_description"]
 
             # Extract status if requested
             if include_status and "name->ip_input_quality" in record:
-                status_map[tag_name] = record.get("name->ip_input_quality")
-
-        if not_records:
-            logger.warning(f"Skipped {not_records} non-record item(s) in snapshot SQL response")
+                status_map[tag_name] = record["name->ip_input_quality"]
 
         if not values:
             logger.warning("Snapshot SQL response contained no values")
@@ -220,22 +261,17 @@ class SqlHistoryResponseParser(ResponseParser):
         tag_records = defaultdict(list)
         tag_descriptions = {}
 
-        unnamed = 0
+        name: str | None = None
+        records: list[dict] = []
         for record in response:
-            tag_name = record.get("name") if isinstance(record, dict) else None
-            if not tag_name:
-                unnamed += 1
-                continue
-            key = tag_key(tag_name)
-
-            tag_records[key].append(record)
-
-            # Extract description from first record of each tag
-            if key not in tag_descriptions and "name->ip_description" in record:
-                tag_descriptions[key] = record["name->ip_description"] or ""
-
-        if unnamed:
-            logger.warning(f"Skipped {unnamed} record(s) without a tag name in SQL response")
+            # The records of a tag follow each other: its name is looked at once
+            if name is None or record.get("name") != name:
+                name = _record_name(record)
+                key = tag_key(name)
+                records = tag_records[key]
+                if key not in tag_descriptions and "name->ip_description" in record:
+                    tag_descriptions[key] = record["name->ip_description"] or ""
+            records.append(record)
 
         # Build DataFrame for each tag
         frames = []
@@ -266,14 +302,15 @@ class SqlHistoryResponseParser(ResponseParser):
                 )
 
             # Build DataFrame from records
-            columns: dict[str | StatusKey, Any] = {
-                tag_name: _value_column([record["value"] for record in records]),
-            }
+            values = [record["value"] for record in records]
+            _check_values(values, "value", tag_name)
+            _check_values([descriptions.get(tag_name)], "description", tag_name)
+            columns: dict[str | StatusKey, Any] = {tag_name: _value_column(values)}
             # Include status if present in response (NaN for records without one)
             if include_status and any("status" in record for record in records):
-                columns[StatusKey(tag_name)] = [
-                    record.get("status", float("nan")) for record in records
-                ]
+                statuses = [record.get("status", float("nan")) for record in records]
+                _check_values(statuses, "status", tag_name)
+                columns[StatusKey(tag_name)] = statuses
 
             tag_times = [record["ts"] for record in records]
             if index is None or tag_times != times:
@@ -371,6 +408,10 @@ class SqlAggregatesResponseParser(ResponseParser):
             # Extract column definitions and row data
             cols = result_set.get("cols", [])
             rows = result_set.get("rows", [])
+            for name, items in (("cols", cols), ("rows", rows)):
+                if not isinstance(items, list):
+                    kind = type(items).__name__
+                    raise AspenSqlError(f"Unexpected aggregates response: '{name}' is {kind}")
 
             logger.debug(f"Found {len(cols)} columns and {len(rows)} rows")
 
@@ -381,63 +422,40 @@ class SqlAggregatesResponseParser(ResponseParser):
             # Build column name mapping from index to name
             col_map = {}
             for col in cols:
-                if isinstance(col, dict) and "i" in col and "n" in col:
-                    col_map[col["i"]] = col["n"]
+                column, name = (col.get("i"), col.get("n")) if isinstance(col, dict) else (0, 0)
+                if isinstance(column, int) and isinstance(name, str):
+                    col_map[column] = name
 
             # Convert rows to list of dicts
-            invalid_rows = []
             for row in rows:
-                if not isinstance(row, dict) or "fld" not in row:
-                    invalid_rows.append(row)
-                    continue
-
-                fields = row["fld"]
-                record = {}
-
-                for field in fields:
-                    if isinstance(field, dict) and "i" in field and "v" in field:
-                        field_idx = field["i"]
-                        field_value = field["v"]
-                        if field_idx in col_map:
-                            record[col_map[field_idx]] = field_value
-
-                if record:
-                    records.append(record)
-
-            if invalid_rows:
-                logger.warning(
-                    f"Skipped {len(invalid_rows)} row(s) with invalid structure, "
-                    f"e.g. {invalid_rows[0]}"
+                fields = row.get("fld") if isinstance(row, dict) else None
+                if not isinstance(fields, list):
+                    raise AspenSqlError("Unexpected aggregates response: row without 'fld' list")
+                records.append(
+                    {
+                        col_map[field["i"]]: field["v"]
+                        for field in fields
+                        if isinstance(field, dict)
+                        and isinstance(field.get("i"), int)
+                        and "v" in field
+                        and field["i"] in col_map
+                    }
                 )
             logger.debug(f"Extracted {len(records)} records from SQL response")
 
         elif isinstance(response, list):
-            records = [record for record in response if isinstance(record, dict)]
-            if len(records) < len(response):
-                logger.warning(
-                    f"Skipped {len(response) - len(records)} non-record item(s) "
-                    "in SQL aggregates response"
-                )
+            records = response
         else:
             kind = type(response).__name__
             raise AspenSqlError(f"Unexpected aggregates response type: {kind}")
-
-        if not records:
-            logger.warning("No records extracted from SQL aggregates response")
-            return [], {}, {}
 
         # Group records by tag name
         tag_records: dict[str, list[dict]] = defaultdict(list)
         tag_descriptions: dict[str, str] = {}
 
-        unnamed = []
         for record in records:
             # Tag name might be in different fields depending on query structure
-            tag_name = record.get("name") or record.get("ip_tag_name")
-            if not tag_name:
-                unnamed.append(record)
-                continue
-            key = tag_key(tag_name)
+            key = tag_key(_record_name(record, "name", "ip_tag_name"))
 
             tag_records[key].append(record)
 
@@ -446,10 +464,11 @@ class SqlAggregatesResponseParser(ResponseParser):
             if key not in tag_descriptions and desc_field:
                 tag_descriptions[key] = desc_field or ""
 
-        if unnamed:
-            logger.warning(
-                f"Skipped {len(unnamed)} record(s) without a tag name field, "
-                f"e.g. fields {list(unnamed[0].keys())}"
+        # One tag can have no value at all, but then the field is there and null
+        if not any(value_column in r or f"ip_{value_column}" in r for r in records):
+            raise AspenSqlError(
+                f"Unexpected aggregates response: no field '{value_column}', "
+                f"fields {list(records[0])[:10]}"
             )
         logger.debug(f"Grouped records into {len(tag_records)} tags")
 
@@ -478,33 +497,29 @@ class SqlAggregatesResponseParser(ResponseParser):
             # Build DataFrame from records
             timestamps = []
             values = []
-            no_timestamp = 0
-            no_value: list[str] = []  # field names of the first record without a value
             no_value_count = 0
             for record in records_for_tag:
                 # Timestamp might be in different fields
                 ts_value = _first_not_none(record, "ts", "ip_trend_time")
                 if ts_value is None:
-                    no_timestamp += 1
-                    continue
+                    raise AspenSqlError(
+                        f"Unexpected aggregates response: record without a time for {tag_name}, "
+                        f"fields {list(record)[:10]}"
+                    )
 
                 # Value column might have prefix
                 value = _first_not_none(record, value_column, f"ip_{value_column}")
                 if value is None:
                     no_value_count += 1
-                    no_value = no_value or list(record.keys())
                     continue
 
                 timestamps.append(ts_value)
                 values.append(value)
 
-            if no_timestamp:
-                logger.warning(f"Skipped {no_timestamp} record(s) without timestamp for {tag_name}")
+            _check_values(values, value_column, tag_name)
+            _check_values([descriptions.get(tag_name)], "description", tag_name)
             if no_value_count:
-                logger.warning(
-                    f"Skipped {no_value_count} record(s) without value column '{value_column}' "
-                    f"for {tag_name}, e.g. fields {no_value}"
-                )
+                logger.warning(f"Skipped {no_value_count} record(s) without a value for {tag_name}")
 
             if values:
                 if index is None or timestamps != times:
