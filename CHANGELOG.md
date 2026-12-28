@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answer is reported after about 32 seconds instead of 92 with the default settings. Pass an
   `httpx.Timeout` for another limit; it is used as given, as is `None`
 - Clients with an `http://` URL load no certificates until they connect to an `https://` server
-- `copy.copy()` and `copy.deepcopy()` of a client raise `TypeError`: create a new client
+- `copy.copy()` and `copy.deepcopy()` of a client raise `TypeError`: create a new client. A subclass
+  with its own methods for copies or its state can still be copied
 - `server_timezone`: a zone that pandas cannot use in reads, such as one of `dateutil.tz.gettz()`
   with many versions, raises `ValueError` when the client is created instead of failing in every
   read. Use a zone name or `zoneinfo.ZoneInfo`

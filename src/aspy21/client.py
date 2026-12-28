@@ -8,9 +8,10 @@ import logging
 import numbers
 import os
 import ssl
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import httpx
+import numpy as np
 import pandas as pd
 
 from .arguments import (
@@ -103,7 +104,10 @@ class _LazyContext(ssl.SSLContext):
 
 def _checking_context(base_url: str) -> ssl.SSLContext:
     """Return the context of a client that checks certificates."""
-    if httpx.URL(base_url).scheme == "https":
+    # A library such as truststore may have replaced ssl.SSLContext since this module was
+    # imported; httpx 0.27 accepts only contexts of the current class
+    replaced = not issubclass(_LazyContext, ssl.SSLContext)
+    if replaced or httpx.URL(base_url).scheme == "https":
         return _default_ssl_context()
     return _LazyContext(ssl.PROTOCOL_TLS_CLIENT)
 
@@ -116,13 +120,13 @@ def _limit_connecting(timeout: Any) -> Any:
     return timeout
 
 
-def _check_verify_ssl(verify_ssl: object) -> None:
-    """Raise TypeError unless verify_ssl is True or False.
+def _check_verify_ssl(verify_ssl: object) -> bool:
+    """Return verify_ssl as a bool; raise TypeError unless it is one (or a numpy bool).
 
     Other values would turn certificate checks off (None, "", 0) or be dropped (a file).
     """
-    if verify_ssl is True or verify_ssl is False:
-        return
+    if isinstance(verify_ssl, (bool, np.bool_)):
+        return bool(verify_ssl)
     message = f"verify_ssl must be True or False, got {type(verify_ssl).__name__}"
     if isinstance(verify_ssl, (str, os.PathLike, ssl.SSLContext)):
         message += (
@@ -211,7 +215,8 @@ class AspenClient:
     best-effort guard, a call skips caching its result when it sees such a change, but
     it misses a change that is reverted before the call ends.
 
-    A client cannot be copied: copy.copy() and copy.deepcopy() raise TypeError.
+    A client cannot be copied or pickled: copy.copy(), copy.deepcopy() and pickle raise
+    TypeError, unless a subclass handles its state itself.
     """
 
     def __init__(
@@ -325,7 +330,7 @@ class AspenClient:
             ... )
         """
         _check_auth(auth)
-        _check_verify_ssl(verify_ssl)
+        verify_ssl = _check_verify_ssl(verify_ssl)
         base_url, url_credentials = _split_url_credentials(base_url)
         # Sent by a provided http_client that has no auth of its own, as httpx would
         self._url_credentials: tuple[str, str] | None = None
@@ -516,13 +521,17 @@ class AspenClient:
             for name, value in settings.items():
                 setattr(reader, name, value)
 
-    def __copy__(self) -> NoReturn:
-        """Refuse to copy: a copy would share its readers and connections with the original."""
-        raise TypeError("AspenClient cannot be copied; create a new client")
+    def __getstate__(self) -> object:
+        """Refuse to copy or pickle: a copy would share its readers with the original.
 
-    def __deepcopy__(self, memo: dict) -> NoReturn:
-        """Refuse to copy, see __copy__."""
-        self.__copy__()
+        copy.copy(), copy.deepcopy() and pickle all ask for the state here, unless a subclass
+        has methods of its own for them. One that handles the state itself gets it.
+        """
+        hooks = ("__getstate__", "__setstate__", "__reduce__", "__reduce_ex__")
+        cls = type(self)
+        if all(getattr(cls, name, None) is getattr(AspenClient, name, None) for name in hooks):
+            raise TypeError(f"{cls.__name__} cannot be copied or pickled; create a new client")
+        return super().__getstate__()
 
     def __enter__(self) -> Self:
         """Enter context manager.

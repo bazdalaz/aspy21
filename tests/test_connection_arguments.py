@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import copy
 import logging
+import pickle
 import ssl
 import traceback
 from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 
 from aspy21 import AspenClient, OutputFormat, ReaderType
@@ -259,9 +261,103 @@ def test_verify_ssl_with_a_certificate_points_to_http_client(value):
 # --- Copies
 
 
-@pytest.mark.parametrize("copy_client", [copy.copy, copy.deepcopy])
+@pytest.mark.parametrize("copy_client", [copy.copy, copy.deepcopy, pickle.dumps])
 def test_client_cannot_be_copied(copy_client):
     with AspenClient(BASE_URL, auth=("svc", PASSWORD), datasource="IP21") as client:
         for value in (client, [client] if copy_client is copy.deepcopy else client):
             message = error_of(TypeError, copy_client, value)
-            assert message == "AspenClient cannot be copied; create a new client"
+            assert message == "AspenClient cannot be copied or pickled; create a new client"
+
+
+class PlainSubclass(AspenClient):
+    pass
+
+
+class WithCopy(AspenClient):
+    def __copy__(self) -> WithCopy:
+        return WithCopy(self.base_url, datasource=self.datasource)
+
+
+class WithReduce(AspenClient):
+    def __reduce__(self) -> tuple:
+        return WithReduce, (self.base_url,), {"_datasource": self.datasource}
+
+
+class WithReduceEx(AspenClient):
+    def __reduce_ex__(self, protocol: Any) -> tuple:
+        return WithReduceEx, (self.base_url,), {"_datasource": self.datasource}
+
+
+class WithState(AspenClient):
+    """Leaves the HTTP client out of the state and makes a new one."""
+
+    def __getstate__(self) -> dict:
+        return {"base_url": self.base_url, "datasource": self.datasource}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__init__(**state)  # type: ignore[misc]
+
+
+class WithInheritedState(WithState):
+    """Starts from the state of the base class."""
+
+    def __getstate__(self) -> dict:
+        state: Any = super(WithState, self).__getstate__()
+        return {"base_url": state["_base_url"], "datasource": state["_datasource"]}
+
+
+class WithSetState(AspenClient):
+    """copy.copy() passes the whole state."""
+
+    def __setstate__(self, state: dict) -> None:
+        self.__init__(state["_base_url"], datasource=state["_datasource"])  # type: ignore[misc]
+
+
+def through_pickle(client: AspenClient) -> AspenClient:
+    return pickle.loads(pickle.dumps(client))
+
+
+@pytest.mark.parametrize(
+    ("kind", "copy_client"),
+    [
+        (WithCopy, copy.copy),
+        (WithSetState, copy.copy),
+        *(
+            (kind, copy_client)
+            for kind in (WithReduce, WithReduceEx, WithState, WithInheritedState)
+            for copy_client in (copy.copy, copy.deepcopy, through_pickle)
+        ),
+    ],
+)
+def test_subclass_that_handles_copies(kind, copy_client):
+    with kind(BASE_URL, datasource="IP21") as client, copy_client(client) as copied:
+        assert type(copied) is kind
+        assert (copied.base_url, copied.datasource) == (BASE_URL, "IP21")
+        assert copied._client is not client._client
+        copied.datasource = "OTHER"
+        assert {reader.datasource for reader in client._readers} == {"IP21"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "copy_client"),
+    [(PlainSubclass, copy.copy), (PlainSubclass, copy.deepcopy), (WithCopy, copy.deepcopy)],
+)
+def test_subclass_that_does_not_handle_copies(kind, copy_client):
+    with kind(BASE_URL, datasource="IP21") as client:
+        message = error_of(TypeError, copy_client, client)
+    assert message == f"{kind.__name__} cannot be copied or pickled; create a new client"
+
+
+@pytest.mark.parametrize("value", [np.True_, np.False_])
+def test_numpy_bool_as_verify_ssl(value, caplog):
+    with (
+        caplog.at_level(logging.WARNING),
+        AspenClient(BASE_URL, verify_ssl=value) as client,
+    ):
+        assert client.verify_ssl is bool(value)
+    assert ("verification is disabled" in caplog.text) == (not value)
+
+    caplog.clear()
+    with httpx.Client() as http:
+        AspenClient(BASE_URL, verify_ssl=value, http_client=http)
+    assert ("verify_ssl not applied" in caplog.text) == (not value)
