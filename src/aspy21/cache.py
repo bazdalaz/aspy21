@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any
@@ -249,6 +249,7 @@ class CacheEntry:
         operation: str = "",
         params: dict[str, Any] | None = None,
         size: int = 0,
+        notes: tuple[str, ...] = (),
     ):
         """Initialize cache entry.
 
@@ -258,11 +259,13 @@ class CacheEntry:
             operation: Operation the value was cached for
             params: Parameters the value was cached with, used by invalidate_where()
             size: Estimated memory of the entry in bytes
+            notes: Warnings about the value, for those who get it from the cache
         """
         self.value = value
         self.size = size
         self.operation = operation
         self.params = params or {}
+        self.notes = notes
         # Monotonic: unaffected by changes of the system clock
         self.created_at = time.monotonic()
         self.expires_at = self.created_at + ttl_seconds
@@ -375,7 +378,7 @@ class AspenCache:
         if expired_keys:
             logger.debug(f"Cleaned up {len(expired_keys)} expired cache entries")
 
-    def get(self, operation: str, **params: Any) -> Any | None:
+    def get(self, operation: str, *, _notes: list[str] | None = None, **params: Any) -> Any | None:
         """Get value from cache if present and not expired.
 
         Args:
@@ -409,6 +412,8 @@ class AspenCache:
             self._cache[key] = self._cache.pop(key)
             logger.debug(f"Cache hit: {operation} (key={key}, {entry})")
             value = entry.value
+            if _notes is not None:
+                _notes.extend(entry.notes)
         # Copied outside the lock: stored values are never modified in place
         return _copy_value(value)
 
@@ -419,6 +424,7 @@ class AspenCache:
         ttl_seconds: int | None = None,
         *,
         _generation: int | None = None,
+        _notes: Iterable[str] = (),
         **params: Any,
     ) -> None:
         """Store value in cache with TTL.
@@ -443,7 +449,7 @@ class AspenCache:
         # large results
         value = _copy_value(value)
         size = _ENTRY_OVERHEAD + _estimate_size((value, params))
-        entry = CacheEntry(value, ttl_seconds, operation, dict(params), size)
+        entry = CacheEntry(value, ttl_seconds, operation, dict(params), size, tuple(_notes))
 
         with self._lock:
             if _generation is not None and _generation != self._generation:

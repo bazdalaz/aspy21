@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
@@ -98,3 +99,22 @@ def test_misspelt_tag_costs_one_request(output):
     for _ in range(5):
         client.read(["A", "MISSPELT"], read_type=ReaderType.RAW, output=output, **RANGE)
     assert server.requests == 1
+
+
+@each_output
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.AVG])
+def test_row_limit_warning_is_repeated_on_a_hit(caplog, output, read_type):
+    server = Server({"A": [1.0, 2.0, 3.0], "B": [1.0, 2.0, 3.0]})
+    client = new_client(server)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            client.read(["A", "B"], read_type=read_type, output=output, limit=2, **RANGE)
+        sent = server.requests
+        assert [record.levelname for record in caplog.records] == ["WARNING"] * 3
+        assert len({record.getMessage() for record in caplog.records}) == 1
+        assert "2 tags returned 2 rows, the row limit" in caplog.text
+        # Complete reads log nothing
+        client.read(["A", "B"], read_type=read_type, output=output, **RANGE)
+        client.read(["A", "B"], read_type=read_type, output=output, **RANGE)
+    assert len(caplog.records) == 3
+    assert server.requests == sent + 1

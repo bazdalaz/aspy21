@@ -913,13 +913,15 @@ def section_rowlimits(ctx: Context) -> None:
             limit_warnings = [m for m in warnings.messages if "row limit" in m]
             if ctx.features[AGG_LIMIT]:
                 r.check(
-                    "row-limit warning per tag",
-                    len(limit_warnings) >= len(agg_tags),
+                    "row-limit warning counts the tags",
+                    # Up to 0.6.0, one line for each tag
+                    f"{len(agg_tags)} tags returned" in " ".join(limit_warnings)
+                    or len(limit_warnings) >= len(agg_tags),
                     limit_warnings,
                 )
             else:
                 r.skip(
-                    "row-limit warning per tag",
+                    "row-limit warning counts the tags",
                     f"no {AGG_LIMIT} in this build (aggregates are cut without a warning)",
                 )
             compare_with_alone(ctx, "AVG", agg_tags, df, limit=limit, **agg_read)

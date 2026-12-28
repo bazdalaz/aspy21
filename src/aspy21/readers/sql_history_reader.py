@@ -85,6 +85,7 @@ class SqlHistoryReader(BaseReader):
         max_rows: int,
         with_description: bool,
         auth: httpx.Auth | None = None,
+        notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read historical data for all tags using SQL endpoint.
 
@@ -124,7 +125,7 @@ class SqlHistoryReader(BaseReader):
             )
             return frames, descriptions, {tag: returned[tag_key(tag)] for tag in parse_tags}
 
-        frames, tag_descriptions = self._read_capped(tags, max_rows, query, parse)
+        frames, tag_descriptions = self._read_capped(tags, max_rows, query, parse, notes)
 
         logger.debug(f"Parsed data for {len(frames)} tag(s)")
         return frames, tag_descriptions

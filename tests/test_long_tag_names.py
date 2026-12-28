@@ -242,8 +242,10 @@ class TestRowLimits:
             tag: min(length, 5) for tag, length in lengths.items()
         }
         assert "not grouped" not in caplog.text
-        assert f"{LONG}: returned 5 rows, the row limit" in caplog.text
-        assert "SHORT: returned" not in caplog.text
+        assert "3 tags returned 5 rows, the row limit; values of " in caplog.text
+        (warning,) = [m for m in caplog.messages if "the row limit" in m]
+        assert f"{LONG} after " in warning
+        assert "SHORT" not in warning
 
 
 @each_output

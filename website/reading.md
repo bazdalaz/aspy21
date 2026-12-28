@@ -353,8 +353,9 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 further queries, so each tag gets up to `limit` values. Reads below the limit take a
 single query.
 
-The default is 100,000 rows per tag. A tag that reaches the limit logs a warning, since later
-values in the range are not read. In a search that also reads data, the default is
+The default is 100,000 rows per tag. When tags reach the limit, a warning names some of them and
+says how many there are, since later values in the range are not read. A repeated read that comes
+from the [cache](caching.md) logs it again. In a search that also reads data, the default is
 [10,000](searching.md#limits).
 
 ## Value types

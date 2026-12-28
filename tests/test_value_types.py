@@ -773,7 +773,7 @@ def test_row_limit_with_re_reads(server, output, caplog):
     assert values_of(result, "TEMP") == [7.0]
     assert server.data_requests > 1
     assert server.lookups == [["TEMP", "VALVE1", "VALVE2"]]
-    assert "VALVE1: returned 2 rows, the row limit" in caplog.text
+    assert "3 tags returned 2 rows, the row limit; values of VALVE1 after " in caplog.text
 
 
 class TestStore:

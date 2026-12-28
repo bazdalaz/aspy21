@@ -925,11 +925,11 @@ class AspenClient:
                   warning is logged and no status is added
                 - DESCRIPTION: Include description field
                 - ALL: Include both status and description (see STATUS for aggregates)
-            limit: Maximum number of rows to return per tag (default: 100000). A tag that
-                reaches it logs a warning: its values after the last returned row are not
-                read. For several tags, the tags cut short by the shared query are read
-                again together in further queries. At least 1; a float must be a whole
-                number (100.0).
+            limit: Maximum number of rows to return per tag (default: 100000). A warning
+                names the tags that reach it, also when the result comes from the cache:
+                their values after the last returned row are not read. For several tags,
+                the tags cut short by the shared query are read again together in further
+                queries. At least 1; a float must be a whole number (100.0).
             output: Output format (default: JSON)
 
                 - JSON: Return as list of dictionaries
@@ -1125,12 +1125,15 @@ class AspenClient:
         cache_operation = ""
         # Taken before any request: a result is not stored if the cache is cleared meanwhile
         generation = self._cache._current_generation if self._cache else 0
+        notes: list[str] = []  # warnings about the result, repeated when it is a cache hit
         if self._cache and self._is_historical_data(end):
             cache_operation = self._determine_cache_operation(effective_read_type, start, end)
             cache_key_params = build_cache_key_params()
-            cached_result = self._cache.get(cache_operation, **cache_key_params)
+            cached_result = self._cache.get(cache_operation, _notes=notes, **cache_key_params)
             if cached_result is not None:
                 logger.debug(f"Cache hit for {cache_operation}")
+                for note in notes:
+                    logger.warning(note)
                 return cached_result
 
         # Require datasource for historical reads (RAW, INT, MIN, MAX, AVG, RNG)
@@ -1157,6 +1160,7 @@ class AspenClient:
                     max_rows=limit,
                     with_description=with_description,
                     auth=call_auth[0],
+                    notes=notes,
                 )
                 break
         else:
@@ -1216,7 +1220,12 @@ class AspenClient:
                 if len(with_values) < len(tags):
                     ttl = min(ttl, _INCOMPLETE_TTL)
                 self._cache.set(
-                    cache_operation, result, ttl, _generation=generation, **cache_key_params
+                    cache_operation,
+                    result,
+                    ttl,
+                    _generation=generation,
+                    _notes=notes,
+                    **cache_key_params,
                 )
                 logger.debug(f"Cached result for {cache_operation}")
 

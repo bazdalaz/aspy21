@@ -83,6 +83,7 @@ class AggregatesReader(BaseReader):
         max_rows: int,
         with_description: bool,
         auth: httpx.Auth | None = None,
+        notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read aggregate data for all tags using SQL aggregates table.
 
@@ -96,10 +97,11 @@ class AggregatesReader(BaseReader):
             interval: Aggregation period in seconds; if None, one value for the whole range
             read_type: Type of aggregation (MIN, MAX, AVG, RNG)
             include_status: Not supported for aggregates (ignored)
-            max_rows: Maximum rows per tag (0 = no limit); a tag that reaches it logs a
-                warning
+            max_rows: Maximum rows per tag (0 = no limit); a warning names the tags that
+                reach it
             with_description: Include tag descriptions
             auth: Auth to send in place of the client's (see BaseReader.read())
+            notes: Gets warnings about the result (see BaseReader.read())
 
         Returns:
             Tuple of (list of DataFrames for each tag, dict of tag descriptions)
@@ -140,7 +142,7 @@ class AggregatesReader(BaseReader):
                 warn_missing=warn_missing,
             )
 
-        return self._read_capped(tags, max_rows, query, parse)
+        return self._read_capped(tags, max_rows, query, parse, notes)
 
     def _query(
         self,
