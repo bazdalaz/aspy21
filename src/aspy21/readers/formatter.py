@@ -270,7 +270,7 @@ def _numbers_as_inferred(
                 "mixed-integer-float",
             ):
                 values = pd.Series(column.tolist(), index=column.index)
-                frames[i] = frames[i].assign(**{tag: values})
+                frames[i] = _replace_columns(frames[i], {tag: values})
     return frames
 
 

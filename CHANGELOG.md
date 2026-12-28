@@ -107,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A read without `end` is not stored with `historical_after=0`: no later read could use the result
 - Large replies no longer stay in memory after a read until Python's garbage collector runs. A process
   that read much data as DataFrames could keep hundreds of MB
+- A tag named `self` no longer raises `TypeError` when its values are converted
 
 ## [0.6.0] - 2026-12-26
 
