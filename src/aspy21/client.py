@@ -79,6 +79,15 @@ _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.R
 _CONNECT_TIMEOUT = 10.0
 
 
+def _guessed_offset_warning(tags: list[str]) -> str:
+    """Return one warning for all tags with a time whose offset is a guess."""
+    more = f" and {len(tags) - 3} more" if len(tags) > 3 else ""
+    return (
+        f"{', '.join(tags[:3])}{more}: times in the hour that is repeated when clocks go back "
+        "may be one hour off, as the server does not say which of the two they are in"
+    )
+
+
 @functools.cache
 def _default_ssl_context() -> ssl.SSLContext:
     """Return the certificate-checking SSL context shared by all clients.
@@ -1202,7 +1211,20 @@ class AspenClient:
         else:
             raise ValueError(f"No reader available for read_type={effective_read_type}")
 
-        frames = [localize_server_index(frame, self.server_timezone) for frame in frames]
+        guessed: list[str] = []
+        frames = [
+            localize_server_index(
+                frame,
+                self.server_timezone,
+                repeats=effective_read_type == ReaderType.RAW,
+                guessed=guessed,
+            )
+            for frame in frames
+        ]
+        if guessed:
+            note = _guessed_offset_warning(guessed)
+            logger.warning(note)
+            notes.append(note)
         # The definition of each tag tells its type. Aggregates are numbers for every tag
         types: dict[str, TagType] = {}
         types_complete = True

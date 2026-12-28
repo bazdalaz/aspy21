@@ -271,16 +271,71 @@ def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
     return pd.Timestamp.now(tz=server_tz).tz_localize(None)
 
 
-def localize_server_index(df: pd.DataFrame, server_tz: str | tzinfo | None) -> pd.DataFrame:
-    """Set a DataFrame's time index to server local time.
+def _first_pass(
+    index: pd.DatetimeIndex, server_tz: str | tzinfo, *, repeats: bool
+) -> tuple[np.ndarray, bool]:
+    """Tell which times of a tag are in the first pass of a repeated autumn hour.
 
-    The "Z" the server attaches is dropped without shifting the wall-clock time. With
-    server_tz, the index is then localized to that zone. Times repeated when clocks go
-    back are inferred from order where possible, otherwise taken as standard time.
+    The times are in the order IP.21 returns them, oldest first. For each clock change, the
+    second pass begins where the time steps back, else at the first time that is equal to
+    the one before (hourly values: 02:00, 02:00). Without either, all are taken as the
+    second pass (standard time).
 
     Args:
-        df: DataFrame with a DatetimeIndex parsed from server timestamps
+        index: Naive server times of one tag
+        server_tz: Server time zone
+        repeats: Whether a tag can have two values at one time, as in RAW reads
+
+    Returns:
+        True for each time in a first pass, and whether any offset is a guess: no step tells
+        the passes apart, there is more than one step back, or two equal times may as well
+        be two values at one time
+    """
+    size = len(index)
+    first = index.tz_localize(server_tz, ambiguous=np.ones(size, bool), nonexistent="shift_forward")
+    second = index.tz_localize(
+        server_tz, ambiguous=np.zeros(size, bool), nonexistent="shift_forward"
+    )
+    length = second.asi8 - first.asi8  # of the repeated hour, 0 for a time that occurs once
+    repeated = np.flatnonzero(length)
+    in_first = np.zeros(size, dtype=bool)
+    guessed = False
+    # Times of one clock change are less than its length apart
+    steps = np.diff(index.asi8[repeated])
+    changes = np.flatnonzero(np.abs(steps) >= length[repeated][1:]) + 1
+    for rows in np.split(repeated, changes):
+        step = np.diff(index.asi8[rows])
+        back, equal = np.flatnonzero(step < 0), np.flatnonzero(step == 0)
+        if len(back):
+            in_first[rows[: back[0] + 1]] = True
+            guessed |= len(back) > 1
+        elif len(equal):
+            in_first[rows[: equal[0] + 1]] = True
+            guessed |= repeats or len(equal) > 1
+        else:
+            guessed = True
+    return in_first, guessed
+
+
+def localize_server_index(
+    df: pd.DataFrame,
+    server_tz: str | tzinfo | None,
+    *,
+    repeats: bool = True,
+    guessed: list[str] | None = None,
+) -> pd.DataFrame:
+    """Set the time index of a tag's DataFrame to server local time.
+
+    The "Z" the server attaches is dropped without shifting the wall-clock time. With
+    server_tz, the index is then localized to that zone. Times that occur twice when clocks
+    go back are told apart by their order (see _first_pass()).
+
+    Args:
+        df: DataFrame of one tag with a DatetimeIndex parsed from server timestamps, in the
+            order of the response
         server_tz: Server time zone, or None to keep naive local times
+        repeats: Whether the tag can have two values at one time, as in RAW reads
+        guessed: Gets the name of the tag (the first column) if an offset is a guess
 
     Returns:
         The DataFrame with its index adjusted
@@ -292,13 +347,14 @@ def localize_server_index(df: pd.DataFrame, server_tz: str | tzinfo | None) -> p
         index = index.tz_localize(None)
     if server_tz is not None:
         try:
-            index = index.tz_localize(server_tz, ambiguous="infer", nonexistent="shift_forward")
+            index = index.tz_localize(server_tz, ambiguous="raise", nonexistent="shift_forward")
         except Exception:  # noqa: BLE001 - pandas 2 raises pytz errors, not ValueError
-            # Inference fails e.g. for a single repeated time; the zone was validated by
-            # check_timezone, so any other error is raised again by the call below
-            index = index.tz_localize(
-                server_tz, ambiguous=np.zeros(len(index), dtype=bool), nonexistent="shift_forward"
-            )
+            # Times that occur twice; the zone was validated by check_timezone, so any other
+            # error is raised again by the calls below
+            in_first, guess = _first_pass(index, server_tz, repeats=repeats)
+            index = index.tz_localize(server_tz, ambiguous=in_first, nonexistent="shift_forward")
+            if guess and guessed is not None:
+                guessed.append(str(df.columns[0]))
     df = df.copy()
     df.index = index
     return df

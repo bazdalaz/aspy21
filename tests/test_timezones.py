@@ -293,3 +293,163 @@ def test_single_ambiguous_time_does_not_raise():
     result = localize_server_index(df, "Europe/Berlin")
 
     assert result.index[0] == pd.Timestamp("2025-10-26T02:30:00+01:00")
+
+
+def shown(instants: pd.DatetimeIndex) -> pd.DataFrame:
+    """A tag's frame as the server returns it: wall-clock times labelled Z, values 0, 1, ..."""
+    times = instants.tz_localize(None).tz_localize("UTC")
+    return pd.DataFrame({"T1": range(len(times))}, index=times)
+
+
+CLOCKS_GO_BACK = [
+    ("Europe/Berlin", "2026-10-25"),
+    ("Asia/Jerusalem", "2026-10-25"),
+    ("Europe/Dublin", "2026-10-25"),  # winter is "daylight saving time" there
+    ("Australia/Lord_Howe", "2026-04-05"),  # by 30 minutes
+    ("Europe/Moscow", "2014-10-26"),  # without daylight saving time
+]
+
+
+@pytest.mark.parametrize(("zone", "day"), CLOCKS_GO_BACK)
+@pytest.mark.parametrize("step", ["1s", "7min", "20min"])
+def test_both_passes_get_their_offsets(zone, day, step):
+    instants = pd.date_range(f"{day} 00:10", f"{day} 05:00", freq=step, tz=zone)
+    guessed: list[str] = []
+
+    result = localize_server_index(shown(instants), zone, guessed=guessed)
+
+    assert result.index.equals(instants.as_unit(cast(pd.DatetimeIndex, result.index).unit))
+    assert guessed == []
+
+
+BERLIN_2026 = "2026-10-25"
+
+
+def offsets(times: list[str], **kwargs: Any) -> tuple[list[int], list[str]]:
+    """Return the UTC offsets in hours for server times in Berlin, and the guessed tags."""
+    index = pd.DatetimeIndex([t if "-" in t else f"{BERLIN_2026}T{t}:00Z" for t in times])
+    guessed: list[str] = []
+    result = localize_server_index(
+        pd.DataFrame({"T1": range(len(times))}, index=index),
+        "Europe/Berlin",
+        guessed=guessed,
+        **kwargs,
+    )
+    assert list(result["T1"]) == list(range(len(times)))
+    found = [cast(Any, t).utcoffset().total_seconds() // 3600 for t in result.index]
+    return found, guessed
+
+
+@pytest.mark.parametrize(
+    ("times", "expected"),
+    [
+        # Two values at one time, in either pass, do not hide the step back
+        (["02:00", "02:20", "02:40", "02:00", "02:20", "02:20", "02:40"], [2, 2, 2, 1, 1, 1, 1]),
+        (["02:00", "02:20", "02:20", "02:40", "02:00", "02:20"], [2, 2, 2, 2, 1, 1]),
+        (["01:59", "02:59", "02:00", "03:00"], [2, 2, 1, 1]),
+    ],
+)
+def test_step_back_begins_the_second_pass(times, expected):
+    assert offsets(times) == (expected, [])
+
+
+@pytest.mark.parametrize(
+    ("times", "expected"),
+    [
+        (["01:50", "02:10", "03:10"], [2, 1, 1]),
+        (["02:10", "02:20", "02:50"], [1, 1, 1]),
+        # More than one step back is no order of time
+        (["02:20", "02:10", "02:30", "02:00"], [2, 1, 1, 1]),
+        (["02:10", "02:10", "02:40", "02:40"], [2, 1, 1, 1]),
+    ],
+)
+@pytest.mark.parametrize("repeats", [True, False])
+def test_offset_that_is_a_guess_is_reported(times, expected, repeats):
+    assert offsets(times, repeats=repeats) == (expected, ["T1"])
+
+
+@pytest.mark.parametrize(("repeats", "guessed"), [(True, ["T1"]), (False, [])])
+def test_equal_times(repeats, guessed):
+    """Two passes of hourly values, or two raw values at one time."""
+    assert offsets(["01:30", "02:30", "02:30", "03:30"], repeats=repeats) == ([2, 2, 1, 1], guessed)
+
+
+def test_each_clock_change_is_told_by_itself():
+    clear = ["02:10", "02:50", "02:05"]
+    other = ["2025-10-26T02:30:00Z"]  # one time only: standard time
+
+    # Next to each other, without a time in between
+    assert offsets([*other, *clear]) == ([1, 2, 2, 1], ["T1"])
+    assert offsets([*clear, "2027-10-31T02:01:00Z"]) == ([2, 2, 1, 1], ["T1"])
+    second = ["2027-10-31T02:40:00Z", "2027-10-31T02:01:00Z", "2027-10-31T02:01:00Z"]
+    assert offsets([*clear, *second]) == ([2, 2, 1, 2, 1, 1], [])
+
+
+def test_no_guess_outside_the_repeated_hour():
+    assert offsets(["01:59", "03:00", "04:00"]) == ([2, 1, 1], [])
+    assert offsets(["2026-03-29T01:59:00Z", "2026-03-29T03:00:00Z"]) == ([1, 2], [])
+    assert offsets([]) == ([], [])
+
+
+def autumn_client(mock_api, rows: dict[str, list[str]], **kwargs: Any):
+    """Return a client for Berlin whose server has these times of 2025-10-26 for each tag."""
+    body = [
+        {"ts": f"2025-10-26T{time}:00.000000Z", "name": tag, "value": float(i)}
+        for tag, times in rows.items()
+        for i, time in enumerate(times)
+    ]
+    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=body))
+    client = AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin", **kwargs)
+    return client, route
+
+
+AUTUMN_DAY: dict[str, Any] = {"start": "2025-10-26", "end": "2025-10-27"}
+
+
+@pytest.mark.usefixtures("definitions_known")
+def test_values_of_the_repeated_hour_keep_their_order(mock_api):
+    times = ["02:00", "02:20", "02:40", "02:00", "02:20", "02:20", "02:40"]
+    client, _ = autumn_client(mock_api, {"T1": times, "T2": ["01:00", "02:40", "02:10"]})
+
+    with client as c:
+        records = c.read(["T1", "T2"], **AUTUMN_DAY, read_type=ReaderType.RAW)
+        df = c.read(
+            ["T1", "T2"], **AUTUMN_DAY, read_type=ReaderType.RAW, output=OutputFormat.DATAFRAME
+        )
+
+    assert [r["value"] for r in records if r["tag"] == "T1"] == [0, 1, 2, 3, 4, 5, 6]
+    assert [r["value"] for r in records if r["tag"] == "T2"] == [0, 1, 2]
+    assert df["T1"].dropna().tolist() == [0, 1, 2, 3, 4, 5, 6]
+    assert df.index.is_monotonic_increasing
+
+
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize("output", OutputFormat)
+def test_one_warning_for_guessed_offsets_also_from_the_cache(mock_api, caplog, output):
+    sparse = {f"T{i}": ["01:00", "02:10", "03:30"] for i in range(5)}
+    client, route = autumn_client(mock_api, {**sparse, "CLEAR": ["02:40", "02:10"]}, cache=True)
+    results = []
+
+    with client as c:
+        for _ in range(2):
+            caplog.clear()
+            results.append(
+                c.read([*sparse, "CLEAR"], **AUTUMN_DAY, read_type=ReaderType.RAW, output=output)
+            )
+            (warning,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+            assert warning.startswith("T0, T1, T2 and 2 more: times in the hour that is repeated")
+            assert "one hour off" in warning
+
+    assert route.call_count == 1
+    assert str(results[0]) == str(results[1])
+
+
+@pytest.mark.usefixtures("definitions_known")
+def test_no_warning_for_hourly_interpolated_values(mock_api, caplog):
+    client, _ = autumn_client(mock_api, {"T1": ["01:30", "02:30", "02:30", "03:30"]})
+
+    with client as c:
+        records = c.read(["T1"], **AUTUMN_DAY, interval=3600)
+
+    assert [r["timestamp"][-6:] for r in records] == ["+02:00", "+02:00", "+01:00", "+01:00"]
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
