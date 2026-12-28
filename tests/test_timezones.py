@@ -533,7 +533,7 @@ def test_zoneinfo_gives_the_same_times_as_pandas(name, days):
     zone = ZoneInfo(name)
     for day in days:
         whole = pd.date_range(day, periods=24 * 360, freq="10s", name="time")
-        for index in (whole, whole[1500:]):
+        for index in (whole, pd.DatetimeIndex(whole[1500:])):
             for first in (True, False):
                 choice = np.full(len(index), first)
                 expected = index.tz_localize(zone, ambiguous=choice, nonexistent="shift_forward")
@@ -546,9 +546,9 @@ def test_quarter_hours_are_used_only_without_a_clock_change():
     zone = ZoneInfo("Europe/Berlin")
     day = pd.date_range("2026-10-25", periods=24 * 360, freq="10s")
 
-    assert utils._localize_by_quarter(day[3 * 360 :], zone) is not None
+    assert utils._localize_by_quarter(pd.DatetimeIndex(day[3 * 360 :]), zone) is not None
     assert utils._localize_by_quarter(day, zone) is None
-    assert utils._localize_by_quarter(day[::100], zone) is None  # few times
+    assert utils._localize_by_quarter(pd.DatetimeIndex(day[::100]), zone) is None  # few times
     sparse = pd.date_range("2026-01-01", periods=2000, freq="h")
     assert utils._localize_by_quarter(sparse, zone) is None
 

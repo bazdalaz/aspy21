@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from itertools import islice
-from typing import Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -331,7 +331,7 @@ def _localize_by_quarter(index: pd.DatetimeIndex, zone: ZoneInfo) -> pd.Datetime
     """
     if len(index) < _MANY_TIMES or index.hasnans:
         return None
-    codes, quarters = index.floor("15min").factorize()
+    codes, quarters = cast(Any, index).floor("15min").factorize()
     count = len(quarters)
     if count * 8 > len(index):
         return None
