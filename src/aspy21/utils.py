@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from itertools import islice
-from typing import TypeVar, cast
+from typing import Literal, TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -317,6 +317,25 @@ def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
     return current_time(server_tz).replace(tzinfo=None)
 
 
+# pandas 2 localizes to a ZoneInfo one time after another, but to a zone name in one step
+_SLOW_ZONEINFO = int(pd.__version__.split(".")[0]) < 3
+
+
+def _localize(
+    index: pd.DatetimeIndex, server_tz: str | tzinfo, ambiguous: np.ndarray | Literal["raise"]
+) -> pd.DatetimeIndex:
+    """Return naive server times in their zone; skipped times become the end of the gap."""
+    if _SLOW_ZONEINFO and type(server_tz) is ZoneInfo and server_tz.key:
+        with suppress(KeyError):  # pandas does not know the name
+            fast = index.tz_localize(
+                server_tz.key, ambiguous=ambiguous, nonexistent="shift_forward"
+            ).tz_convert(server_tz)
+            # pandas 2 has its own rules for a name: other times mean that they differ
+            if fast.tz_localize(None).equals(index):
+                return fast
+    return index.tz_localize(server_tz, ambiguous=ambiguous, nonexistent="shift_forward")
+
+
 def _first_pass(
     index: pd.DatetimeIndex,
     server_tz: str | tzinfo,
@@ -344,10 +363,8 @@ def _first_pass(
         be two values at one time
     """
     size = len(index)
-    first = index.tz_localize(server_tz, ambiguous=np.ones(size, bool), nonexistent="shift_forward")
-    second = index.tz_localize(
-        server_tz, ambiguous=np.zeros(size, bool), nonexistent="shift_forward"
-    )
+    first = _localize(index, server_tz, np.ones(size, bool))
+    second = _localize(index, server_tz, np.zeros(size, bool))
     after_end = np.zeros(size, bool) if until is None else np.asarray(second > until)
     length = second.asi8 - first.asi8  # of the repeated hour, 0 for a time that occurs once
     repeated = np.flatnonzero(length)
@@ -438,10 +455,10 @@ def _server_time_index(
         index = index.tz_localize(None)
     if server_tz is not None:
         try:
-            index = index.tz_localize(server_tz, ambiguous="raise", nonexistent="shift_forward")
+            index = _localize(index, server_tz, "raise")
         except Exception:  # noqa: BLE001 - pandas 2 raises pytz errors, not ValueError
             # Times that occur twice; the zone was validated by check_timezone, so any other
             # error is raised again by the calls below
             in_first, guess = _first_pass(index, server_tz, repeats=repeats, until=until)
-            index = index.tz_localize(server_tz, ambiguous=in_first, nonexistent="shift_forward")
+            index = _localize(index, server_tz, in_first)
     return index, guess

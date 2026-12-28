@@ -9,15 +9,17 @@ An IP.21 server in a UTC+3 zone showed that:
 
 import importlib
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from importlib.resources import files
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import dateutil.tz
 import httpx
+import numpy as np
 import pandas as pd
 import pytest
 
-from aspy21 import AspenCache, AspenClient, OutputFormat, ReaderType
+from aspy21 import AspenCache, AspenClient, OutputFormat, ReaderType, utils
 from aspy21.utils import localize_server_index, timezone_identity, to_server_time
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -502,3 +504,47 @@ def test_time_since_the_end_is_real_time(mock_api, monkeypatch, now, end, cached
             c.read(["T1"], start=end[:10], end=end, read_type=ReaderType.RAW)
 
     assert route.call_count == (1 if cached else 2)
+
+
+ZONE_DAYS = [
+    ("Europe/Berlin", ["2026-10-25", "2026-03-29", "2026-07-01", "1980-04-06"]),
+    ("Europe/Dublin", ["2026-10-25", "2026-03-29"]),
+    ("Australia/Lord_Howe", ["2026-04-05", "2026-10-04"]),
+    ("Asia/Kolkata", ["2026-10-25"]),
+]
+
+
+@pytest.mark.parametrize(("name", "days"), ZONE_DAYS)
+def test_zoneinfo_gives_the_same_times_as_pandas(name, days):
+    """All minutes of a day, also those that clocks skipped, with either choice for the repeated."""
+    zone = ZoneInfo(name)
+    for day in days:
+        index = pd.date_range(day, periods=24 * 60, freq="min")
+        for first in (True, False):
+            choice = np.full(len(index), first)
+            expected = index.tz_localize(zone, ambiguous=choice, nonexistent="shift_forward")
+            result = utils._localize(index, zone, choice)
+            pd.testing.assert_index_equal(result, expected)
+            assert cast(Any, result).tz is zone
+
+
+def test_zoneinfo_with_other_rules_than_its_name():
+    """The rules of the object count, not those that pandas has for the name."""
+    with files("tzdata").joinpath("zoneinfo", "America", "New_York").open("rb") as file:
+        zone = ZoneInfo.from_file(file, key="Europe/Berlin")
+    index = pd.date_range("2026-10-25", periods=48, freq="h")
+
+    result = utils._localize(index, zone, np.zeros(48, bool))
+
+    assert result.tz_localize(None).equals(index)
+    assert [t.utcoffset() for t in result] == [t.replace(tzinfo=zone).utcoffset() for t in index]
+
+
+def test_zoneinfo_with_a_name_pandas_does_not_know():
+    with files("tzdata").joinpath("zoneinfo", "Europe", "Berlin").open("rb") as file:
+        zone = ZoneInfo.from_file(file, key="Plant/Clock")
+    index = pd.DatetimeIndex(["2026-07-01 12:00"])
+
+    result = utils._localize(index, zone, "raise")
+
+    assert cast(Any, result[0]).utcoffset() == timedelta(hours=2)
