@@ -21,9 +21,10 @@ df = client.read(
 )
 ```
 
-- `start` and `end` are timestamps in ISO format. With only `start`, the read ends at the current
-  time. With neither, it returns the [current values](#current-values-snapshot). See
-  [Time zones](time-zones.md) for the zone they are in
+- `start` and `end` are ISO 8601 text or `datetime` objects; other formats raise `ValueError`, see
+  [Which times are accepted](time-zones.md#which-times-are-accepted). With only `start`, the read
+  ends at the current time. With neither, it returns the [current values](#current-values-snapshot).
+  See [Time zones](time-zones.md) for the zone they are in
 - Case does not matter in tag names (`tag1.pv` reads `TAG1.PV`); results use the names as given. A
   tag listed twice (in any case) is read once, under its first spelling. Names can have up to 256
   characters
@@ -73,6 +74,9 @@ with AspenClient(
     )
     print(f"Interpolated data points: {len(int_df)}")
 ```
+
+An INT read without `interval` returns one value per minute, also over long ranges: a day has 1,440
+values per tag. Give `interval` for another spacing.
 
 ## Current values (snapshot)
 
@@ -246,7 +250,10 @@ Aggregate reads query the `aggregates` table with a period in tenths of seconds:
   aggregate periods, also on a day on which clocks change (a 25-hour day has a period of
   24 hours). Timezone-aware `start` and `end` are converted to server time first. A
   difference under 1 second raises `ValueError` before any request
-- **With interval**: `period = interval * 10` → returns multiple values (one per interval period)
+- **With interval**: `period = interval * 10` → returns multiple values (one per interval period).
+  Only whole periods count: over 08:00 to 09:00, an interval of 1500 seconds returns 2 values, for
+  08:00 to 08:50, and the last 10 minutes are left out. An interval longer than the range raises
+  `ValueError` before any request, as IP.21 would return no value
 
 Example: A 24-hour period becomes `864000` tenths of seconds (24 × 60 × 60 × 10), while a 10-minute interval becomes `6000` (600 × 10).
 

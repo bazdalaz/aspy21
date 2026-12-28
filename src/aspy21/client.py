@@ -291,11 +291,14 @@ class AspenClient:
                 IP.21 reads and returns timestamps in the server's local time.
 
                 - None: Return naive server-local timestamps (default). Timezone-aware
-                  start/end values are converted to this machine's local zone.
+                  start/end values are converted to this machine's local zone, and its
+                  clock is the current time for a read without end and for a snapshot.
                 - Zone name or tzinfo: Return timestamps in that zone, and convert
                   timezone-aware start/end values to it. pandas must be able to use the
                   tzinfo: zoneinfo.ZoneInfo and datetime.timezone work, zones of
-                  dateutil.tz.gettz() only with some versions.
+                  dateutil.tz.gettz() only with some versions. When clocks go back, the two
+                  passes of the repeated hour are told apart by the order of a tag's values;
+                  a warning names the tags for which that is a guess.
             retries: How many times to repeat a request after a transient failure
                 (default: 2, so up to 3 attempts; 0 disables retries). Connection errors,
                 connect timeouts and HTTP 429/502/503/504 are retried with exponential
