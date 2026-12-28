@@ -1080,6 +1080,7 @@ class AspenClient:
         # Convert output enum to boolean for internal use
         as_df = output == OutputFormat.DATAFRAME
 
+        end_given = end is not None
         effective_read_type, start, end, interval, limit = self._resolve_read_args(
             start=start, end=end, interval=interval, limit=limit, read_type=read_type
         )
@@ -1128,7 +1129,8 @@ class AspenClient:
         # Taken before any request: a result is not stored if the cache is cleared meanwhile
         generation = self._cache._current_generation if self._cache else 0
         notes: list[str] = []  # warnings about the result, repeated when it is a cache hit
-        if self._cache and self._is_historical_data(end):
+        # Without an end, the read ends now: the next one has another range and never hits
+        if self._cache and end_given and self._is_historical_data(end):
             cache_operation = self._determine_cache_operation(effective_read_type, start, end)
             cache_key_params = build_cache_key_params()
             cached_result = self._cache.get(cache_operation, _notes=notes, **cache_key_params)

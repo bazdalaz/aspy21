@@ -1069,6 +1069,19 @@ class TestHistoricalAfter:
 
         assert len(mock_api.calls) == 1
 
+    @pytest.mark.usefixtures("definitions_known")
+    @respx.mock
+    def test_read_without_end_is_not_stored(self, mock_api):
+        """It ends now, so no later read has the same range."""
+        route = _mock_sql(mock_api)
+        with _client(cache=CacheConfig(historical_after=0)) as client:
+            for _ in range(2):
+                client.read(["TAG1"], start=START)
+            stats = client.get_cache_stats()
+        assert route.call_count == 2
+        assert stats is not None
+        assert (stats["size"], stats["misses"]) == (0, 0)
+
     def test_default(self):
         assert CacheConfig().historical_after == 3600
 

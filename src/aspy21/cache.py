@@ -221,6 +221,9 @@ class CacheConfig:
     never cached. A read without a value for one of its tags is cached for at most an hour,
     as the values may arrive late.
 
+    Results are copied in and out of the cache. Only a cell of a DataFrame that itself holds a
+    list or dict is shared by the copies; IP.21 is not known to send such values.
+
     Sizes and times are ints: at least 1 for ``max_size`` and ``max_bytes``, at least 0 for
     the others. ``max_bytes`` can also be None.
 
