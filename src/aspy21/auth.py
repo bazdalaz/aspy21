@@ -16,8 +16,6 @@ from typing import TYPE_CHECKING
 import httpx
 
 if TYPE_CHECKING:
-    from http.cookiejar import Cookie
-
     from httpx import Auth
 
 # Sent by a call when the client has no auth: an explicit "no credentials", so auth
@@ -77,42 +75,33 @@ def _basic_identity(user: str | bytes, password: str | bytes) -> str:
 _REQUEST_HEADERS = frozenset({b"content-type", b"content-length"})
 
 
-def _cookies(http_client: httpx.Client) -> list[tuple[str, str, str, str | None]]:
-    """Return the cookies of a client that are still valid, in a fixed order.
-
-    Raises:
-        RuntimeError: If other threads keep adding and removing cookies meanwhile
-    """
-    cookies: list[Cookie] | None = None
-    attempts = 10
-    while cookies is None:
-        try:
-            cookies = list(http_client.cookies.jar)
-        except RuntimeError:  # a reply to another thread changed the cookies
-            attempts -= 1
-            if not attempts:
-                raise
-    return sorted(
-        ((c.domain, c.path, c.name, c.value) for c in cookies if not c.is_expired()),
-        key=lambda cookie: cookie[:3],
-    )
+def _cookie_headers(http_client: httpx.Client, base_url: str) -> list[str | None]:
+    """Return the Cookie headers a client sends to the endpoints of base_url, [] if none."""
+    # Most clients have none; a reply to another thread may add one during this look
+    with contextlib.suppress(RuntimeError):
+        if not http_client.cookies:
+            return []
+    headers = []
+    for endpoint in ("SQL", "Browse"):  # a cookie can be limited to a path
+        request = httpx.Request("GET", f"{base_url}/{endpoint}")
+        # Decides by domain, path, scheme and expiry, and holds the lock of the cookies
+        http_client.cookies.set_cookie_header(request)
+        headers.append(request.headers.get("Cookie"))
+    return headers if any(headers) else []
 
 
-def _settings_identity(http_client: httpx.Client, *, with_cookies: bool) -> str:
+def _settings_identity(http_client: httpx.Client, *, cookies_for: str | None) -> str:
     """Return a keyed digest of what a client adds to every request, which can name a user.
 
-    These are its default headers, its default query parameters and, if asked for, its cookies.
+    These are its default headers and query parameters and, with ``cookies_for``, the cookies it
+    sends to that base_url.
     """
     headers = [
         (name.lower().decode("latin-1"), value.decode("latin-1"))
         for name, value in http_client.headers.raw
         if name.lower() not in _REQUEST_HEADERS
     ]
-    try:
-        cookies = _cookies(http_client) if with_cookies else []
-    except RuntimeError:
-        # Unknown cookies: an identity of its own, so that nothing is shared
-        return f"unknown:{uuid.uuid4().hex}"
+    cookies = _cookie_headers(http_client, cookies_for) if cookies_for else []
     # Stable sort: headers with the same name keep their order
     headers.sort(key=lambda header: header[0])
     data = json.dumps([headers, http_client.params.multi_items(), cookies])

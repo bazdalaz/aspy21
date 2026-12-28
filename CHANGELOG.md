@@ -56,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Clients share cached results and tag definitions only if `verify_ssl` and the default headers and
-  parameters of their HTTP clients are the same as well, and the cookies of a provided `http_client`.
+  parameters of their HTTP clients are the same as well, and the cookies that a provided
+  `http_client` sends to the server (for tag definitions only if the client has no credentials).
   Use one client per user when event hooks or an Auth object sign requests for changing users
 - Cached reads are kept apart for two `server_timezone` values that have the same name and different
   offsets

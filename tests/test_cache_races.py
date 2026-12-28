@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from aspy21 import AspenCache, AspenClient, ReaderType
+from aspy21.cache import store
 from aspy21.tag_types import TAG_TYPES
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -182,10 +183,10 @@ def test_rejected_look_up_from_before_is_not_remembered(server, http, caplog):
 def test_newer_entry_is_kept():
     """A late result does not replace or remove one that was stored after the invalidation."""
     cache = AspenCache()
-    before = cache._current_generation
+    before = cache._generation
     cache.invalidate()
     cache.set("search", ["new"], tag="T*")
 
-    cache.set("search", ["old"], _generation=before, tag="T*")
+    store(cache, "search", ["old"], {"tag": "T*"}, generation=before)
 
     assert cache.get("search", tag="T*") == ["new"]

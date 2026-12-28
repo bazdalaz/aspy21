@@ -307,7 +307,7 @@ class TestOneIdentity:
             monkeypatch.setattr(
                 AspenClient,
                 "_client_cache_identity",
-                lambda self, *args: {**original(self, *args), "new": "part"},
+                lambda self, *args, **kwargs: {**original(self, *args, **kwargs), "new": "part"},
             )
             assert client.invalidate_cache(tags=["TAG1"]) == 0
             client.read(["TAG1"], start=START, end=END)
@@ -358,9 +358,12 @@ class TestHttpClientSettings:
                 client.read(["TAG1"], start=START, end=END)
                 client.search(tag="TEMP*")
                 assert (sql.call_count, browse.call_count) == (requests, requests)
-            # Only the results of the present settings belong to the client
-            assert client.invalidate_cache(tags=["TAG1"]) == 1
-            assert client.get_cache_stats()["size"] == 3  # type: ignore[index]
+            # Also what was stored with other settings, which may come back
+            assert client.invalidate_cache(tags=["TAG1"]) == 2
+            for value, requests in [(one, 3), (two, 4)]:
+                setattr(http, setting, value)
+                client.read(["TAG1"], start=START, end=END)
+                assert sql.call_count == requests
 
     @each_setting
     @respx.mock
@@ -480,24 +483,84 @@ class TestHttpClientSettings:
             http.headers["User-Agent"] = "someone"
             assert self._identity(client) != before
 
-    def test_cookies_that_keep_changing_share_nothing(self, monkeypatch):
-        """Other threads may change the cookies while they are read."""
-
-        class BusyJar:
-            failures = 3
-
-            def __iter__(self) -> Any:
-                if self.failures:
-                    self.failures -= 1
-                    raise RuntimeError("dictionary changed size during iteration")
-                return iter(())
+    @pytest.mark.parametrize(
+        ("attributes", "counts"),
+        [
+            ("Path=/", True),
+            ("Path=/ProcessData; Secure", True),
+            ("Path=/ProcessData/AtProcessDataREST.dll/Browse", True),
+            ("Path=/other", False),
+        ],
+    )
+    def test_only_cookies_sent_to_the_server_count(self, attributes, counts):
+        def set_cookie(url: str, value: str) -> None:
+            http.cookies.extract_cookies(
+                httpx.Response(
+                    200,
+                    headers={"Set-Cookie": f"SID={value}; {attributes}"},
+                    request=httpx.Request("GET", url),
+                )
+            )
 
         with httpx.Client() as http, _client(http_client=http) as client:
             before = self._identity(client)
-            http.cookies.jar = jar = BusyJar()  # type: ignore[assignment]
+            set_cookie("https://login.example.com/x", "other")
             assert self._identity(client) == before
-            jar.failures = 1000
-            assert self._identity(client) != self._identity(client)
+            set_cookie(BASE_URL, "own")
+            assert (self._identity(client) != before) is counts
+
+    def test_secure_cookie_does_not_count_for_http(self):
+        url = BASE_URL.replace("https", "http")
+        with httpx.Client() as http, _client(http_client=http, base_url=url) as client:
+            before = self._identity(client)
+            http.cookies.set("SID", "one", domain="aspen.local")
+            (cookie,) = http.cookies.jar
+            assert self._identity(client) != before
+            cookie.secure = True
+            assert self._identity(client) == before
+
+    @pytest.mark.usefixtures("definitions_known")
+    @respx.mock
+    def test_cookie_of_another_server_changing_during_a_read(self):
+        with httpx.Client() as http, _client(http_client=http) as client:
+
+            def reply(request: httpx.Request) -> httpx.Response:
+                http.cookies.set("SID", str(route.call_count), domain="login.example.com")
+                return httpx.Response(200, json=SQL_ROWS)
+
+            route = respx.post(f"{BASE_URL}/SQL").mock(side_effect=reply)
+            for _ in range(3):
+                client.read(["TAG1"], start=START, end=END)
+            assert route.call_count == 1
+
+    @pytest.mark.parametrize("rejected", [False, True])
+    @pytest.mark.parametrize("login", ["auth", "url", None])
+    @respx.mock
+    def test_definitions_with_a_cookie_renewed_in_every_reply(self, login, rejected, caplog):
+        """With a login they are asked for once; without one, the cookie may be the login."""
+        lookups = []
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            headers = {"Set-Cookie": f"SID={route.call_count}; Path=/"}
+            if b"definition" in request.content.lower():
+                lookups.append(request)
+                if rejected:
+                    return httpx.Response(403, headers=headers)
+            rows = [{**row, "definition": "IP_AnalogDef"} for row in SQL_ROWS]
+            return httpx.Response(200, json=rows, headers=headers)
+
+        route = respx.post(f"{BASE_URL}/SQL").mock(side_effect=reply)
+        url = BASE_URL.replace("//", "//alice:a@") if login == "url" else BASE_URL
+        auth = ALICE if login == "auth" else None
+        with (
+            httpx.Client(auth=auth) as http,
+            _client(False, base_url=url, http_client=http) as client,
+        ):
+            for _ in range(4):
+                client.read(["TAG1"], start=START, end=END)
+        asked = 1 if login else 4
+        assert len(lookups) == asked
+        assert caplog.text.count("Tag definitions unavailable, types") == (asked if rejected else 0)
 
     @respx.mock
     @pytest.mark.usefixtures("definitions_known")

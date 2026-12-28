@@ -331,6 +331,10 @@ class CacheEntry:
 class AspenCache:
     """Thread-safe LRU cache with TTL support and a memory limit for Aspen API responses."""
 
+    # Replaced by every invalidation. store() compares it, so that a result requested before
+    # one is not stored after it. Set here as well for subclasses with their own __init__()
+    _generation: object = object()
+
     def __init__(self, config: CacheConfig | None = None):
         """Initialize cache with configuration.
 
@@ -341,7 +345,6 @@ class AspenCache:
         self._cache: dict[str, CacheEntry] = {}
         self._bytes = 0  # sum of the entries' sizes
         self._next_expiry = math.inf  # no entry expires before this time
-        self._generation = 0  # number of invalidate() and invalidate_where() calls
         self._lock = threading.Lock()
         self._hits = 0
         self._misses = 0
@@ -366,12 +369,6 @@ class AspenCache:
         """
         key_str = _key_text([operation, params])
         return hashlib.sha256(key_str.encode()).hexdigest()
-
-    @property
-    def _current_generation(self) -> int:
-        """Changes with every invalidation; read it before a request and pass it to set()."""
-        with self._lock:
-            return self._generation
 
     def _ttl(self, operation: str) -> int:
         """Return the configured TTL of an operation in seconds."""
@@ -413,7 +410,7 @@ class AspenCache:
         if expired_keys:
             logger.debug(f"Cleaned up {len(expired_keys)} expired cache entries")
 
-    def get(self, operation: str, *, _notes: list[str] | None = None, **params: Any) -> Any | None:
+    def get(self, operation: str, **params: Any) -> Any | None:
         """Get value from cache if present and not expired.
 
         Args:
@@ -423,8 +420,12 @@ class AspenCache:
         Returns:
             Cached value or None if not found or expired
         """
+        return self._lookup(operation, params)[0]
+
+    def _lookup(self, operation: str, params: dict[str, Any]) -> tuple[Any | None, tuple[str, ...]]:
+        """get(), with the notes of the entry."""
         if not self.config.enabled:
-            return None
+            return None, ()
 
         key = self._generate_key(operation, **params)
 
@@ -436,27 +437,18 @@ class AspenCache:
             if entry is None:
                 self._misses += 1
                 logger.debug(f"Cache miss: {operation} (key={key})")
-                return None
+                return None, ()
 
             self._hits += 1
             # Move to the end: most recently used
             self._cache[key] = self._cache.pop(key)
             logger.debug(f"Cache hit: {operation} (key={key}, {entry})")
             value = entry.value
-            if _notes is not None:
-                _notes.extend(entry.notes)
         # Copied outside the lock: stored values are never modified in place
-        return _copy_value(value)
+        return _copy_value(value), entry.notes
 
     def set(
-        self,
-        operation: str,
-        value: Any,
-        ttl_seconds: int | None = None,
-        *,
-        _generation: int | None = None,
-        _notes: Iterable[str] = (),
-        **params: Any,
+        self, operation: str, value: Any, ttl_seconds: int | None = None, **params: Any
     ) -> None:
         """Store value in cache with TTL.
 
@@ -469,6 +461,19 @@ class AspenCache:
             ttl_seconds: Time-to-live in seconds. If None, uses default for operation.
             **params: Parameters that were used for the operation
         """
+        self._store(operation, value, params, ttl_seconds)
+
+    def _store(
+        self,
+        operation: str,
+        value: Any,
+        params: dict[str, Any],
+        ttl_seconds: int | None = None,
+        *,
+        generation: object = None,
+        notes: Iterable[str] = (),
+    ) -> None:
+        """set(), with notes, and only if there was no invalidation since generation."""
         if not self.config.enabled:
             return
 
@@ -480,10 +485,10 @@ class AspenCache:
         # large results
         value = _copy_value(value)
         size = _ENTRY_OVERHEAD + _estimate_size((value, params))
-        entry = CacheEntry(value, ttl_seconds, operation, dict(params), size, tuple(_notes))
+        entry = CacheEntry(value, ttl_seconds, operation, dict(params), size, tuple(notes))
 
         with self._lock:
-            if _generation is not None and _generation != self._generation:
+            if generation is not None and generation is not self._generation:
                 # The value may be one that the invalidation was meant to remove
                 logger.debug(f"Not cached: {operation} (key={key}), invalidated meanwhile")
                 return
@@ -519,7 +524,7 @@ class AspenCache:
         """
         if operation is None and not params:
             with self._lock:
-                self._generation += 1
+                self._generation = object()
                 count = len(self._cache)
                 self._cache.clear()
                 self._bytes = 0
@@ -548,7 +553,7 @@ class AspenCache:
             Number of entries invalidated
         """
         with self._lock:
-            self._generation += 1
+            self._generation = object()
             entries = list(self._cache.items())
         # Without the lock, as the predicate may use the cache. An entry stored from here on
         # comes from a request made after this call began, so it can stay
@@ -592,3 +597,45 @@ class AspenCache:
             self._hits = 0
             self._misses = 0
         logger.debug("Cache stats cleared")
+
+
+def _is_original(method: Callable[..., Any], original: Callable[..., Any]) -> bool:
+    """Return False if a subclass or an instance has a method of its own instead."""
+    return getattr(method, "__func__", None) is original
+
+
+def lookup(
+    cache: AspenCache, operation: str, params: dict[str, Any]
+) -> tuple[Any | None, tuple[str, ...]]:
+    """Return the cached value, or None, and the notes stored with it.
+
+    A get() of a subclass is called with its public arguments only, and gives no notes.
+    """
+    if _is_original(cache.get, AspenCache.get):
+        return cache._lookup(operation, params)
+    return cache.get(operation, **params), ()
+
+
+def store(
+    cache: AspenCache,
+    operation: str,
+    value: Any,
+    params: dict[str, Any],
+    *,
+    generation: object,
+    ttl_seconds: int | None = None,
+    notes: Iterable[str] = (),
+) -> None:
+    """Store a value, unless the cache was invalidated since generation.
+
+    A set() of a subclass is called with its public arguments only, with a lifetime only if one
+    is given here. An invalidation in the moment between the check and that call is missed.
+    """
+    if _is_original(cache.set, AspenCache.set):
+        cache._store(operation, value, params, ttl_seconds, generation=generation, notes=notes)
+    elif generation is not cache._generation:
+        logger.debug(f"Not cached: {operation}, invalidated meanwhile")
+    elif ttl_seconds is None:
+        cache.set(operation, value, **params)
+    else:
+        cache.set(operation, value, ttl_seconds=ttl_seconds, **params)

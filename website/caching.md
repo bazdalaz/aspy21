@@ -105,12 +105,16 @@ entries). Two separate Auth objects or HTTP clients never share entries, even
 with equal settings, because their credentials cannot be compared. `verify_ssl` must be the
 same, too.
 
-The default headers, default parameters and cookies of an `http_client` count as well, as they can
-hold a login. When one of them changes, the next read asks the server again; results for the
+The default headers and default parameters of an `http_client` count as well, as they can hold a
+login, and so do the cookies that it sends to `base_url`. Cookies of other servers do not count. When one of them changes, the next read asks the server again; results for the
 earlier values are used again if these come back. So a value that changes with every request, such
 as a request ID in the default headers or a session cookie that the server renews in every reply,
 means that nothing is found in the cache. The first reply that sets a cookie has the same effect
 once. The cookies of a client without `http_client` do not count.
+
+The [tag definitions](reading.md#value-types) are shared in the same way, but cookies count for them
+only if the client has no `auth` and no credentials in `base_url`. In that case, a cookie renewed in
+every reply also repeats the request for the definitions on every read.
 
 Use one client for each user when event hooks, or an Auth object that signs for changing users, add
 the login to a request: the cache cannot see what they send. It cannot see either how a provided
@@ -153,7 +157,8 @@ count = client.invalidate_cache(tags=["TAG1"])
 
 A cached read is removed when it includes any of the given tags (in any letter case, as in
 `read()`) and its start and end match. Only reads from this client's server, datasource and
-credentials are affected; search results are kept. Without arguments, `invalidate_cache()`
+credentials are affected, whatever headers, parameters and cookies they were stored with; search
+results are kept. Without arguments, `invalidate_cache()`
 does the same as `clear_cache()`: it also forgets the tag definitions that all clients in the
 process remember (see [Value types](reading.md#value-types)).
 

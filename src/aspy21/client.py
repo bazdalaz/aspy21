@@ -35,7 +35,7 @@ from .auth import (
     _settings_identity,
     _split_url_credentials,
 )
-from .cache import AspenCache, CacheConfig
+from .cache import AspenCache, CacheConfig, lookup, store
 from .errors import AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
@@ -267,7 +267,8 @@ class AspenClient:
                         With a cache, use one client per user when event hooks or an
                         Auth object sign requests for changing users: the cache cannot
                         see that, nor how the httpx.Client checks certificates. It does
-                        see its auth, default headers, default params and cookies.
+                        see its auth, default headers, default params and the cookies
+                        it sends to base_url.
             cache: Cache configuration:
 
                   - None: No caching (default)
@@ -622,7 +623,7 @@ class AspenClient:
         return "read_historical"
 
     def _client_cache_identity(
-        self, call_auth: tuple[Auth, str | None] | None = None
+        self, call_auth: tuple[Auth, str | None] | None = None, *, with_cookies: bool = True
     ) -> dict[str, str | bool | None]:
         """Return the server, datasource, credentials and settings that results come from.
 
@@ -635,16 +636,18 @@ class AspenClient:
         password itself.
 
         The default headers and query parameters of the HTTP client can name a user as
-        well: a keyed digest of them is included, with the cookies of a provided
-        http_client. The cookies of an own client are left out, as only the server sets
-        them, for the credentials it got. ``call_auth`` is the auth a call started with;
-        everything else is read now, so comparing two identities shows a change.
+        well: a keyed digest of them is included, with the cookies that a provided
+        http_client sends to base_url, unless with_cookies is False. The cookies of an
+        own client are left out, as only the server sets them, for the credentials it
+        got. ``call_auth`` is the auth a call started with; everything else is read now,
+        so comparing two identities shows a change.
         """
+        cookies_for = self.base_url if with_cookies and not self._owns_client else None
         return {
             "base_url": self.base_url,
             "datasource": self.datasource,
             "credentials": (call_auth or self._call_auth())[1],
-            "settings": _settings_identity(self._client, with_cookies=not self._owns_client),
+            "settings": _settings_identity(self._client, cookies_for=cookies_for),
             "verify_ssl": self._verifies_ssl,
         }
 
@@ -730,6 +733,8 @@ class AspenClient:
         # then not cached
         TAG_TYPES.clear()
         if self._cache:
+            # Here as well, for a subclass of AspenCache with an invalidate() of its own
+            self._cache._generation = object()
             return self._cache.invalidate()
         return 0
 
@@ -740,7 +745,8 @@ class AspenClient:
 
         With no arguments the whole cache is cleared, and the tag types that all clients in
         the process remember are forgotten (see clear_cache()). Otherwise cached read results
-        from this client's server, datasource and credentials are removed when they
+        from this client's server, datasource and credentials, whatever headers, params
+        and cookies its http_client had, are removed when they
         match every argument given: any of their tags is in ``tags``, and their start
         and end equal ``start`` and ``end``. Start and end are compared as server times, so
         any string accepted by read() for the same instant matches. The results of reads and
@@ -771,6 +777,9 @@ class AspenClient:
             return 0
 
         identity = self._client_cache_identity()
+        # Entries stored with other headers, params or cookies as well: they would be found
+        # again when the old values come back
+        del identity["settings"]
         # Tag names are case-insensitive, as in read()
         tag_set = {tag_key(tag) for tag in tags} if tags is not None else None
 
@@ -789,6 +798,7 @@ class AspenClient:
                 return False
             return end is None or params.get("end") == end
 
+        self._cache._generation = object()  # see clear_cache()
         return self._cache.invalidate_where(matches)
 
     def _resolve_read_args(
@@ -1128,16 +1138,16 @@ class AspenClient:
         cache_key_params: dict | None = None
         cache_operation = ""
         # Taken before any request: a result is not stored if the cache is cleared meanwhile
-        generation = self._cache._current_generation if self._cache else 0
+        generation = self._cache._generation if self._cache else None
         notes: list[str] = []  # warnings about the result, repeated when it is a cache hit
         # Without an end, the read ends now: the next one has another range and never hits
         if self._cache and end_given and self._is_historical_data(end):
             cache_operation = self._determine_cache_operation(effective_read_type, start, end)
             cache_key_params = build_cache_key_params()
-            cached_result = self._cache.get(cache_operation, _notes=notes, **cache_key_params)
+            cached_result, cached_notes = lookup(self._cache, cache_operation, cache_key_params)
             if cached_result is not None:
                 logger.debug(f"Cache hit for {cache_operation}")
-                for note in notes:
+                for note in cached_notes:
                     logger.warning(note)
                 return cached_result
 
@@ -1221,16 +1231,17 @@ class AspenClient:
                     for column in frame.columns.intersection(tags)
                     if not np.all(frame[column].isna())
                 }
-                ttl = self._cache._ttl(cache_operation)
+                ttl = None  # the configured one
                 if len(with_values) < len(tags):
-                    ttl = min(ttl, _INCOMPLETE_TTL)
-                self._cache.set(
+                    ttl = min(self._cache._ttl(cache_operation), _INCOMPLETE_TTL)
+                store(
+                    self._cache,
                     cache_operation,
                     result,
-                    ttl,
-                    _generation=generation,
-                    _notes=notes,
-                    **cache_key_params,
+                    cache_key_params,
+                    generation=generation,
+                    ttl_seconds=ttl,
+                    notes=notes,
                 )
                 logger.debug(f"Cached result for {cache_operation}")
 
@@ -1268,8 +1279,17 @@ class AspenClient:
         """
         origin = {"base_url": base_url, "datasource": datasource}
 
+        # A login tells users apart: a cookie that the server renews in every reply must not
+        # repeat the look-up on every read. Without one, the cookie may be the login
+        with_cookies = call_auth[0] is _NO_AUTH
+
         def current_identity() -> tuple[str | bool | None, ...]:
-            return tuple({**self._client_cache_identity(call_auth), **origin}.values())
+            return tuple(
+                {
+                    **self._client_cache_identity(call_auth, with_cookies=with_cookies),
+                    **origin,
+                }.values()
+            )
 
         # Not the identity of the data request: its reply may have set a cookie
         identity = current_identity()
@@ -1434,10 +1454,10 @@ class AspenClient:
             }
 
         cache_key_params: dict | None = None
-        generation = self._cache._current_generation if self._cache else 0  # see read()
+        generation = self._cache._generation if self._cache else None  # see read()
         if self._cache:
             cache_key_params = build_cache_key_params()
-            cached_result = self._cache.get("search", **cache_key_params)
+            cached_result, _ = lookup(self._cache, "search", cache_key_params)
             if cached_result is not None:
                 logger.debug("Cache hit for search")
                 return cached_result
@@ -1471,7 +1491,7 @@ class AspenClient:
                     "parameters or cookies of the http_client changed during the search"
                 )
             else:
-                self._cache.set("search", result, _generation=generation, **cache_key_params)
+                store(self._cache, "search", result, cache_key_params, generation=generation)
                 logger.debug("Cached search results")
         return result
 
