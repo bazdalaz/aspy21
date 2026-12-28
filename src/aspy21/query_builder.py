@@ -594,7 +594,11 @@ def wall_clock_period(
     Raises:
         ValueError: If the period is under 1 second, so a period of 0 never reaches IP.21
     """
-    period = to_server_time(end, server_timezone) - to_server_time(start, server_timezone)
+    first, last = to_server_time(start, server_timezone), to_server_time(end, server_timezone)
+    period = last - first
     if period < pd.Timedelta(seconds=1):
-        raise ValueError("Aggregate reads without interval need end at least 1 second after start")
+        raise ValueError(
+            "Aggregate reads without interval need end at least 1 second after start, "
+            f"got {first} to {last} in server time"
+        )
     return period

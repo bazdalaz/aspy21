@@ -477,14 +477,24 @@ class TestPeriodAroundSkippedHour:
         """00:00-05:00 is 4 h elapsed but 5 h on the clock."""
         assert self.period("2026-03-29 00:00:00", "2026-03-29 05:00:00") == 50 * 3600
 
-    def test_start_in_skipped_hour_uses_wall_clock(self):
-        assert self.period("2026-03-29 02:30:00", "2026-03-29 05:00:00") == 25 * 3600
+    def test_start_in_skipped_hour_is_the_end_of_it(self):
+        """02:30 did not exist: the range starts at 03:00."""
+        assert self.period("2026-03-29 02:30:00", "2026-03-29 05:00:00") == 20 * 3600
 
-    def test_range_inside_skipped_hour_is_sent(self, mock_api):
-        """02:00-02:15 is 15 minutes on the clock, which is what IP.21 counts."""
-        assert period_sent(
-            mock_api, "2026-03-29T02:00:00", "2026-03-29T02:15:00", "Europe/Berlin"
-        ) == (15 * 60 * 10)
+    def test_range_inside_skipped_hour_raises(self, mock_api):
+        """Both ends are 03:00: there is no time between them."""
+        with (
+            AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as c,
+            pytest.raises(ValueError, match=r"got 2026-03-29 03:00:00 to 2026-03-29 03:00:00 in"),
+        ):
+            c.read(
+                ["T1"],
+                start="2026-03-29T02:00:00",
+                end="2026-03-29T02:15:00",
+                read_type=ReaderType.AVG,
+            )
+
+        assert not mock_api.calls
 
 
 class TestPeriodUnderOneSecond:

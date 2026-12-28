@@ -204,8 +204,8 @@ def check_dst_period(client, tags, tz) -> None:
     if day is None:
         r.skip("aggregate over a DST change", f"none in the last 400 days in {tz}")
         return
-    start = day.tz_localize(None).normalize()
-    end = start + pd.Timedelta(days=1)
+    start = day.tz_localize(None)  # 01:00 if clocks skipped midnight
+    end = start.normalize() + pd.Timedelta(days=1)
     elapsed = int((day_start(end, tz) - day).total_seconds())
     hours = elapsed / 3600
     r.emit(f"  [INFO] {start:%Y-%m-%d} in {tz} has {hours:g} hours")

@@ -250,3 +250,52 @@ def test_other_years_raise_before_any_request(mock_api, monkeypatch, value, zone
 def test_no_query_with_a_year_of_another_century(year):
     with pytest.raises(ValueError, match="1949 to 2035"):
         sql_timestamp(f"{year}-06-01")
+
+
+SPRING = [
+    # zone, last moment before the gap, a time in it, the first one after it
+    pytest.param(BERLIN, "2026-03-29 01:59:59", "2026-03-29 02:30", "03:00:00", id="Berlin"),
+    pytest.param(ZoneInfo(BERLIN), "2026-03-29 01:59:59", "2026-03-29 02:00", "03:00:00", id="key"),
+    pytest.param("Asia/Jerusalem", "2026-03-27 01:59:59", "2026-03-27 02:59", "03:00:00", id="IL"),
+    # 30 minutes, and a gap at midnight, in which a date without a time falls
+    pytest.param(
+        "Australia/Lord_Howe", "2026-10-04 01:59:59", "2026-10-04 02:10", "02:30:00", id="30min"
+    ),
+    # Samoa left out the whole day
+    pytest.param("Pacific/Apia", "2011-12-29 23:59:59", "2011-12-30 08:00", "00:00:00", id="day"),
+    pytest.param("Asia/Beirut", "2026-03-28 23:59:59", "2026-03-29", "01:00:00", id="Beirut"),
+]
+
+
+@pytest.mark.parametrize(("zone", "before", "skipped", "after"), SPRING)
+def test_time_in_the_skipped_hour_is_the_end_of_it(mock_api, zone, before, skipped, after):
+    """IP.21 would read it one hour earlier."""
+    instant = pd.Timestamp(before, tz=zone) + pd.Timedelta(seconds=1)
+    moved = f"{instant:%d-%b-%y} {after}"
+    noon = pd.Timestamp(f"{instant:%Y-%m-%d} 12:00")
+    assert sent_range(mock_api, skipped, noon, zone) == [moved, f"{noon:%d-%b-%y} 12:00:00"]
+    # The hour before the gap is read whole
+    start = pd.Timestamp(before).floor("h")
+    assert sent_range(mock_api, start, skipped, zone) == [f"{start:%d-%b-%y %H:%M:%S}", moved]
+    assert sent_range(mock_api, before, noon, zone)[0] == f"{pd.Timestamp(before):%d-%b-%y %X}"
+    # The end of the gap is what an aware time for the same moment gives
+    assert sent_range(mock_api, instant.tz_convert("UTC"), noon, zone)[0] == moved
+
+
+@pytest.mark.parametrize("zone", [None, "UTC", timezone(timedelta(hours=1))])
+def test_no_skipped_hour_without_a_clock_change(mock_api, zone):
+    sent = sent_range(mock_api, "2026-03-29 02:30", "2026-03-29 02:45", zone)
+
+    assert sent == ["29-Mar-26 02:30:00", "29-Mar-26 02:45:00"]
+
+
+@pytest.mark.usefixtures("definitions_known")
+def test_skipped_and_first_time_share_a_cached_result(mock_api):
+    row = {"ts": "2026-03-29T03:00:00.000000Z", "name": "T1", "value": 1.0}
+    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[row]))
+
+    with client(cache=True) as c:
+        for start in ("2026-03-29 02:30", "2026-03-29 03:00", "2026-03-29T01:00Z"):
+            c.read(["T1"], start=start, end="2026-03-29 04:00", read_type=ReaderType.RAW)
+        assert route.call_count == 1
+        assert c.invalidate_cache(start="2026-03-29 02:10") == 1

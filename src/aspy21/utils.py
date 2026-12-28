@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
-from datetime import UTC, date, datetime, timezone, tzinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from itertools import islice
 from typing import TypeVar
 from zoneinfo import ZoneInfo
@@ -154,13 +154,51 @@ def parse_time(value: object, name: str = "time") -> pd.Timestamp:
     )
 
 
+def _change_between(
+    early: pd.Timestamp, late: pd.Timestamp, changed: Callable[[pd.Timestamp], bool]
+) -> pd.Timestamp:
+    """Return the first second after early at which changed() is true, as it is at late.
+
+    A clock change is searched to the second: not every zone changes its clocks at a full
+    hour or by one, and pandas' nonexistent="shift_forward" is wrong for the others.
+    """
+    seconds = int((late - early).total_seconds())
+    before = 0
+    while seconds - before > 1:
+        middle = (before + seconds) // 2
+        if changed(early + timedelta(seconds=middle)):
+            seconds = middle
+        else:
+            before = middle
+    return early + timedelta(seconds=seconds)
+
+
+def _after_skipped_hour(time: pd.Timestamp, server_tz: str | tzinfo) -> pd.Timestamp:
+    """Return a naive server time, moved to the end of the gap if clocks skipped it.
+
+    IP.21 reads a time in the skipped spring hour one hour too early (seen on a live server):
+    01:00 to 02:00 returned nothing, and 02:00 to 02:59 the values from 01:00 to 02:00.
+    """
+    if time.tz_localize(server_tz, ambiguous=True, nonexistent="NaT") is not pd.NaT:
+        return time
+    # The change is near: zones are at most 14 hours from UTC, and no gap is longer than a day
+    near = time.tz_localize("UTC")
+    end = _change_between(
+        near - timedelta(hours=38),
+        near + timedelta(hours=38),
+        lambda instant: instant.tz_convert(server_tz).replace(tzinfo=None) >= time,
+    )
+    return end.tz_convert(server_tz).replace(tzinfo=None)
+
+
 def to_server_time(
     value: str | date, server_tz: str | tzinfo | None, name: str = "time"
 ) -> pd.Timestamp:
     """Convert a time argument to naive server-local wall-clock time.
 
-    Naive values are taken as server local time already. Aware values are converted to
-    server_tz, or to this machine's local zone when server_tz is None.
+    Naive values are taken as server local time already; with server_tz, one that clocks
+    skipped becomes the first time after the gap. Aware values are converted to server_tz, or
+    to this machine's local zone when server_tz is None.
 
     Args:
         value: Time as parse_time() accepts it
@@ -181,7 +219,7 @@ def to_server_time(
             server_tz = dt.to_pydatetime().astimezone().tzinfo
         dt = dt.tz_convert(server_tz).replace(tzinfo=None)
     check_year(dt, name)
-    return dt
+    return dt if server_tz is None else _after_skipped_hour(dt, server_tz)
 
 
 def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
