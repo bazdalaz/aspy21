@@ -1383,6 +1383,30 @@ class AspenClient:
             )
         return limit, max_tags
 
+    @overload
+    def _list_tags(
+        self,
+        tag: str,
+        description: str | None,
+        *,
+        case_sensitive: bool,
+        limit: int,
+        with_descriptions: Literal[False],
+        call_auth: tuple[Auth, str | None],
+    ) -> list[str]: ...
+
+    @overload
+    def _list_tags(
+        self,
+        tag: str,
+        description: str | None,
+        *,
+        case_sensitive: bool,
+        limit: int,
+        with_descriptions: bool,
+        call_auth: tuple[Auth, str | None],
+    ) -> list[dict] | list[str]: ...
+
     def _list_tags(
         self,
         tag: str,
@@ -1393,7 +1417,7 @@ class AspenClient:
         with_descriptions: bool,
         call_auth: tuple[Auth, str | None],
     ) -> list[dict] | list[str]:
-        """search() without start: the tags found, from the cache if they are in it."""
+        """Return the tags that a search finds, from the cache if they are in it."""
 
         # The key params are built once and used for the lookup and the store (see read())
         def build_cache_key_params() -> dict:
@@ -1576,6 +1600,10 @@ class AspenClient:
         2. **Hybrid mode** (start parameter provided):
            Searches for tags, then reads their data for the specified time range.
 
+        With a cache, the tags found are remembered for ``CacheConfig.ttl_search`` seconds (an
+        hour by default) in both modes: a tag created meanwhile is found after that, or after
+        clear_cache().
+
         Pattern rule (tag and description):
 
         - ``*`` matches any number of characters
@@ -1735,14 +1763,16 @@ class AspenClient:
                 call_auth=call_auth,
             )
 
-        # Hybrid mode: limit is rows per tag; max_tags caps the tags read. read() caches
-        # the data and gets the descriptions
-        found = find_tags(
-            self._search_server(call_auth[0]),
+        # Hybrid mode: limit is rows per tag; max_tags caps the tags read. The names come from
+        # the cache like those of a search without start. read() caches the data and gets the
+        # descriptions
+        found = self._list_tags(
             tag,
             description,
-            limit=max_tags or SEARCH_TAG_CAP,
             case_sensitive=case_sensitive,
+            limit=max_tags or SEARCH_TAG_CAP,
+            with_descriptions=False,
+            call_auth=call_auth,
         )
         if not found:
             logger.info("No tags found, returning empty result")
@@ -1753,7 +1783,7 @@ class AspenClient:
         # Read the found tags with the same auth as the search, so the rows come from
         # the user whose search found the tags
         return self._read_impl(
-            tags=[name for name, _ in found],
+            tags=found,
             start=start,
             end=end,
             interval=interval,

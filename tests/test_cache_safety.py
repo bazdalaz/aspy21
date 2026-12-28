@@ -777,8 +777,9 @@ class TestAuthChangeDuringCall:
             assert sql.call_count == 1
             assert sql.calls[0].request.headers["Authorization"] == _basic("alice", "a")
             entries = _entries(shared)
-            assert len(entries) == 1
-            assert {k: entries[0].params[k] for k in alice_identity} == alice_identity
+            assert [entry.operation for entry in entries] == ["search", "read_historical"]
+            for entry in entries:
+                assert {k: entry.params[k] for k in alice_identity} == alice_identity
 
 
 class TestSettingChangeDuringCall:
@@ -953,6 +954,84 @@ class TestCredentialsInBaseUrl:
 
 def _ago(**delta: float) -> str:
     return (datetime.now() - timedelta(**delta)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+@pytest.mark.usefixtures("definitions_known")
+class TestHybridSearchFromCache:
+    """A search that reads data takes the tag names from the cache as well."""
+
+    HYBRID: ClassVar[dict[str, Any]] = {"tag": "TEMP*", "start": START, "end": END}
+
+    @pytest.fixture
+    def routes(self, mock_api) -> tuple[Any, Any]:
+        rows = [{**row, "name": "TEMP_101"} for row in SQL_ROWS]
+        sql = mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=rows))
+        return _mock_browse(mock_api), sql
+
+    @respx.mock
+    def test_repeated_search_sends_nothing(self, routes):
+        browse, sql = routes
+        with _client() as client:
+            first = client.search(**self.HYBRID)
+            assert first
+            for _ in range(4):
+                assert client.search(**self.HYBRID) == first
+            assert (browse.call_count, sql.call_count) == (1, 1)
+            client.search(**{**self.HYBRID, "end": "2025-01-01 01:00:00"})
+            assert (browse.call_count, sql.call_count) == (1, 2)
+            # The same names as a search without start with the same number of tags
+            assert client.search("TEMP*") == ["TEMP_101"]
+            assert browse.call_count == 1
+
+    @respx.mock
+    def test_other_searches_are_kept_apart(self, routes):
+        browse, _ = routes
+        with _client() as client:
+            for changed in ({}, {"max_tags": 5}, {"case_sensitive": True}, {"tag": "TEMP_1*"}):
+                client.search(**{**self.HYBRID, **changed})
+            assert browse.call_count == 4
+
+    @respx.mock
+    def test_new_tag_is_found_after_the_ttl_or_a_clear(self, mock_api, routes, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr("aspy21.cache.time.monotonic", lambda: now[0])
+        browse, _ = routes
+        with _client() as client:
+            client.search(**self.HYBRID)
+            now[0] += 3599
+            client.search(**self.HYBRID)
+            assert browse.call_count == 1
+            now[0] += 1
+            client.search(**self.HYBRID)
+            assert browse.call_count == 2
+            client.clear_cache()
+            client.search(**self.HYBRID)
+            assert browse.call_count == 3
+
+    @respx.mock
+    def test_no_tags_found_is_not_cached(self, mock_api):
+        route = _mock_browse(mock_api, {"data": {"tags": []}})
+        with _client() as client:
+            for _ in range(2):
+                assert client.search(**self.HYBRID) == []
+        assert route.call_count == 2
+
+    @each_setting
+    @respx.mock
+    def test_other_user_searches_again(self, setting):
+        browse = respx.get(url__startswith=f"{BASE_URL}/Browse").mock(
+            return_value=httpx.Response(200, json=BROWSE_RESPONSE)
+        )
+        rows = [{**row, "name": "TEMP_101"} for row in SQL_ROWS]
+        sql = respx.post(url__startswith=f"{BASE_URL}/SQL").mock(
+            return_value=httpx.Response(200, json=rows)
+        )
+        one, two = SETTINGS[setting]
+        with httpx.Client(**{setting: one}) as http, _client(http_client=http) as client:
+            for value, requests in [(one, 1), (two, 2), (one, 2), (two, 2)]:
+                setattr(http, setting, value)
+                client.search(**self.HYBRID)
+                assert (browse.call_count, sql.call_count) == (requests, requests)
 
 
 class TestHistoricalAfter:
