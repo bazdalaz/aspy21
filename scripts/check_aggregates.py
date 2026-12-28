@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -521,7 +520,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     global r
     r = Report(settings)
-    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
+    r.start_logging(default="ERROR")
     tags, tz = settings.tags, settings.server_timezone
 
     with r.run(), settings.client() as client:

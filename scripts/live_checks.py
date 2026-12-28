@@ -393,11 +393,14 @@ class Report:
         pattern = rf"(?<!\w)(?<!\w\.)(?:{joined})(?!\.?\w)"
         self._found_pattern = re.compile(pattern, re.IGNORECASE) if joined else None
 
-    def start_logging(self, level: str | None = None) -> None:
+    def start_logging(self, level: str | None = None, *, default: str = "WARNING") -> None:
         """Print the messages of the library, without secrets as well.
 
-        DEBUG messages are left out: they hold whole replies.
+        Without a level, ASPEN_LOG_LEVEL decides, or the default if it is empty. DEBUG
+        messages are left out: they hold whole replies.
         """
+        if level is None and not os.getenv("ASPEN_LOG_LEVEL", "").strip():
+            level = default
         configure_logging(level)
         logger = logging.getLogger("aspy21")
         for handler in logger.handlers:

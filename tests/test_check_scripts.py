@@ -711,6 +711,17 @@ def test_output_is_ascii(capsys):
     assert capsys.readouterr().out == "  [INFO] level: 80 \\xb0C\n"
 
 
+@pytest.mark.parametrize(
+    ("value", "level"),
+    [("", "ERROR"), (" ", "ERROR"), ("info", "INFO"), ("verbose", "WARNING")],
+)
+def test_log_level_of_a_script(server, monkeypatch, value, level):
+    """An unknown level in the environment does not stop a script."""
+    monkeypatch.setenv("ASPEN_LOG_LEVEL", value)
+    assert check_read_speed.main([]) == 0
+    assert logging.getLevelName(logging.getLogger("aspy21").level) == level
+
+
 # --- Refused login
 
 

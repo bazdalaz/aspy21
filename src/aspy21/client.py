@@ -132,7 +132,17 @@ def _check_verify_ssl(verify_ssl: object) -> None:
     raise TypeError(message)
 
 
-def configure_logging(level: str | None = None) -> None:
+def _level_number(level: str | int) -> int | None:
+    """Return the number of a logging level, or None if there is no such level."""
+    if isinstance(level, bool):
+        return None
+    if isinstance(level, int):
+        return level
+    # Names added with logging.addLevelName() are known as well
+    return logging.getLevelNamesMapping().get(level.upper()) if isinstance(level, str) else None
+
+
+def configure_logging(level: str | int | None = None) -> None:
     """Configure logging level for aspy21 library.
 
     Applies to every aspy21 module (client, readers, retries, cache), not only the client.
@@ -148,14 +158,27 @@ def configure_logging(level: str | None = None) -> None:
     instead: ``logging.getLogger("aspy21").setLevel(logging.INFO)``.
 
     Args:
-        level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).
-               If None, reads from ASPEN_LOG_LEVEL environment variable.
-               Defaults to WARNING if not set.
-    """
-    if level is None:
-        level = os.getenv("ASPEN_LOG_LEVEL", "WARNING")
+        level: Logging level: a name (DEBUG, INFO, WARNING, ERROR, CRITICAL) in any letter
+               case, or a number such as logging.INFO. If None, reads the name from the
+               ASPEN_LOG_LEVEL environment variable. Defaults to WARNING if that is not set
+               or empty, and with a logged warning if it is not a known level.
 
-    numeric_level = getattr(logging, level.upper(), logging.WARNING)
+    Raises:
+        ValueError: If level is not a known level
+    """
+    unknown = ""
+    if level is None:
+        name = os.getenv("ASPEN_LOG_LEVEL", "").strip()
+        numeric_level = _level_number(name or "WARNING")
+        if numeric_level is None:
+            # The environment is not under the control of the caller: no error
+            numeric_level, unknown = logging.WARNING, name
+    else:
+        numeric_level = _level_number(level)
+        if numeric_level is None:
+            raise ValueError(
+                f"level must be DEBUG, INFO, WARNING, ERROR, CRITICAL or a number, got {level!r}"
+            )
     package_logger = logging.getLogger("aspy21")
     package_logger.setLevel(numeric_level)
 
@@ -167,6 +190,8 @@ def configure_logging(level: str | None = None) -> None:
         )
         handler.setFormatter(formatter)
         package_logger.addHandler(handler)
+    if unknown:
+        logger.warning(f"ASPEN_LOG_LEVEL={unknown!r} is not a known level; using WARNING")
 
 
 class AspenClient:

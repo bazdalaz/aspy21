@@ -14,7 +14,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
 from collections import Counter
@@ -50,7 +49,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: {settings}")
         return 1
     r, tags = Report(settings), settings.tags
-    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
+    r.start_logging(default="ERROR")
     end = server_now(settings.server_timezone).replace(microsecond=0) - timedelta(hours=1)
     start = end - timedelta(days=args.days)
     span = (str(start), str(end))

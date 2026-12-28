@@ -15,7 +15,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 from datetime import timedelta
@@ -66,7 +65,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: {settings}")
         return 1
     r, tags = Report(settings), settings.tags
-    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
+    r.start_logging(default="ERROR")
     end = server_now(settings.server_timezone).replace(microsecond=0)
     start = end - timedelta(hours=args.hours)
     span = (str(start), str(end))

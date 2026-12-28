@@ -30,7 +30,7 @@ from dotenv import load_dotenv
 from aspy21 import AspenClient, OutputFormat, ReaderType, configure_logging
 
 load_dotenv(Path(__file__).parent.parent / ".env")
-configure_logging(os.getenv("ASPEN_LOG_LEVEL", "ERROR"))
+configure_logging(None if os.getenv("ASPEN_LOG_LEVEL") else "ERROR")
 
 MOCK_URL = "https://mock/ProcessData/AtProcessDataREST.dll"
 
