@@ -47,8 +47,10 @@ from .utils import (
     check_timezone,
     current_time,
     localize_server_index,
+    longest_range,
     repeated_hour,
     server_now,
+    server_time_given,
     tag_key,
     timezone_identity,
     to_server_time,
@@ -864,26 +866,34 @@ class AspenClient:
             check_bound(end, tz, "end")
         # IP.21 interprets query times as server local time
         start_ts = to_server_time(start, tz, "start")
+        # The range as given, before a time that clocks skipped is moved, decides what is valid
+        given_start = server_time_given(start, tz, "start")
         if end is None:
-            end_ts = server_now(tz).replace(microsecond=0, nanosecond=0)
+            end_ts = given_end = server_now(tz).replace(microsecond=0, nanosecond=0)
             logger.debug(f"End time not provided, using current time: {end_ts}")
         else:
             end_ts = to_server_time(end, tz, "end")
+            given_end = server_time_given(end, tz, "end")
 
-        if end_ts < start_ts:
+        if given_end < given_start:
             repeated = repeated_hour(end_ts, tz) if end is None else None
             hint = f"; clocks went back, start before {repeated[0]}" if repeated else ""
-            raise ValueError(f"end ({end_ts}) is before start ({start_ts}){hint}")
+            raise ValueError(f"end ({given_end}) is before start ({given_start}){hint}")
         if read_type in _AGGREGATE_TYPES:
             if interval is None:
-                # Raises before any request if the period sent would be under 1 second
-                wall_clock_period(start_ts.isoformat(), end_ts.isoformat())
-            elif interval > (seconds := (end_ts - start_ts).total_seconds()):
-                raise ValueError(
-                    f"interval ({interval} s) is longer than the range from {start_ts} to "
-                    f"{end_ts} ({seconds:.0f} s), so IP.21 returns no value; leave out "
-                    "interval for one value over the whole range"
-                )
+                # Raises before any request if the period sent would be under 1 second. A
+                # range that clocks skipped is not sent (see _read_impl())
+                if start_ts < end_ts or given_start == given_end:
+                    wall_clock_period(start_ts.isoformat(), end_ts.isoformat())
+            elif end is not None:  # up to now, a range grows into its first interval
+                longest = max(given_end - given_start, longest_range(start_ts, end_ts, tz))
+                if interval > longest.total_seconds():
+                    raise ValueError(
+                        f"interval ({interval} s) is longer than the range from {given_start} "
+                        f"to {given_end} ({(given_end - given_start).total_seconds():.0f} s), so "
+                        "IP.21 returns no value; leave out interval for one value over the "
+                        "whole range"
+                    )
 
         return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 
@@ -964,7 +974,7 @@ class AspenClient:
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
                 for AVG, MIN, MAX and RNG, the length of each aggregate period (without it,
                 one value covers start to end). IP.21 stamps each aggregate at the end of
-                its period. An aggregate period cannot be longer than the range, and values
+                its period. An aggregate period cannot be longer than a range with end, and values
                 after the last whole period in the range are left out (1500 over an hour gives
                 2 values, for the first 50 minutes). An INT read without interval returns one
                 value per minute. Whole seconds, above 0; a float must be a whole number (600.0).
@@ -1205,6 +1215,24 @@ class AspenClient:
             message += "Please set datasource when creating AspenClient: "
             message += "AspenClient(base_url=..., datasource='your_datasource')"
             raise ValueError(message)
+
+        if range_start is not None and range_end is not None and start is not None:
+            begin, finish = pd.Timestamp(range_start), pd.Timestamp(range_end)
+            if begin == finish and server_time_given(start, self.server_timezone) < begin:
+                logger.warning(
+                    f"No data: clocks skipped the time from start to end and went on at {begin}"
+                )
+                return pd.DataFrame() if as_df else []
+            seconds = (finish - begin).total_seconds()
+            if is_aggregate and end_given and interval is not None and interval > seconds:
+                # Accepted, as a loop over days or hours meets it only when clocks change
+                note = (
+                    f"A clock change leaves {seconds:.0f} s on the clock from {begin} to "
+                    f"{finish}, less than the interval ({interval} s): IP.21 may return no "
+                    "value; leave out interval for one value over the whole range"
+                )
+                logger.warning(note)
+                notes.append(note)
 
         # Another thread may change the settings during the read: the definitions must come
         # from the server and datasource that the values come from

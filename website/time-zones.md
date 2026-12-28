@@ -71,7 +71,8 @@ one twice in autumn. The examples are for `Europe/Berlin`.
 On 2026-03-29, clocks go from 02:00 to 03:00. IP.21 reads a time in between one hour too early.
 
 - With `server_timezone`, a naive `start` or `end` in the skipped hour becomes the first time after
-  it: 02:30 is sent as 03:00
+  it: 02:30 is sent as 03:00. A range from 02:00 to 03:00, or a part of it, did not exist: the read
+  returns no data and logs a warning. Nothing is read at 03:00 either, which belongs to the next hour
 - Without it, the time is sent as it is: a read from 01:00 to 02:00 returns nothing, and one from
   02:00 to 02:59 returns the values from 01:00 to 02:00. Use 03:00 instead
 
@@ -100,3 +101,11 @@ query cannot say which one it means, and the times that IP.21 returns do not say
   one hour, mixed
 
 [Aggregates](reading.md#how-the-period-is-computed) count their periods on the wall clock.
+
+### Loops over days or hours
+
+A loop over naive times does not raise an error because of a clock change. Neither does one over
+timezone-aware times, except for a `start` or `end` in the repeated autumn hour. If a clock change
+leaves less time on the clock than the `interval` of an aggregate read, such as 23 hours for
+`interval=86400`, a warning is logged, as IP.21 may return no value. Leave out `interval` for one value
+over each range.

@@ -110,13 +110,18 @@ def check_year(time: pd.Timestamp, name: str, *, margin: int = 0) -> None:
     )
 
 
-# A date, alone or with a time after "T" or a space. datetime.fromisoformat() checks the rest;
-# alone it would take any character between the two, and "2025-01-02-05:00" as 5 o'clock
-_ISO_TIME = re.compile(r"(?:\d{4}-\d\d-\d\d|\d{8})(?:[Tt ]\d.*)?")
+# A date, alone or with a time after "T" or a space, and an offset. datetime.fromisoformat()
+# checks the rest; alone it would take any character between date and time, read
+# "2025-01-02-05:00" as 5 o'clock, and drop the fraction of a minute or hour in "08:30.5"
+_ISO_TIME = re.compile(
+    r"(?:\d{4}-\d\d-\d\d|\d{8})"
+    r"(?:[Tt ]\d\d(?::?\d\d(?::?\d\d(?:[.,]\d+)?)?)?"
+    r"(?: ?(?:[Zz]|[+-]\d\d(?::?\d\d(?::?\d\d)?)?))?)?"
+)
 
 
 def parse_time(value: object, name: str = "time") -> pd.Timestamp:
-    """Return a time argument as a Timestamp, timezone-aware if the value has an offset.
+    """Return a time argument as a Timestamp, in UTC if the value has an offset, else naive.
 
     Fractions of a second are cut off, as IP.21 takes whole seconds. This is done here, before
     anything uses the time, so the query, the period of an aggregate and the cache key agree.
@@ -145,6 +150,9 @@ def parse_time(value: object, name: str = "time") -> pd.Timestamp:
     if isinstance(time, pd.Timestamp):  # not NaT
         # Far years first: pandas cannot convert some of them
         check_year(time, name, margin=1)
+        if time.tzinfo is not None:
+            # pandas cannot calculate in every zone, such as one of dateutil.tz.gettz()
+            time = time.tz_convert("UTC")
         if time.microsecond or time.nanosecond:
             time = time.replace(microsecond=0, nanosecond=0)
         return time
@@ -233,14 +241,13 @@ def check_bound(value: str | date, server_tz: str | tzinfo | None, name: str) ->
         )
 
 
-def to_server_time(
+def server_time_given(
     value: str | date, server_tz: str | tzinfo | None, name: str = "time"
 ) -> pd.Timestamp:
-    """Convert a time argument to naive server-local wall-clock time.
+    """Return the server time that a time argument names, also if clocks skipped it.
 
-    Naive values are taken as server local time already; with server_tz, one that clocks
-    skipped becomes the first time after the gap. Aware values are converted to server_tz, or
-    to this machine's local zone when server_tz is None.
+    Naive values are taken as server local time already. Aware values are converted to
+    server_tz, or to this machine's local zone when server_tz is None.
 
     Args:
         value: Time as parse_time() accepts it
@@ -261,7 +268,42 @@ def to_server_time(
             server_tz = dt.to_pydatetime().astimezone().tzinfo
         dt = dt.tz_convert(server_tz).replace(tzinfo=None)
     check_year(dt, name)
+    return dt
+
+
+def to_server_time(
+    value: str | date, server_tz: str | tzinfo | None, name: str = "time"
+) -> pd.Timestamp:
+    """Return the server time to send for a time argument (see server_time_given()).
+
+    With server_tz, a naive value that clocks skipped becomes the first time after the gap.
+    """
+    dt = server_time_given(value, server_tz, name)
     return dt if server_tz is None else _after_skipped_hour(dt, server_tz)
+
+
+def longest_range(
+    start: pd.Timestamp, end: pd.Timestamp, server_tz: str | tzinfo | None
+) -> pd.Timedelta:
+    """Return the longest time that a range can be said to cover around a clock change.
+
+    On the clock, a day has 24 hours also when an hour is skipped or repeated, but not if it
+    begins with the skipped hour, as in Santiago; 24 hours of real time are 23 or 25 on the
+    clock. A caller who steps through days or hours may mean either.
+
+    Args:
+        start: Naive server time that clocks did not skip
+        end: Naive server time that clocks did not skip, not before start
+        server_tz: Server time zone; without it only the clock counts
+    """
+    if server_tz is None:
+        return end - start
+    first = start.tz_localize(server_tz, ambiguous=True)
+    last = end.tz_localize(server_tz, ambiguous=False)
+    second = timedelta(seconds=1)
+    # The begin of the gap if clocks skipped the time before start, else start itself
+    before_gap = (first - second).replace(tzinfo=None) + second
+    return max(end - start, end - before_gap, last - first)
 
 
 def current_time(server_tz: str | tzinfo | None) -> pd.Timestamp:

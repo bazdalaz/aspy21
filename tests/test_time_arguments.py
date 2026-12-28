@@ -1,5 +1,6 @@
 """Tests for the start and end arguments of read(), search() and invalidate_cache()."""
 
+import itertools
 import re
 import time
 import warnings
@@ -7,12 +8,13 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import dateutil.tz
 import httpx
 import numpy as np
 import pandas as pd
 import pytest
 
-from aspy21 import AspenClient, ReaderType
+from aspy21 import AspenClient, OutputFormat, ReaderType
 from aspy21.query_builder import sql_timestamp
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -94,6 +96,13 @@ NOT_A_TIME = [
     "2025-01-02-05:00",
     "2025-01-02+05:00",
     "2025-W01-1",
+    # A fraction of a minute or an hour, which datetime.fromisoformat() drops
+    "2025-01-31T08:30.5",
+    "2025-01-31T08:30,5",
+    "2025-01-31T0830.5",
+    "2025-01-31T08.5",
+    "2025-01-31T08,5Z",
+    "2025-01-31T08:30:15.",
     "now",
     "today",
     "NaT",
@@ -395,3 +404,139 @@ def test_invalidate_with_a_time_in_the_repeated_hour(mock_api):
         for start in ("2025-10-26T00:10Z", "2025-10-26T01:10Z", "2025-10-26 02:10"):
             c.read(["T1"], start="2025-10-26 02:10", end="2025-10-26 04:00")
             assert c.invalidate_cache(start=start) == 1
+
+
+@pytest.mark.parametrize("fold", [0, 1])
+@pytest.mark.parametrize("microsecond", [0, 500000])
+def test_fraction_with_any_time_zone(mock_api, fold, microsecond):
+    """pandas cannot calculate in the zones of dateutil.tz.gettz()."""
+    zone = dateutil.tz.gettz(BERLIN)
+    summer = datetime(2025, 7, 1, 8, 0, 0, microsecond, tzinfo=zone)
+    repeated = datetime(2025, 10, 26, 2, 30, 0, microsecond, tzinfo=zone, fold=fold)
+
+    starts: list[Any] = [summer, pd.Timestamp(summer)]
+    for start in starts:
+        sent = sent_range(mock_api, start, repeated, "UTC")
+        assert sent == ["01-Jul-25 06:00:00", f"26-Oct-25 0{fold}:30:00"]
+
+
+@pytest.mark.parametrize("zone", ["Asia/Jerusalem", ZoneInfo(BERLIN), CET, UTC, "+02:00"])
+def test_nanoseconds_with_a_time_zone(mock_api, zone):
+    time_given = pd.Timestamp("2025-01-02 08:30:15.123456789", tz=zone)
+    expected = pd.Timestamp("2025-01-02 08:30:15", tz=zone).tz_convert("UTC")
+
+    assert sent_range(mock_api, time_given, "2025-02-01", "UTC")[0] == f"{expected:%d-%b-%y %X}"
+
+
+SKIPPED_DAY = [
+    ("America/Santiago", "2025-09-07", "2025-09-08", "07-Sep-25 01:00:00"),
+    (BERLIN, "2026-03-29 02:00", "2026-03-30 02:00", "29-Mar-26 03:00:00"),
+]
+
+
+@pytest.mark.parametrize(("zone", "start", "end", "sent"), SKIPPED_DAY)
+def test_daily_interval_from_a_skipped_time(mock_api, caplog, zone, start, end, sent):
+    """The range as given has 24 hours."""
+    found = sent_range(mock_api, start, end, zone, read_type=ReaderType.AVG, interval=86400)
+
+    assert (found[0], found[2]) == (sent, "864000")
+    (warning,) = [r.getMessage() for r in caplog.records if "clock change" in r.getMessage()]
+    assert "leaves 82800 s on the clock" in warning
+    with client(zone) as c, pytest.raises(ValueError, match=r"interval \(90001 s\) is longer"):
+        c.read(["T1"], start=start, end=end, read_type=ReaderType.AVG, interval=90001)
+
+
+@pytest.mark.parametrize("output", OutputFormat)
+@pytest.mark.parametrize("interval", [None, 60, 3600])
+@pytest.mark.parametrize("read_type", ALL_TYPES)
+def test_range_that_clocks_skipped_is_empty(mock_api, caplog, read_type, interval, output):
+    kwargs: dict[str, Any] = {"interval": interval, "read_type": read_type, "output": output}
+    with client() as c:
+        for start, end in (("02:00", "03:00"), ("02:15", "02:45")):
+            caplog.clear()
+            result = c.read(["T1"], start=f"2026-03-29 {start}", end=f"2026-03-29 {end}", **kwargs)
+            assert len(result) == 0
+            assert isinstance(result, pd.DataFrame if output == OutputFormat.DATAFRAME else list)
+            (warning,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+            assert "clocks skipped" in warning
+            assert "2026-03-29 03:00:00" in warning
+        with pytest.raises(ValueError, match="is before start"):
+            c.read(["T1"], start="2026-03-29 02:45", end="2026-03-29 02:15", **kwargs)
+
+    assert not mock_api.calls
+
+
+def test_interval_longer_than_a_range_up_to_now(mock_api, monkeypatch, caplog):
+    """Shortly after midnight, an hourly read of today has no value yet, and no error."""
+    now: Any = pd.Timestamp("2025-01-02 00:20")
+    monkeypatch.setattr("aspy21.client.server_now", lambda tz: now)
+    mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=httpx.Response(200, json={"data": {"tags": [{"t": "T1"}]}})
+    )
+    kwargs: dict[str, Any] = {"read_type": ReaderType.AVG, "interval": 3600}
+
+    assert sent_range(mock_api, "2025-01-02", None, **kwargs)[2] == "36000"
+    assert "longer" not in caplog.text
+    assert "clock change" not in caplog.text
+    with client() as c:
+        assert c.search("T1", start="2025-01-02", **kwargs) == []
+        with pytest.raises(ValueError, match="longer than the range"):
+            c.search("T1", start="2025-01-02", end=now, **kwargs)
+
+
+# Days with a clock change: at 2 o'clock, or at midnight in Santiago
+CHANGE_DAYS = [
+    (BERLIN, "2026-03-29"),
+    (BERLIN, "2026-10-25"),
+    ("Asia/Jerusalem", "2026-03-27"),
+    ("Asia/Jerusalem", "2026-10-25"),
+    ("America/Santiago", "2025-09-07"),
+    ("America/Santiago", "2025-04-05"),
+]
+
+
+def first_moment(day: Any, zone: str) -> Any:
+    return day.tz_localize(zone, ambiguous=True, nonexistent="shift_forward")
+
+
+def occurs_twice(moment: Any, zone: str) -> bool:
+    wall = moment.tz_convert(zone).tz_localize(None)
+    return wall.tz_localize(zone, ambiguous=True) != wall.tz_localize(zone, ambiguous=False)
+
+
+@pytest.mark.parametrize(("zone", "day"), CHANGE_DAYS)
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.INT, ReaderType.AVG])
+@pytest.mark.parametrize("with_interval", [False, True])
+@pytest.mark.parametrize("kind", ["naive", "local", "utc"])
+def test_loop_over_a_clock_change(mock_api, zone, day, read_type, with_interval, kind):
+    """Hours and days, on the clock or in real time: none raises only because of the change."""
+    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+    first: Any = pd.Timestamp(day) - pd.Timedelta(days=1)
+    times: list[Any]
+    rejected = 0
+    with client(zone) as c:
+        for freq, seconds, steps in (("h", 3600, 72), ("D", 86400, 3)):
+            if kind == "naive":
+                times = list(pd.date_range(first, periods=steps + 1, freq=freq))
+            elif kind == "local" and freq == "D":
+                # The first moment of each day
+                times = [first_moment(d, zone) for d in pd.date_range(first, periods=steps + 1)]
+            else:
+                start = first.tz_localize(zone)
+                step = timedelta(seconds=seconds)
+                times = [start + i * step for i in range(steps + 1)]
+                if kind == "utc":
+                    times = [t.tz_convert("UTC") for t in times]
+            for start, end in itertools.pairwise(times):
+                interval = seconds if with_interval else None
+                arguments: dict[str, Any] = {"start": start, "end": end, "interval": interval}
+                if kind != "naive" and (occurs_twice(start, zone) or occurs_twice(end, zone)):
+                    with pytest.raises(ValueError, match="occurs twice"):
+                        c.read(["T1"], read_type=read_type, **arguments)
+                    rejected += 1
+                else:
+                    c.read(["T1"], read_type=read_type, **arguments)
+
+    # The exception: timezone-aware times in the repeated autumn hour
+    autumn = day in ("2026-10-25", "2025-04-05")
+    assert (rejected > 0) == (autumn and kind != "naive")

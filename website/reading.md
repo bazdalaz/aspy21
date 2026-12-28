@@ -252,8 +252,9 @@ Aggregate reads query the `aggregates` table with a period in tenths of seconds:
   difference under 1 second raises `ValueError` before any request
 - **With interval**: `period = interval * 10` → returns multiple values (one per interval period).
   Only whole periods count: over 08:00 to 09:00, an interval of 1500 seconds returns 2 values, for
-  08:00 to 08:50, and the last 10 minutes are left out. An interval longer than the range raises
-  `ValueError` before any request, as IP.21 would return no value
+  08:00 to 08:50, and the last 10 minutes are left out. An interval longer than the range from
+  `start` to `end` raises `ValueError` before any request, as IP.21 would return no value. Without
+  `end`, such a read returns no value until the first interval is over
 
 Example: A 24-hour period becomes `864000` tenths of seconds (24 × 60 × 60 × 10), while a 10-minute interval becomes `6000` (600 × 10).
 

@@ -22,10 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repeated when clocks go back raises `ValueError`, as a query cannot say which of the two it
   means. Before, part of the range could be missing without a warning. Start before that hour or
   end after it
-- **Breaking:** an aggregate read with an `interval` longer than the range raises `ValueError`. IP.21
-  returns no value for it, which looked like a range without data
+- **Breaking:** an aggregate read with `start`, `end` and an `interval` longer than the range raises
+  `ValueError`. IP.21 returns no value for it, which looked like a range without data. If the range
+  is shorter only because of a clock change, a warning is logged instead
 - With `server_timezone`, a naive `start` or `end` in the hour that clocks skip in spring is sent as
-  the end of that hour. IP.21 reads such a time one hour too early
+  the end of that hour. IP.21 reads such a time one hour too early. A range that lies in the
+  skipped hour returns no data and logs a warning
 - `base_url` must be a string with `http://` or `https://` and a host, also when it is changed
   later; anything else raises `ValueError`. So does a URL with an unencoded `/`, `?` or `#` in its
   credentials: percent-encode them or use `auth`. Write an `@` in the path as `%40`
