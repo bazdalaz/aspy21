@@ -224,3 +224,36 @@ def test_descriptions_of_tags_found_by_name(sent, mock_api):
         "getTrendable": "0",
     }
     assert browse.headers["Authorization"] == AUTHORIZATION
+
+
+@pytest.mark.parametrize(
+    ("defaults", "others"),
+    [
+        ({"key": "a b&c"}, [("key", "a b&c")]),
+        ({"dataSource": "OTHER", "tag": "X*", "max": "1", "getTrendable": "1"}, []),
+        ([("role", "a"), ("tag", "X*"), ("role", "b")], [("role", "a"), ("role", "b")]),
+    ],
+)
+def test_browse_with_default_params_of_the_http_client(mock_api, defaults, others):
+    """They are sent, but do not replace the query."""
+    mock_api.route().mock(side_effect=answer)
+    with httpx.Client(params=defaults) as http:
+        client = AspenClient(BASE_URL, datasource="A B", http_client=http)
+        assert client.search("T?x*", limit=7) == []
+        client.read(["T1"])
+
+    browse, *posts = [call.request for call in mock_api.calls]
+    assert sorted(browse.url.params.multi_items()) == sorted(
+        [("dataSource", "A B"), ("tag", "T*x*"), ("max", "10000"), ("getTrendable", "0"), *others]
+    )
+    for post in posts:
+        assert httpx.QueryParams(defaults) == post.url.params
+
+
+def test_browse_without_default_params_keeps_the_star(sent, mock_api):
+    with client() as c:
+        c.search("T #*", limit=7)
+
+    assert mock_api.calls[0].request.url.query == (
+        b"dataSource=PLANT_B&tag=T%20%23*&max=7&getTrendable=0"
+    )

@@ -53,9 +53,17 @@ class SearchServer:
         """URL of the SQL endpoint."""
         return f"{self.base_url}/SQL"
 
-    def get(self, url: str) -> httpx.Response:
-        """Send a GET request, repeating it after transient failures."""
-        return send(self.http_client, "GET", url, retries=self.retries, auth=self.auth)
+    def browse(self, params: dict[str, str | int]) -> httpx.Response:
+        """Send a query to the Browse endpoint, repeating it after transient failures."""
+        # Encoded by hand, to keep the * of the pattern
+        query = urllib.parse.urlencode(params, safe="*", quote_via=urllib.parse.quote)
+        url = f"{self.base_url}/Browse?{query}"
+        logger.info(f"Browse request: GET {url}")
+        logger.debug(f"Query params: {params}")
+        # The default params of the client would replace the query in the URL. Given like this,
+        # they are sent as well, except those with a name used here
+        merged: dict[str, Any] = {"params": params} if self.http_client.params else {}
+        return send(self.http_client, "GET", url, retries=self.retries, auth=self.auth, **merged)
 
     def post_sql(self, xml: str) -> httpx.Response:
         """Send a query to the SQL endpoint, repeating it after transient failures."""
@@ -338,7 +346,7 @@ def browse_tags(
     Raises:
         AspenBrowseError: If Browse reports an error or returns an unexpected response
     """
-    params = {
+    params: dict[str, str | int] = {
         "dataSource": server.datasource,
         # Browse matches neither substrings nor ?: send the pattern wrapped in
         # *...* when it has no wildcards, with ? widened to *. The server then
@@ -347,14 +355,8 @@ def browse_tags(
         "max": max_results,
         "getTrendable": 0,
     }
-    # Encoded by hand, to keep the * of the pattern
-    encoded_params = urllib.parse.urlencode(params, safe="*", quote_via=urllib.parse.quote)
-    browse_url = f"{server.base_url}/Browse?{encoded_params}"
-    logger.info(f"Browse request: GET {browse_url}")
-    logger.debug(f"Query params: {params}")
-
     try:
-        response = server.get(browse_url)
+        response = server.browse(params)
         logger.debug(f"Response status: {response.status_code}")
 
         name_matches = pattern_matcher(tag, case_sensitive=case_sensitive)
