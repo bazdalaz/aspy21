@@ -101,7 +101,7 @@ class TestReadTimeRange:
 
     def test_future_start_without_end(self, routes):
         with _client() as client, pytest.raises(ValueError, match="before start"):
-            client.read(["TAG1"], start="2999-01-01 00:00:00")
+            client.read(["TAG1"], start="2035-12-31 00:00:00")
         _assert_no_request(routes)
 
     @pytest.mark.parametrize("end", [START, "2025-01-01 00:00:00.500"])

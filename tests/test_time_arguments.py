@@ -1,6 +1,7 @@
 """Tests for the start and end arguments of read(), search() and invalidate_cache()."""
 
 import re
+import time
 import warnings
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
@@ -12,6 +13,7 @@ import pandas as pd
 import pytest
 
 from aspy21 import AspenClient, ReaderType
+from aspy21.query_builder import sql_timestamp
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
@@ -187,3 +189,64 @@ def test_equal_ranges_share_a_cached_result(mock_api):
         for start in starts:
             c.read(["T1"], start=starts[0], end="2025-01-03", read_type=ReaderType.RAW)
             assert c.invalidate_cache(start=start, end="2025-01-03 00:00:00.7") == 1
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "sent"),
+    [
+        ("1949-01-01", "1949-01-02", ["01-Jan-49 00:00:00", "02-Jan-49 00:00:00"]),
+        ("1999-12-31", "2000-01-01", ["31-Dec-99 00:00:00", "01-Jan-00 00:00:00"]),
+        ("2025-01-01", "2035-12-31 23:59:59", ["01-Jan-25 00:00:00", "31-Dec-35 23:59:59"]),
+        # The year counts in server time
+        ("2025-01-01", "2036-01-01T00:59:59+02:00", ["01-Jan-25 00:00:00", "31-Dec-35 23:59:59"]),
+        ("1948-12-31T23:30:00Z", "1949-01-02", ["01-Jan-49 00:30:00", "02-Jan-49 00:00:00"]),
+    ],
+)
+def test_first_and_last_years(mock_api, start, end, sent):
+    assert sent_range(mock_api, start, end) == sent
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0001-01-01",
+        "1925-01-01",
+        "1948-12-31 23:59:59",
+        "1949-01-01T00:30:00+02:00",
+        "2036-01-01",
+        "2035-12-31T23:30:00Z",
+        "2100-01-01",
+        "2125-01-01T00:00:00Z",
+        "9999-12-31T23:59:59.9-10:00",
+        datetime.max,
+        datetime.min.replace(tzinfo=timezone(timedelta(hours=14))),
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("zone", [BERLIN, None])
+def test_other_years_raise_before_any_request(mock_api, monkeypatch, value, zone):
+    monkeypatch.setenv("TZ", BERLIN)
+    time.tzset()
+    try:
+        with client(zone) as c:
+            for call in (
+                lambda: c.read(["T1"], start=value, end="2025-01-01"),
+                lambda: c.search("T*", start=value, end="2025-01-01"),
+            ):
+                with pytest.raises(ValueError, match="^start must be in the years 1949 to 2035 in"):
+                    call()
+            with pytest.raises(ValueError, match="^end must be in the years 1949 to 2035") as error:
+                c.read(["T1"], start="2025-01-01", end=value, read_type=ReaderType.AVG)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+    late = pd.Timestamp(value).year > 2030
+    assert ("leave out end to read up to now" in str(error.value)) == late
+    assert not mock_api.calls
+
+
+@pytest.mark.parametrize("year", [1900, 1948, 2036, 2125])
+def test_no_query_with_a_year_of_another_century(year):
+    with pytest.raises(ValueError, match="1949 to 2035"):
+        sql_timestamp(f"{year}-06-01")

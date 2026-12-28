@@ -15,7 +15,7 @@ from xml.sax.saxutils import quoteattr
 import pandas as pd
 
 from .models import ReaderType
-from .utils import parse_time, to_server_time
+from .utils import check_year, parse_time, to_server_time
 
 if TYPE_CHECKING:
     from datetime import tzinfo
@@ -186,8 +186,12 @@ def sql_timestamp(value: str) -> str:
 
     Returns:
         Timestamp formatted for SQLplus, e.g. 21-Oct-26 13:35:59
+
+    Raises:
+        ValueError: If two digits do not tell the year (see check_year())
     """
     dt = parse_time(value)
+    check_year(dt, "time")
     return f"{dt.day:02d}-{_MONTHS[dt.month - 1]}-{dt:%y %H:%M:%S}"
 
 

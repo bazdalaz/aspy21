@@ -923,7 +923,8 @@ class AspenClient:
                 midnight). Any other text or type raises ValueError. If start and end are
                 both omitted, the current values are read (SNAPSHOT). Naive values are server
                 local time; timezone-aware values are converted (see server_timezone).
-                Fractions of a second are cut off.
+                Fractions of a second are cut off. The year must be 1949 to 2035: queries
+                carry two digits of it.
             end: End of the range, given like start. Defaults to the current time when only
                 start is given.
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
@@ -1019,12 +1020,12 @@ class AspenClient:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
                 non-empty strings of at most 256 characters; if datasource is not set; if read_type,
                 include or output is not a value of its enum (plain strings such as "RAW"
-                are accepted); if start or end is not a time (see start); if end is given
-                without start, or start or end with read_type=SNAPSHOT; if end is before
-                start, or an aggregate read without interval covers less than 1 second; if
-                interval is not a positive whole number or limit is not a whole number of at
-                least 1; with output=DATAFRAME, if a status or description column would have
-                the name of another requested tag
+                are accepted); if start or end is not a time or not in the years
+                1949 to 2035 (see start); if end is given without start, or start or end with
+                read_type=SNAPSHOT; if end is before start, or an aggregate read without
+                interval covers less than 1 second; if interval is not a positive whole
+                number or limit is not a whole number of at least 1; with output=DATAFRAME,
+                if a status or description column would have the name of another requested tag
             AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
                 AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries

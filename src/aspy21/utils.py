@@ -86,6 +86,30 @@ def timezone_identity(server_tz: str | tzinfo | None) -> str | None:
     return f"{server_tz!r} {_object_token(server_tz)}"
 
 
+# Queries carry two digits of the year (see sql_timestamp()). A live IP.21 server took 00 to 35 as
+# 2000 to 2035 and 49 to 99 as 1949 to 1999; what it does with 36 to 48 is not known, and it
+# rejects or misreads four digits. A year outside this window would be read as another century
+FIRST_YEAR = 1949
+LAST_YEAR = 2035
+
+
+def check_year(time: pd.Timestamp, name: str, *, margin: int = 0) -> None:
+    """Raise ValueError if queries cannot carry the year of a time.
+
+    Args:
+        time: The time
+        name: Name of the argument, for the message
+        margin: Years allowed on both sides, for a time that is not in server time yet
+    """
+    if FIRST_YEAR - margin <= time.year <= LAST_YEAR + margin:
+        return
+    hint = "; leave out end to read up to now" if name == "end" and time.year > LAST_YEAR else ""
+    raise ValueError(
+        f"{name} must be in the years {FIRST_YEAR} to {LAST_YEAR} in server time, "
+        f"got {time.isoformat()}{hint}"
+    )
+
+
 # A date, alone or with a time after "T" or a space. datetime.fromisoformat() checks the rest;
 # alone it would take any character between the two, and "2025-01-02-05:00" as 5 o'clock
 _ISO_TIME = re.compile(r"(?:\d{4}-\d\d-\d\d|\d{8})(?:[Tt ]\d.*)?")
@@ -107,7 +131,8 @@ def parse_time(value: object, name: str = "time") -> pd.Timestamp:
         name: Its name, for the message of the error
 
     Raises:
-        ValueError: If value is anything else
+        ValueError: If value is anything else, or its year is far outside the ones that
+            queries can carry (see check_year())
     """
     time = None
     if isinstance(value, str):
@@ -118,6 +143,8 @@ def parse_time(value: object, name: str = "time") -> pd.Timestamp:
     elif isinstance(value, (date, np.datetime64)):
         time = pd.Timestamp(value)
     if isinstance(time, pd.Timestamp):  # not NaT
+        # Far years first: pandas cannot convert some of them
+        check_year(time, name, margin=1)
         if time.microsecond or time.nanosecond:
             time = time.replace(microsecond=0, nanosecond=0)
         return time
@@ -144,15 +171,17 @@ def to_server_time(
         Naive pandas Timestamp in server local time, in whole seconds
 
     Raises:
-        ValueError: If value is not a time (see parse_time())
+        ValueError: If value is not a time (see parse_time()), or not in the years that
+            queries can carry (see check_year())
     """
     dt = parse_time(value, name)
-    if dt.tzinfo is None:
-        return dt
-    if server_tz is None:
-        # This machine's UTC offset at that instant (DST-aware)
-        server_tz = dt.to_pydatetime().astimezone().tzinfo
-    return dt.tz_convert(server_tz).replace(tzinfo=None)
+    if dt.tzinfo is not None:
+        if server_tz is None:
+            # This machine's UTC offset at that instant (DST-aware)
+            server_tz = dt.to_pydatetime().astimezone().tzinfo
+        dt = dt.tz_convert(server_tz).replace(tzinfo=None)
+    check_year(dt, name)
+    return dt
 
 
 def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
