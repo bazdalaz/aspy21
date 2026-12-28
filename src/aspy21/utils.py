@@ -87,9 +87,9 @@ def timezone_identity(server_tz: str | tzinfo | None) -> str | None:
 
 
 # Queries carry two digits of the year (see sql_timestamp()). A live IP.21 server took 00 to 35 as
-# 2000 to 2035 and 49 to 99 as 1949 to 1999; what it does with 36 to 48 is not known, and it
-# rejects or misreads four digits. A year outside this window would be read as another century
-FIRST_YEAR = 1949
+# 2000 to 2035 and 36 to 99 as 1936 to 1999, and it rejects or misreads four digits. A year
+# outside this window would be read as another century
+FIRST_YEAR = 1936
 LAST_YEAR = 2035
 
 
@@ -225,8 +225,9 @@ def repeated_hour(
 def check_bound(value: str | date, server_tz: str | tzinfo | None, name: str) -> None:
     """Raise ValueError for a timezone-aware bound of a read in the repeated autumn hour.
 
-    The value says which of the two times it means, but a query cannot: it has wall-clock
-    times only. A naive value does not say it either and is sent as it is.
+    A query has wall-clock times only, and IP.21 takes one that occurs twice as the first of
+    the two (seen on a live server), so a query cannot mean the second. A naive value is sent
+    as it is and means the first.
     """
     if server_tz is None or parse_time(value, name).tzinfo is None:
         return
@@ -236,7 +237,7 @@ def check_bound(value: str | date, server_tz: str | tzinfo | None, name: str) ->
         start, end = repeated
         raise ValueError(
             f"{name} is {time} in server time, which occurs twice: clocks go back, and "
-            f"{start} to {end} is repeated. A query cannot say which of the two it means; "
+            f"{start} to {end} is repeated. A query can only mean the first of the two; "
             f"start before {start} or end at {end} or later"
         )
 
@@ -299,7 +300,7 @@ def longest_range(
     if server_tz is None:
         return end - start
     first = start.tz_localize(server_tz, ambiguous=True)
-    last = end.tz_localize(server_tz, ambiguous=False)
+    last = end.tz_localize(server_tz, ambiguous=True)
     second = timedelta(seconds=1)
     # The begin of the gap if clocks skipped the time before start, else start itself
     before_gap = (first - second).replace(tzinfo=None) + second
@@ -317,19 +318,25 @@ def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
 
 
 def _first_pass(
-    index: pd.DatetimeIndex, server_tz: str | tzinfo, *, repeats: bool
+    index: pd.DatetimeIndex,
+    server_tz: str | tzinfo,
+    *,
+    repeats: bool,
+    until: pd.Timestamp | None,
 ) -> tuple[np.ndarray, bool]:
     """Tell which times of a tag are in the first pass of a repeated autumn hour.
 
     The times are in the order IP.21 returns them, oldest first. For each clock change, the
     second pass begins where the time steps back, else at the first time that is equal to
-    the one before (hourly values: 02:00, 02:00). Without either, all are taken as the
-    second pass (standard time).
+    the one before (hourly values: 02:00, 02:00). Without a step back, all are in the first
+    pass if the last one would be after the end of the range in the second. Without any sign,
+    all are taken as the second pass (standard time).
 
     Args:
         index: Naive server times of one tag
         server_tz: Server time zone
         repeats: Whether a tag can have two values at one time, as in RAW reads
+        until: End of the range, timezone-aware, or None if it is not known
 
     Returns:
         True for each time in a first pass, and whether any offset is a guess: no step tells
@@ -341,6 +348,7 @@ def _first_pass(
     second = index.tz_localize(
         server_tz, ambiguous=np.zeros(size, bool), nonexistent="shift_forward"
     )
+    after_end = np.zeros(size, bool) if until is None else np.asarray(second > until)
     length = second.asi8 - first.asi8  # of the repeated hour, 0 for a time that occurs once
     repeated = np.flatnonzero(length)
     in_first = np.zeros(size, dtype=bool)
@@ -354,6 +362,8 @@ def _first_pass(
         if len(back):
             in_first[rows[: back[0] + 1]] = True
             guessed |= len(back) > 1
+        elif after_end[rows[-1]] and (repeats or not len(equal)):
+            in_first[rows] = True
         elif len(equal):
             in_first[rows[: equal[0] + 1]] = True
             guessed |= repeats or len(equal) > 1
@@ -368,6 +378,7 @@ def localize_server_index(
     *,
     repeats: bool = True,
     guessed: list[str] | None = None,
+    until: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Set the time index of a tag's DataFrame to server local time.
 
@@ -381,6 +392,7 @@ def localize_server_index(
         server_tz: Server time zone, or None to keep naive local times
         repeats: Whether the tag can have two values at one time, as in RAW reads
         guessed: Gets the name of the tag (the first column) if an offset is a guess
+        until: End of the range, timezone-aware: it can tell the two times apart as well
 
     Returns:
         The DataFrame with its index adjusted
@@ -396,7 +408,7 @@ def localize_server_index(
         except Exception:  # noqa: BLE001 - pandas 2 raises pytz errors, not ValueError
             # Times that occur twice; the zone was validated by check_timezone, so any other
             # error is raised again by the calls below
-            in_first, guess = _first_pass(index, server_tz, repeats=repeats)
+            in_first, guess = _first_pass(index, server_tz, repeats=repeats, until=until)
             index = index.tz_localize(server_tz, ambiguous=in_first, nonexistent="shift_forward")
             if guess and guessed is not None:
                 guessed.append(str(df.columns[0]))

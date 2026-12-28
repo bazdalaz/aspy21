@@ -50,7 +50,7 @@ start = datetime.strptime("03.04.2025 08:00", "%d.%m.%Y %H:%M")
 ```
 
 - **Fractions of a second** are cut off, as IP.21 takes whole seconds: `08:00:00.9` is `08:00:00`
-- **Years** must be 1949 to 2035 in server time. Queries carry two digits of the year, so another
+- **Years** must be 1936 to 2035 in server time. Queries carry two digits of the year, so another
   one would be read as a different century. To read up to now, leave out `end`
 
 ## The current time
@@ -80,22 +80,28 @@ On 2026-03-29, clocks go from 02:00 to 03:00. IP.21 reads a time in between one 
 
 ### Autumn: the repeated hour
 
-On 2026-10-25, clocks go from 03:00 back to 02:00, so each time from 02:00 to 03:00 occurs twice. A
-query cannot say which one it means, and the times that IP.21 returns do not say it either.
+On 2026-10-25, clocks go from 03:00 back to 02:00, so each time from 02:00 to 03:00 occurs twice.
+IP.21 takes such a time in a query as the first of the two, and the times that it returns do not say
+which one they are.
 
 **Start and end**
 
+- A naive `start` or `end` in the repeated hour means the first pass. To get both passes, let the
+  range end after the hour: 02:00 to 03:00 returns both, 02:00 to 02:59:59 only the first. An hourly
+  loop with ends such as 02:59:59 misses the second pass
 - With `server_timezone`, a timezone-aware `start` or `end` in the repeated hour raises
-  `ValueError`. Start before the hour or end after it, and drop the values you do not need
-- A naive `start` or `end` is sent as it is. Which of the two times IP.21 takes is not known, so
-  the range may be an hour longer or shorter than you expect. The same holds for a read without
-  `end` during that hour
+  `ValueError`, as a query cannot mean the second pass. Start before the hour or end after it, and
+  drop the values you do not need
+- With `server_timezone`, a read without `end` during the second pass returns the values up to now.
+  Only an aggregate read without `interval` leaves out the last hour, and logs a warning. Without
+  `server_timezone`, the last hour is missing in every such read
 
 **Returned times**
 
 - With `server_timezone`, the order of the values of a tag tells the two passes apart: the second
   begins where the time steps back (02:50, 02:05), or at two equal times (02:00, 02:00 for hourly
-  values). If a tag has neither, its values in that hour get standard time (`+01:00`)
+  values). If the range ends in the first pass, all values are in it. If nothing tells, the values in
+  that hour get standard time (`+01:00`)
 - When that is a guess, a warning names the tags: the times in that hour may be one hour off. This
   happens when a tag has few values there, or when two equal times in a RAW read may as well be two
   values at one time
@@ -109,5 +115,4 @@ query cannot say which one it means, and the times that IP.21 returns do not say
 A loop over naive times does not raise an error because of a clock change. Neither does one over
 timezone-aware times, except for a `start` or `end` in the repeated autumn hour. If a clock change
 leaves less time on the clock than the `interval` of an aggregate read, such as 23 hours for
-`interval=86400`, a warning is logged, as IP.21 may return no value. Leave out `interval` for one value
-over each range.
+`interval=86400`, the read returns one value for the whole range, as on any other day.

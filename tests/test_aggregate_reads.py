@@ -542,7 +542,7 @@ class TestPeriodUnderOneSecond:
 def test_hybrid_search_period_matches_the_range_read(mock_api, monkeypatch):
     """An omitted end is the time of the read, not of the check before the search."""
     times = iter([pd.Timestamp("2025-01-01 01:00:00"), pd.Timestamp("2025-01-01 01:01:00")])
-    monkeypatch.setattr("aspy21.client.server_now", lambda tz: next(times))
+    monkeypatch.setattr("aspy21.client.current_time", lambda tz: next(times))
     mock_api.get(f"{BASE_URL}/Browse").mock(
         return_value=httpx.Response(200, json={"data": {"tags": [{"t": "T1", "n": "d"}]}})
     )

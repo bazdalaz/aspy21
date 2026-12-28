@@ -61,7 +61,7 @@ NOW = pd.Timestamp("2025-06-30T20:30:40.7Z")
 def test_omitted_end_is_the_time_of_the_server(mock_api, monkeypatch, server_timezone, start, end):
     given = pd.to_datetime(start, format="%d-%b-%y %H:%M:%S")
     monkeypatch.setattr(
-        "aspy21.client.server_now", lambda tz: NOW.tz_convert(tz or "UTC").tz_localize(None)
+        "aspy21.client.current_time", lambda tz: NOW.tz_convert(tz or "UTC").tz_localize(None)
     )
     mock_api.get(f"{BASE_URL}/Browse").mock(
         return_value=httpx.Response(200, json={"data": {"tags": [{"t": "T1"}]}})

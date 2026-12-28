@@ -49,7 +49,6 @@ from .utils import (
     localize_server_index,
     longest_range,
     repeated_hour,
-    server_now,
     server_time_given,
     tag_key,
     timezone_identity,
@@ -615,8 +614,8 @@ class AspenClient:
             margin = self._cache.config.historical_after if self._cache else 0
             if self.server_timezone is not None:
                 # Moments, not wall-clock times: an hour is missing or repeated between
-                # them after a clock change. The later of two possible ends is the safe one
-                end_dt = end_dt.tz_localize(self.server_timezone, ambiguous=False)
+                # them after a clock change. IP.21 takes an end that occurs twice as the first
+                end_dt = end_dt.tz_localize(self.server_timezone, ambiguous=True)
             return end_dt < current_time(self.server_timezone) - pd.Timedelta(seconds=margin)
         except (ValueError, TypeError):
             # If we can't parse, assume not historical to be safe
@@ -833,7 +832,7 @@ class AspenClient:
         interval: float | None,
         limit: float,
         read_type: ReaderType,
-    ) -> tuple[ReaderType, str | None, str | None, int | None, int]:
+    ) -> tuple[ReaderType, str | None, str | None, int | None, int, pd.Timestamp | None]:
         """Check read arguments and resolve the read type and server-time range.
 
         Runs before the cache lookup and any request, so invalid calls never reach the
@@ -841,8 +840,9 @@ class AspenClient:
 
         Returns:
             The effective read type, start/end as ISO server-local times in whole
-            seconds (end is the current time when only start is given), and interval and
-            limit as ints
+            seconds (end is the current time when only start is given), interval and
+            limit as ints, and the current time, timezone-aware, if there is no end and the
+            second pass of the repeated autumn hour is running, else None
 
         Raises:
             ValueError: If an argument is invalid (see read())
@@ -858,7 +858,7 @@ class AspenClient:
         if start is None:
             if read_type != ReaderType.SNAPSHOT:
                 logger.info("No start/end provided; defaulting to SNAPSHOT read")
-            return ReaderType.SNAPSHOT, None, None, interval, limit
+            return ReaderType.SNAPSHOT, None, None, interval, limit, None
 
         tz = self.server_timezone
         check_bound(start, tz, "start")
@@ -868,9 +868,18 @@ class AspenClient:
         start_ts = to_server_time(start, tz, "start")
         # The range as given, before a time that clocks skipped is moved, decides what is valid
         given_start = server_time_given(start, tz, "start")
+        second_pass = None
         if end is None:
-            end_ts = given_end = server_now(tz).replace(microsecond=0, nanosecond=0)
+            now = current_time(tz).replace(microsecond=0, nanosecond=0)
+            end_ts = given_end = now.replace(tzinfo=None)
             logger.debug(f"End time not provided, using current time: {end_ts}")
+            hour = repeated_hour(end_ts, tz)
+            if hour and now.tzinfo and now == end_ts.tz_localize(tz, ambiguous=False):
+                second_pass = now
+                if interval is not None or read_type not in _AGGREGATE_TYPES:
+                    # IP.21 would take the time as the one an hour ago. The end of the hour is
+                    # after both, and _read_impl() drops what is later than now
+                    end_ts = given_end = hour[1]
         else:
             end_ts = to_server_time(end, tz, "end")
             given_end = server_time_given(end, tz, "end")
@@ -894,8 +903,11 @@ class AspenClient:
                         "IP.21 returns no value; leave out interval for one value over the "
                         "whole range"
                     )
+                if end_ts > start_ts:
+                    # Longer on the clock only because of a clock change: one value
+                    interval = min(interval, int((end_ts - start_ts).total_seconds()))
 
-        return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
+        return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit, second_pass
 
     @overload
     def read(
@@ -964,11 +976,11 @@ class AspenClient:
                 midnight). Any other text or type raises ValueError. If start and end are
                 both omitted, the current values are read (SNAPSHOT). Naive values are server
                 local time; timezone-aware values are converted (see server_timezone).
-                Fractions of a second are cut off. The year must be 1949 to 2035: queries
+                Fractions of a second are cut off. The year must be 1936 to 2035: queries
                 carry two digits of it. With server_timezone, a naive time that clocks
                 skipped in spring becomes the first time after the gap, and a timezone-aware
-                time in the hour that is repeated in autumn raises ValueError: a query cannot
-                say which of the two it means. Start before that hour or end after it.
+                time in the hour that is repeated in autumn raises ValueError: a query can
+                only mean the first of the two. Start before that hour or end after it.
             end: End of the range, given like start. Defaults to the current time when only
                 start is given.
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
@@ -1067,7 +1079,7 @@ class AspenClient:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
                 non-empty strings of at most 256 characters; if datasource is not set; if read_type,
                 include or output is not a value of its enum (plain strings such as "RAW"
-                are accepted); if start or end is not a time, not in the years 1949 to 2035,
+                are accepted); if start or end is not a time, not in the years 1936 to 2035,
                 or timezone-aware and in the repeated autumn hour (see start); if end is given
                 without start, or start or end with read_type=SNAPSHOT; if end is before
                 start, or an aggregate read covers less than 1 second or less than its
@@ -1148,8 +1160,10 @@ class AspenClient:
         as_df = output == OutputFormat.DATAFRAME
 
         end_given = end is not None
-        effective_read_type, range_start, range_end, interval, limit = self._resolve_read_args(
-            start=start, end=end, interval=interval, limit=limit, read_type=read_type
+        effective_read_type, range_start, range_end, interval, limit, second_pass = (
+            self._resolve_read_args(
+                start=start, end=end, interval=interval, limit=limit, read_type=read_type
+            )
         )
 
         is_aggregate = effective_read_type in _AGGREGATE_TYPES
@@ -1229,16 +1243,12 @@ class AspenClient:
                     f"No data: clocks skipped the time from start to end and went on at {begin}"
                 )
                 return pd.DataFrame() if as_df else []
-            seconds = (finish - begin).total_seconds()
-            if is_aggregate and end_given and interval is not None and interval > seconds:
-                # Accepted, as a loop over days or hours meets it only when clocks change
-                note = (
-                    f"A clock change leaves {seconds:.0f} s on the clock from {begin} to "
-                    f"{finish}, less than the interval ({interval} s): IP.21 may return no "
-                    "value; leave out interval for one value over the whole range"
+            if second_pass is not None and is_aggregate and interval is None:
+                logger.warning(
+                    f"The values of the last hour are left out: clocks went back, and IP.21 takes "
+                    f"{finish} as the first of the two times. Give an interval, or read again "
+                    "after the repeated hour"
                 )
-                logger.warning(note)
-                notes.append(note)
 
         # Another thread may change the settings during the read: the definitions must come
         # from the server and datasource that the values come from
@@ -1265,11 +1275,29 @@ class AspenClient:
 
         guessed: list[str] = []
         if range_start is not None:  # a snapshot has its time zone already
-            repeats = effective_read_type == ReaderType.RAW
+            until = None
+            if range_end is not None and self.server_timezone is not None:
+                # A time that occurs twice is the first of the two in a query
+                until = to_server_time(range_end, None).tz_localize(
+                    self.server_timezone, ambiguous=True
+                )
+            moved = second_pass is not None and not (is_aggregate and interval is None)
+            if moved:
+                until = second_pass
             frames = [
-                localize_server_index(frame, self.server_timezone, repeats=repeats, guessed=guessed)
+                localize_server_index(
+                    frame,
+                    self.server_timezone,
+                    repeats=effective_read_type == ReaderType.RAW,
+                    guessed=guessed,
+                    until=until,
+                )
                 for frame in frames
             ]
+            if moved:
+                # The query went on to the end of the repeated hour
+                frames = [frame.loc[frame.index <= second_pass] for frame in frames]
+                frames = [frame for frame in frames if len(frame)]
         if guessed:
             note = _guessed_offset_warning(guessed)
             logger.warning(note)

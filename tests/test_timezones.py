@@ -486,9 +486,9 @@ def test_snapshot_in_the_repeated_hour(mock_api, monkeypatch, caplog, now, times
         ("2026-03-29T01:46:00Z", "2026-03-29 01:45", True),
         # 80 minutes ago, and 20 on the clock
         ("2026-10-25T01:10:00Z", "2026-10-25 01:50", True),
-        # 30 minutes or 90: the server does not say
-        ("2026-10-25T02:00:00Z", "2026-10-25 02:30", False),
-        ("2026-10-25T02:31:00Z", "2026-10-25 02:30", True),
+        # The end is in the first pass
+        ("2026-10-25T01:29:00Z", "2026-10-25 02:30", False),
+        ("2026-10-25T01:31:00Z", "2026-10-25 02:30", True),
     ],
 )
 def test_time_since_the_end_is_real_time(mock_api, monkeypatch, now, end, cached):

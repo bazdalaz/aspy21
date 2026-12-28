@@ -158,7 +158,7 @@ def test_period_covers_the_range_sent(mock_api, start, end, sent, seconds):
 
 def test_period_of_a_range_that_ends_now(mock_api, monkeypatch):
     now = pd.Timestamp("2025-01-02 09:00:00.1")
-    monkeypatch.setattr("aspy21.client.server_now", lambda tz: now)
+    monkeypatch.setattr("aspy21.client.current_time", lambda tz: now)
 
     sent = sent_range(mock_api, "2025-01-02T08:00:00.9", None, read_type=ReaderType.AVG)
 
@@ -203,12 +203,12 @@ def test_equal_ranges_share_a_cached_result(mock_api):
 @pytest.mark.parametrize(
     ("start", "end", "sent"),
     [
-        ("1949-01-01", "1949-01-02", ["01-Jan-49 00:00:00", "02-Jan-49 00:00:00"]),
+        ("1936-01-01", "1936-01-02", ["01-Jan-36 00:00:00", "02-Jan-36 00:00:00"]),
         ("1999-12-31", "2000-01-01", ["31-Dec-99 00:00:00", "01-Jan-00 00:00:00"]),
         ("2025-01-01", "2035-12-31 23:59:59", ["01-Jan-25 00:00:00", "31-Dec-35 23:59:59"]),
         # The year counts in server time
         ("2025-01-01", "2036-01-01T00:59:59+02:00", ["01-Jan-25 00:00:00", "31-Dec-35 23:59:59"]),
-        ("1948-12-31T23:30:00Z", "1949-01-02", ["01-Jan-49 00:30:00", "02-Jan-49 00:00:00"]),
+        ("1935-12-31T23:30:00Z", "1936-01-02", ["01-Jan-36 00:30:00", "02-Jan-36 00:00:00"]),
     ],
 )
 def test_first_and_last_years(mock_api, start, end, sent):
@@ -220,8 +220,8 @@ def test_first_and_last_years(mock_api, start, end, sent):
     [
         "0001-01-01",
         "1925-01-01",
-        "1948-12-31 23:59:59",
-        "1949-01-01T00:30:00+02:00",
+        "1935-12-31 23:59:59",
+        "1936-01-01T00:30:00+02:00",
         "2036-01-01",
         "2035-12-31T23:30:00Z",
         "2100-01-01",
@@ -246,9 +246,9 @@ def test_other_years_raise_before_any_request(mock_api, monkeypatch, value, zone
                 lambda: c.read(["T1"], start=value, end="2025-01-01"),
                 lambda: c.search("T*", start=value, end="2025-01-01"),
             ):
-                with pytest.raises(ValueError, match="^start must be in the years 1949 to 2035 in"):
+                with pytest.raises(ValueError, match="^start must be in the years 1936 to 2035 in"):
                     call()
-            with pytest.raises(ValueError, match="^end must be in the years 1949 to 2035") as error:
+            with pytest.raises(ValueError, match="^end must be in the years 1936 to 2035") as error:
                 c.read(["T1"], start="2025-01-01", end=value, read_type=ReaderType.AVG)
     finally:
         monkeypatch.undo()
@@ -260,9 +260,9 @@ def test_other_years_raise_before_any_request(mock_api, monkeypatch, value, zone
     assert not mock_api.calls
 
 
-@pytest.mark.parametrize("year", [1900, 1948, 2036, 2125])
+@pytest.mark.parametrize("year", [1900, 1935, 2036, 2125])
 def test_no_query_with_a_year_of_another_century(year):
-    with pytest.raises(ValueError, match="1949 to 2035"):
+    with pytest.raises(ValueError, match="1936 to 2035"):
         sql_timestamp(f"{year}-06-01")
 
 
@@ -377,21 +377,40 @@ def test_aware_time_in_a_zone_without_that_change(mock_api, zone):
     assert len(sent_range(mock_api, "2026-10-25T00:30Z", "2026-10-25T01:30Z", zone)) == 2
 
 
-@pytest.mark.parametrize("now", ["2026-10-25T00:20:30.5Z", "2026-10-25T01:20:30.5Z"])
+def at(monkeypatch, moment: str) -> None:
+    """Set the current time."""
+    monkeypatch.setattr(
+        "aspy21.client.current_time", lambda tz: pd.Timestamp(moment).tz_convert(tz or "UTC")
+    )
+
+
+@pytest.mark.parametrize("interval", [None, 600])
 @pytest.mark.parametrize("read_type", ALL_TYPES)
-def test_omitted_end_in_the_repeated_hour(mock_api, monkeypatch, now, read_type):
-    wall = pd.Timestamp(now).tz_convert(BERLIN).tz_localize(None)
-    monkeypatch.setattr("aspy21.client.server_now", lambda tz: wall)
+def test_omitted_end_in_the_repeated_hour(mock_api, monkeypatch, caplog, read_type, interval):
+    """IP.21 takes 02:20 as the first of the two, so in the second pass the end is 03:00."""
+    aggregate = read_type not in (ReaderType.RAW, ReaderType.INT)
+    kwargs: dict[str, Any] = {"read_type": read_type, "interval": interval}
+    starts = ["2026-10-25 01:00", "2026-10-24T23:00Z"]
 
-    for start in ("2026-10-25 01:00", "2026-10-24T23:00Z"):
-        sent = sent_range(mock_api, start, None, read_type=read_type)
-        assert sent[:2] == ["25-Oct-26 01:00:00", "25-Oct-26 02:20:30"]
+    at(monkeypatch, "2026-10-25T00:20:30.5Z")
+    for start in starts:
+        assert sent_range(mock_api, start, None, **kwargs)[1] == "25-Oct-26 02:20:30"
+    assert "last hour" not in caplog.text
 
-    with (
-        client() as c,
-        pytest.raises(ValueError, match=r"clocks went back, start before 2026-10-25 02:0"),
-    ):
-        c.read(["T1"], start="2026-10-25 02:45", read_type=read_type)
+    at(monkeypatch, "2026-10-25T01:20:30.5Z")
+    if aggregate and interval is None:
+        # One value up to now cannot be asked for
+        for start in starts:
+            caplog.clear()
+            assert sent_range(mock_api, start, None, **kwargs)[1] == "25-Oct-26 02:20:30"
+            assert caplog.text.count("values of the last hour are left out") == 1
+        hint = "clocks went back, start before 2026-10-25 02:00:00"
+        with client() as c, pytest.raises(ValueError, match=hint):
+            c.read(["T1"], start="2026-10-25 02:45", **kwargs)
+    else:
+        for start in [*starts, "2026-10-25 02:45"]:
+            assert sent_range(mock_api, start, None, **kwargs)[1] == "25-Oct-26 03:00:00"
+        assert "last hour" not in caplog.text
 
 
 @pytest.mark.usefixtures("definitions_known")
@@ -439,9 +458,9 @@ def test_daily_interval_from_a_skipped_time(mock_api, caplog, zone, start, end, 
     """The range as given has 24 hours."""
     found = sent_range(mock_api, start, end, zone, read_type=ReaderType.AVG, interval=86400)
 
-    assert (found[0], found[2]) == (sent, "864000")
-    (warning,) = [r.getMessage() for r in caplog.records if "clock change" in r.getMessage()]
-    assert "leaves 82800 s on the clock" in warning
+    # IP.21 returns no value for a period longer than the range sent
+    assert (found[0], found[2]) == (sent, "828000")
+    assert "clock" not in caplog.text
     with client(zone) as c, pytest.raises(ValueError, match=r"interval \(90001 s\) is longer"):
         c.read(["T1"], start=start, end=end, read_type=ReaderType.AVG, interval=90001)
 
@@ -491,7 +510,7 @@ def test_value_at_the_end_of_the_skipped_hour(mock_api, caplog, read_type, inter
 def test_interval_longer_than_a_range_up_to_now(mock_api, monkeypatch, caplog):
     """Shortly after midnight, an hourly read of today has no value yet, and no error."""
     now: Any = pd.Timestamp("2025-01-02 00:20")
-    monkeypatch.setattr("aspy21.client.server_now", lambda tz: now)
+    monkeypatch.setattr("aspy21.client.current_time", lambda tz: now)
     mock_api.get(f"{BASE_URL}/Browse").mock(
         return_value=httpx.Response(200, json={"data": {"tags": [{"t": "T1"}]}})
     )
@@ -504,6 +523,146 @@ def test_interval_longer_than_a_range_up_to_now(mock_api, monkeypatch, caplog):
         assert c.search("T1", start="2025-01-02", **kwargs) == []
         with pytest.raises(ValueError, match="longer than the range"):
             c.search("T1", start="2025-01-02", end=now, **kwargs)
+
+
+class Server:
+    """Answers RAW, INT and AVG queries as a live IP.21 server does around a clock change.
+
+    A time that occurs twice is the first of the two, both passes are returned in the order of
+    time, and an aggregate period longer than the range returns nothing.
+    """
+
+    def __init__(self, zone: str, moments: Any) -> None:
+        self.zone, self.moments = zone, moments
+        self.returned: list[pd.Timestamp] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        sql = request.content.decode()
+        start, end = (
+            pd.to_datetime(t, format="%d-%b-%y %H:%M:%S").tz_localize(self.zone, ambiguous=True)
+            for t in re.findall(r"\d\d-[A-Z][a-z]{2}-\d\d \d\d:\d\d:\d\d", sql)
+        )
+        period = re.search(r"AND period = (\d+)", sql)
+        if period:
+            clock = end.tz_localize(None) - start.tz_localize(None)
+            times = [end] if int(period[1]) <= clock.total_seconds() * 10 else []
+        else:
+            times = list(self.moments[(self.moments >= start) & (self.moments <= end)])
+        self.returned = times
+        return httpx.Response(
+            200,
+            json=[
+                {"ts": f"{t:%Y-%m-%dT%H:%M:%S}.000000Z", "name": "T1", "value": 1.0, "avg": 1.0}
+                for t in times
+            ],
+        )
+
+
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize("interval", [None, 86400])
+@pytest.mark.parametrize(
+    ("zone", "start", "days", "step"),
+    [
+        (BERLIN, "2026-03-28 02:00", 3, "D"),
+        ("America/Santiago", "2025-09-06", 3, "D"),
+        ("Asia/Jerusalem", "2026-10-24", 3, "D"),
+        # 24 hours of real time are 23 on the clock
+        (BERLIN, pd.Timestamp("2026-10-23T22:00Z"), 3, "24h"),
+        ("America/Santiago", pd.Timestamp("2025-04-04T03:00Z"), 1, "24h"),
+    ],
+)
+def test_daily_average_has_one_value_for_every_day(mock_api, zone, start, days, step, interval):
+    mock_api.post(SQL_URL).mock(side_effect=Server(zone, None))
+    times: list[Any] = list(pd.date_range(start, periods=days + 1, freq=step))
+
+    with client(zone) as c:
+        for first, last in itertools.pairwise(times):
+            records = c.read(
+                ["T1"], start=first, end=last, read_type=ReaderType.AVG, interval=interval
+            )
+            assert len(records) == 1
+
+
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.INT])
+@pytest.mark.parametrize("minutes", [5, 25])
+@pytest.mark.parametrize("zone", [BERLIN, "Asia/Jerusalem"])
+def test_offsets_of_a_loop_over_the_repeated_hour(mock_api, caplog, zone, minutes, read_type):
+    """A naive end in that hour is in the first pass, and so are the values before it."""
+    day: Any = pd.Timestamp("2026-10-25", tz=zone)
+    moments = pd.date_range(day, periods=8 * 60 // minutes, freq=f"{minutes}min")
+    server = Server(zone, moments)
+    mock_api.post(SQL_URL).mock(side_effect=server)
+    seen = set()
+
+    with client(zone) as c:
+        times: list[Any] = list(pd.date_range("2026-10-25", periods=13, freq="30min"))
+        ranges = [*itertools.pairwise(times), *itertools.pairwise(times[::2])]
+        for start, end in ranges:
+            records = c.read(["T1"], start=start, end=end, read_type=read_type)
+            found = [pd.Timestamp(r["timestamp"]) for r in records]
+            assert found == server.returned
+            seen.update(t.tz_convert("UTC") for t in found)
+
+    last = times[-1].tz_localize(zone)
+    assert seen == {t.tz_convert("UTC") for t in moments if t <= last}
+    assert not [r for r in caplog.records if "one hour off" in r.getMessage()]
+
+
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize("output", OutputFormat)
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.INT])
+def test_read_up_to_now_in_the_second_pass(mock_api, monkeypatch, read_type, output):
+    """The end sent is that of the repeated hour, and later values are dropped."""
+    moments = pd.date_range("2026-10-25T01:00+02:00", periods=60, freq="5min").tz_convert(BERLIN)
+    mock_api.post(SQL_URL).mock(side_effect=Server(BERLIN, moments))
+    now = pd.Timestamp("2026-10-25T01:20:30Z")
+    at(monkeypatch, "2026-10-25T01:20:30.9Z")
+
+    with client() as c:
+        for start in ("2026-10-25 01:00", "2026-10-25 02:45"):
+            result = c.read(["T1"], start=start, read_type=read_type, output=output)
+            found = (
+                list(result.index)
+                if isinstance(result, pd.DataFrame)
+                else [pd.Timestamp(r["timestamp"]) for r in result]
+            )
+            first = first_moment(pd.Timestamp(start), BERLIN)
+            assert found == [t for t in moments if first <= t <= now]
+
+
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize(
+    ("times", "offsets"),
+    [
+        # 02:50 has not come again yet, so nothing is in the second pass
+        (["02:10", "02:50"], ["+02:00", "+02:00"]),
+        (["02:50", "02:50"], ["+02:00", "+02:00"]),
+        (["02:50", "02:10"], ["+02:00", "+01:00"]),
+        ([], []),
+    ],
+)
+def test_sparse_values_up_to_now_in_the_second_pass(mock_api, monkeypatch, caplog, times, offsets):
+    at(monkeypatch, "2026-10-25T01:20:30Z")
+    rows = [{"ts": f"2026-10-25T{t}:00.000000Z", "name": "T1", "value": 1.0} for t in times]
+    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=rows))
+
+    with client() as c:
+        records = c.read(["T1"], start="2026-10-25 01:00", read_type=ReaderType.RAW)
+
+    assert [r["timestamp"][-6:] for r in records] == offsets
+    assert "one hour off" not in caplog.text
+
+
+def test_only_later_values_are_an_empty_result(mock_api, monkeypatch):
+    """Such as averages whose period is not over."""
+    at(monkeypatch, "2026-10-25T01:20:30Z")
+    row = {"ts": "2026-10-25T03:00:00.000000Z", "name": "T1", "avg": 1.0}
+    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[row]))
+
+    with client() as c:
+        arguments: dict[str, Any] = {"start": "2026-10-25 02:00", "interval": 3600}
+        assert c.read(["T1"], read_type=ReaderType.AVG, **arguments) == []
 
 
 # Days with a clock change: at 2 o'clock, or at midnight in Santiago
