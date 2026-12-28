@@ -33,7 +33,7 @@ def run(check_release, env, capsys):  # noqa: F811
         with respx.mock(assert_all_called=False) as router:
             router.get(url__startswith=f"{BASE_URL}/Browse").mock(side_effect=browse)
             router.post(f"{BASE_URL}/SQL").mock(side_effect=sql)
-            check_release.main(["--env-file", str(env), "--section", "search"])
+            check_release.main(["--section", "search"])
         out = capsys.readouterr().out
         assert not re.search("ZONE|QX|Ratio|Opening", out)
         return out

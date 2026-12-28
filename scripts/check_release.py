@@ -1135,7 +1135,8 @@ def section_search(ctx: Context) -> None:
         }
         if ctx.features[SEARCH_MAX_TAGS]:
             # limit is rows per tag; max_tags caps the tags
-            df = c.search(tag, max_tags=50, **hybrid)  # type: ignore[call-overload]
+            with LogCapture():  # messages can name the tags found
+                df = c.search(tag, max_tags=50, **hybrid)  # type: ignore[call-overload]
         else:
             # limit caps the tags as well: run only if the exact name matches at most 5
             matching = names_of(c.search(tag, limit=1000))
@@ -1146,7 +1147,8 @@ def section_search(ctx: Context) -> None:
                     f"{tag!r} matches {len(matching)} tags and limit caps tags in this build",
                 )
             else:
-                df = c.search(tag, **hybrid)
+                with LogCapture():
+                    df = c.search(tag, **hybrid)
         if df is not None:
             values = [
                 col for col in df.columns if not str(col).endswith(("_status", "_description"))
@@ -2082,8 +2084,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--env-file",
         type=Path,
-        default=ROOT / ".env",
-        help="settings file (default .env in the project root)",
+        help="settings file, used instead of all ASPEN_* variables (default: the variables, "
+        "then .env in the project root)",
     )
     parser.add_argument(
         "--log-level",
@@ -2108,6 +2110,14 @@ def git_revision() -> str:
     commit = git("rev-parse", "--short", "HEAD")
     branch = git("rev-parse", "--abbrev-ref", "HEAD")
     return f"{commit} on {branch}" if commit else ""
+
+
+def new_client(settings: Settings, warnings: list[str]) -> AspenClient:
+    """A client with these settings; what the library logs meanwhile goes to warnings."""
+    with LogCapture() as captured:
+        client = settings.client()
+    warnings += captured.messages
+    return client
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2147,9 +2157,8 @@ def main(argv: list[str] | None = None) -> int:
     for name, present in features.items():
         r.emit(f"  Feature {name}: {'yes' if present else 'no'}")
 
-    with LogCapture() as construction:
-        client = settings.client()
-    with r.run(), client:
+    warnings: list[str] = []
+    with r.run(), new_client(settings, warnings) as client:
         ctx = Context(
             s=settings,
             r=r,
@@ -2159,7 +2168,7 @@ def main(argv: list[str] | None = None) -> int:
             log=RequestLog.attach(client),
             start=str(start),
             end=str(end),
-            construction_warnings=construction.messages,
+            construction_warnings=warnings,
         )
         ctx.agg_tag = pick_agg_tag(ctx) if set(sections) & {"reads", "timezones"} else None
         if ctx.agg_tag:

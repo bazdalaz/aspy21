@@ -52,7 +52,7 @@ def raw_browse(client: AspenClient, datasource: str, pattern: str) -> list[str]:
 def sql_description(client: AspenClient, tag: str) -> str | None:
     """Return the tag's ip_description from a raw SQL query, None if the tag is not found."""
     sql = (
-        "Select name, name->ip_description d from all_records "
+        f"Select {query_builder.name_column([tag])}, name->ip_description d from all_records "
         f"where name = {query_builder.sql_literal(tag)}"
     )
     text = raw_sql(client, sql).text
@@ -206,7 +206,8 @@ def main() -> int:
             head = tag[: tag.index("_")]
             pattern = query_builder.sql_literal(f"{head}!_%")
             sql = (
-                f"Select name from all_records where name like {pattern} escape '!' "
+                f"Select {query_builder.name_column([tag])} from all_records "
+                f"where name like {pattern} escape '!' "
                 f"and name = {query_builder.sql_literal(tag)}"
             )
             try:

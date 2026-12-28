@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import httpx
 from dotenv import dotenv_values, load_dotenv
 
 from aspy21 import AspenClient, OutputFormat, configure_logging
@@ -28,7 +29,8 @@ for name, value in dotenv_values(env_path).items():
         print(f"WARNING: {name} is set in the environment and differs from .env; using it")
 load_dotenv(env_path)
 
-# Configure logging from ASPEN_LOG_LEVEL environment variable
+# Log level from the ASPEN_LOG_LEVEL environment variable, WARNING if it is not set.
+# INFO messages show the address of the server
 configure_logging()
 
 
@@ -62,8 +64,7 @@ assert base_url is not None
 assert username is not None
 assert password is not None
 
-print(f"Server: {urlsplit(base_url).hostname}")
-print(f"Datasource: {datasource}\n")
+print(f"Server: {urlsplit(base_url).hostname}\n")
 
 # Basic Auth - works on all platforms
 # Using context manager (recommended) - automatically closes connection
@@ -112,9 +113,9 @@ except Exception as e:
     print("\n" + "=" * 80)
     print("ERROR!")
     print("=" * 80)
-    print(f"\n{type(e).__name__}: {e}\n")
-    import traceback
-
-    traceback.print_exc()
+    # The text of the error can hold the whole request URL
+    status = f": HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else ""
+    print(f"\n{type(e).__name__}{status}\n")
+    sys.exit(1)
 
 print("Done.\n")

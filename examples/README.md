@@ -15,7 +15,7 @@ This directory contains example scripts demonstrating how to use aspy21.
    ASPEN_USERNAME=yourusername
    ASPEN_PASSWORD=yourpassword
    ASPEN_DATASOURCE=datasource_name
-   ASPEN_LOG_LEVEL=INFO
+   ASPEN_LOG_LEVEL=WARNING
    ```
 
 3. Install the package with examples dependencies (from project root):

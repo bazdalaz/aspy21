@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 import pandas as pd
 from dotenv import load_dotenv
 
@@ -195,9 +196,9 @@ except Exception as e:
     print("\n" + "=" * 80)
     print("ERROR!")
     print("=" * 80)
-    print(f"\n{type(e).__name__}: {e}\n")
-    import traceback
-
-    traceback.print_exc()
+    # The text of the error can hold the whole request URL
+    status = f": HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else ""
+    print(f"\n{type(e).__name__}{status}\n")
+    sys.exit(1)
 
 print("Done.\n")

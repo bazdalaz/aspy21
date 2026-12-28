@@ -9,21 +9,29 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
+from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
-import check_aggregates
-import check_read_speed
-import check_release
-import check_row_limits
-import check_search_patterns
 import httpx
-import live_checks
 import pandas as pd
 import pytest
 import respx
-import smoke_test
+
+from .conftest import reply_name
+
+# Not part of the package; conftest.py puts their folder on the path
+check_aggregates = import_module("check_aggregates")
+check_read_speed = import_module("check_read_speed")
+check_release = import_module("check_release")
+check_row_limits = import_module("check_row_limits")
+check_search_patterns = import_module("check_search_patterns")
+live_checks = import_module("live_checks")
+measure_server_limits = import_module("measure_server_limits")
+smoke_test = import_module("smoke_test")
 
 SCRIPTS = Path(__file__).parent.parent / "scripts"
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -39,7 +47,7 @@ SETTINGS = {
 
 
 @pytest.fixture(autouse=True)
-def settings(monkeypatch, tmp_path):
+def settings(monkeypatch):
     """Made-up settings, and never the .env of the project."""
     for name in [name for name in os.environ if name.startswith("ASPEN_")]:
         monkeypatch.delenv(name)
@@ -61,12 +69,16 @@ class Server:
         self.sql_status = 200
         self.reply = None  # answers every request when set
         self.unknown_datasource: httpx.Response | None = None  # answers Browse for another one
+        self.names = ["TAG_A", "TAG_B"]
+        self.without_history: set[str] = set()
+        self.without_averages: set[str] = set()
+        self.averages: Callable[[], httpx.Response] | None = None  # answers reads of averages
         self.others: list[str] = []  # tags that are not in ASPEN_TEST_TAGS
         self.requests: list[httpx.Request] = []
 
     @property
     def tags(self) -> list[str]:
-        return ["TAG_A", "TAG_B", *self.others]
+        return [*self.names, *self.others]
 
     def browse(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -106,15 +118,24 @@ class Server:
                 *(
                     {"ts": f"2025-06-20T08:{m:02d}:00.000000Z", "name": tag, "value": float(m)}
                     for tag in named
+                    if tag not in self.without_history
                     for m in minutes
                 )
             )
         if "from aggregates" in lower:
+            if self.averages:
+                return self.averages()
             return self.rows(
-                *({"ts": "2025-06-20T08:00:00.000000Z", "name": tag, "avg": 1.5} for tag in named)
+                *(
+                    {"ts": "2025-06-20T08:00:00.000000Z", "name": tag, "avg": 1.5}
+                    for tag in named
+                    if tag not in self.without_averages
+                )
             )
+        if " like " in lower:  # the tag that is found, not the pattern
+            named = named[-1:]
         fields = {"d": "Tank level", "DEFINITION": "IP_AnalogDef", "name->ip_input_value": 1.5}
-        return self.rows(*({"name": tag, **fields} for tag in named))
+        return self.rows(*({"name": reply_name(tag, query), **fields} for tag in named))
 
     @staticmethod
     def rows(*records: dict) -> httpx.Response:
@@ -180,6 +201,56 @@ def test_search_patterns_fail_when_nothing_came_back(server, capsys):
     assert "[PASS]" not in capsys.readouterr().out
 
 
+def test_search_patterns_pass_with_a_long_name(server, monkeypatch, capsys):
+    """The server cuts names to 24 characters unless the query sets a width."""
+    server.names = ["UNIT_AREA_REACTOR_TEMPERATURE.PV"]
+    monkeypatch.setenv("ASPEN_TEST_TAGS", server.names[0])
+    assert check_search_patterns.main() == 0, capsys.readouterr().out
+    assert "[PASS] LIKE ... ESCAPE finds the tag" in capsys.readouterr().out
+
+
+@pytest.fixture
+def smoke(server, monkeypatch, capsys):
+    monkeypatch.setattr(smoke_test, "retry_unreachable", lambda ctx: "not tried")
+    monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
+
+    def run() -> tuple[int, str]:
+        return smoke_test.main(), capsys.readouterr().out
+
+    return run
+
+
+@pytest.mark.parametrize("tag", ["TAG_A", "TAG_B"])
+def test_smoke_reads_a_tag_that_has_data(server, smoke, tag):
+    server.without_history = server.without_averages = {tag}
+    code, out = smoke()
+    assert code == 0, out
+    assert "[PASS] history read (INT)" in out
+    assert "[PASS] aggregate read (AVG, 10 min interval)" in out
+
+
+def test_smoke_without_averages(server, smoke):
+    server.without_averages = {"TAG_A", "TAG_B"}
+    code, out = smoke()
+    assert code == 0, out
+    assert "[SKIP] aggregate read (AVG): no test tag returned AVG values" in out
+
+
+def test_smoke_fails_when_averages_are_an_error(server, smoke):
+    error = [{"AtPD_ErrorCode": 1, "AtPD_ErrorString": "Bad query"}]
+    server.averages = lambda: httpx.Response(200, json=error)
+    code, out = smoke()
+    assert code == 1
+    assert "[FAIL] aggregate read (AVG): AspenSqlError" in out
+
+
+def test_smoke_fails_without_any_history(server, smoke):
+    server.without_history = {"TAG_A", "TAG_B"}
+    code, out = smoke()
+    assert code == 1
+    assert "[FAIL] history read (INT): no test tag has data" in out
+
+
 def test_smoke_passes_against_a_good_server(server, monkeypatch, capsys):
     monkeypatch.setattr(smoke_test, "retry_unreachable", lambda ctx: "not tried")
     monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
@@ -235,6 +306,7 @@ class LoopbackHandler(BaseHTTPRequestHandler):
     """An IP.21 server on this machine that knows no data and records every login."""
 
     logins: ClassVar[list[tuple[str, str | None]]] = []
+    status: ClassVar[int] = 200
 
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
@@ -245,18 +317,19 @@ class LoopbackHandler(BaseHTTPRequestHandler):
 
     def answer(self, request: str, reply: bytes) -> None:
         self.logins.append((request, self.headers["Authorization"]))
-        self.send_response(200)
+        self.send_response(self.status)
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
         self.wfile.write(reply)
 
-    def log_message(self, *args: object) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         pass
 
 
 @pytest.fixture
 def loopback():
     LoopbackHandler.logins.clear()
+    LoopbackHandler.status = 200
     server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server.server_port
@@ -277,7 +350,8 @@ def test_children_use_only_the_given_settings(loopback, tmp_path):
         f"ASPEN_BASE_URL=http://127.0.0.1:{loopback}/ProcessData\n"
         "ASPEN_DATASOURCE=FAKEDS\nASPEN_TEST_TAGS=TAG_A\n"
     )
-    environment = {k: v for k, v in os.environ.items() if not k.startswith("ASPEN_")}
+    # The file wins over the exported settings, and those it does not hold count as empty
+    environment = {**os.environ, **SETTINGS, "ASPEN_BASE_URL": "http://127.0.0.1:1/exported"}
     script = tmp_path / "scripts" / "check_release.py"
     command = [sys.executable, str(script), "--env-file", str(other), "--section", "perf"]
     done = subprocess.run(
@@ -300,7 +374,7 @@ def test_child_environment(monkeypatch):
     assert environment["ASPEN_PASSWORD"] == SETTINGS["ASPEN_PASSWORD"]
     assert environment["ASPEN_USERNAME"] == environment["ASPEN_TIMEOUT"] == ""
 
-    loaded = []
+    loaded: list[Path] = []
     monkeypatch.setattr(live_checks, "load_dotenv", loaded.append)
     live_checks.load_env()
     assert len(loaded) == 1
@@ -309,17 +383,69 @@ def test_child_environment(monkeypatch):
     assert len(loaded) == 1
 
 
+def test_settings_file_wins_over_exported_settings(monkeypatch, tmp_path):
+    monkeypatch.undo()
+    for name, value in SETTINGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("ASPEN_LOG_LEVEL", "INFO")
+    file = tmp_path / "other.env"
+    file.write_text(
+        "ASPEN_BASE_URL=http://127.0.0.1/x\nASPEN_DATASOURCE=OTHER\nASPEN_TEST_TAGS=T1\n"
+    )
+    settings = live_checks.load_settings(file)
+    assert (settings.host, settings.datasource, settings.tags) == ("127.0.0.1", "OTHER", ["T1"])
+    assert settings.auth is None
+    assert settings.server_timezone is None
+    assert os.environ["ASPEN_LOG_LEVEL"] == ""
+
+
+def test_exported_settings_win_over_the_default_file(monkeypatch, tmp_path):
+    monkeypatch.undo()
+    for name, value in SETTINGS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(live_checks, "ROOT", tmp_path)
+    monkeypatch.delenv("ASPEN_TIMEOUT", raising=False)
+    (tmp_path / ".env").write_text("ASPEN_DATASOURCE=OTHER\nASPEN_TIMEOUT=7\n")
+    settings = live_checks.load_settings()
+    monkeypatch.setenv("ASPEN_TIMEOUT", "")  # load_dotenv() set it: undone after the test
+    assert (settings.datasource, settings.timeout) == ("FAKEDS", 7)
+
+
+def test_a_missing_settings_file_is_an_error(server, tmp_path, capsys):
+    assert check_release.main(["--env-file", str(tmp_path / "none.env")]) == 1
+    assert capsys.readouterr().out == "ERROR: no settings file none.env\n"
+    assert not server.requests
+
+
+@pytest.mark.parametrize(
+    ("user", "password", "in_url", "auth"),
+    [
+        ("env", "pw_env", "url:pw_url", ("env", "pw_env")),
+        ("env", "", "url:pw_url", ("url", "pw_url")),
+        ("", "pw_env", "url:pw_url", ("url", "pw_url")),
+        ("env", "", "url", None),
+        ("", "pw_env", "url", None),
+    ],
+)
+def test_user_and_password_are_of_one_login(monkeypatch, user, password, in_url, auth):
+    monkeypatch.setenv("ASPEN_USERNAME", user)
+    monkeypatch.setenv("ASPEN_PASSWORD", password)
+    monkeypatch.setenv("ASPEN_BASE_URL", BASE_URL.replace("//", f"//{in_url}@"))
+    settings = live_checks.load_settings()
+    assert settings.auth == auth
+    shown = live_checks.Report(settings).redact(f"{user} {password} {in_url}")
+    assert "pw" not in shown and "url" not in shown and "env" not in shown
+
+
 # --- What is printed
 
 
-def run_all_scripts(tmp_path, monkeypatch) -> None:
+def run_all_scripts(monkeypatch) -> None:
     """Every script that uses the server, except the children of the release check."""
     # Without the handlers of pytest, the library prints its messages as in a real run
     monkeypatch.setattr(logging.getLogger(), "handlers", [])
     monkeypatch.setenv("ASPEN_LOG_LEVEL", "DEBUG")
-    env_file = tmp_path / "private_folder.env"
-    env_file.write_text("")
-    check_release.main(["--env-file", str(env_file), "--days", "0.1", "--many-tags", "3"])
+    check_release.main(["--days", "0.1", "--many-tags", "3"])
     smoke_test.main()
     check_read_speed.main([])
     check_row_limits.main(["--limit", "2"])
@@ -339,7 +465,7 @@ def secret_settings(monkeypatch):
 
 
 @pytest.mark.parametrize("reply", ["data", "error", "page", "refused"])
-def test_no_secret_is_printed(server, secret_settings, monkeypatch, tmp_path, capfd, reply):
+def test_no_secret_is_printed(server, secret_settings, monkeypatch, capfd, reply):
     monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
     page = "<html>Welcome Jane at PLANTHOST, svc_user</html>"
     message = {"es": "Failed to connect to Planthost for svc_user"}
@@ -349,19 +475,19 @@ def test_no_secret_is_printed(server, secret_settings, monkeypatch, tmp_path, ca
         "page": lambda: httpx.Response(200, text=page),
         "refused": lambda: httpx.Response(403, text=page),
     }[reply]
-    run_all_scripts(tmp_path, monkeypatch)
+    run_all_scripts(monkeypatch)
     out = "".join(capfd.readouterr())
     assert "aspen.local" in out
     assert "aspy21.client - INFO - Initialized AspenClient for <url>" in out
-    for hidden in (*secret_settings, "Jane", "PLANTHOST", str(tmp_path), str(Path.home())):
+    for hidden in (*secret_settings, "Jane", "PLANTHOST", str(Path.home())):
         assert hidden.lower() not in out.lower(), hidden
 
 
-def test_tags_found_by_a_search_are_not_named(server, monkeypatch, tmp_path, capfd):
+def test_tags_found_by_a_search_are_not_named(server, monkeypatch, capfd):
     server.others = ["TAG_FOREIGN1", "TAG_FOREIGN2"]
     monkeypatch.setattr(smoke_test.httpx, "HTTPTransport", lambda verify: Forward(server))
     monkeypatch.setattr(smoke_test, "retry_unreachable", lambda ctx: "not tried")
-    run_all_scripts(tmp_path, monkeypatch)
+    run_all_scripts(monkeypatch)
     out = "".join(capfd.readouterr())
     assert "TAG_A" in out
     assert "found tag 1" in out
@@ -378,6 +504,9 @@ def test_tags_found_by_a_search_are_not_named(server, monkeypatch, tmp_path, cap
         ascii("p@ss!wörd'\\"),
         "p@ss!wörd''\\",
         "p@ss!wörd&#x27;\\",
+        "p@ss!wörd&#39;\\",
+        r"p@ss!w\u00f6rd\u0027\\",
+        r"p\u0040ss\u0021w\u00F6rd\u0027\u005c",
         repr(("svc", "p@ss!wörd'\\")),
         base64.b64encode("svc:p@ss!wörd'\\".encode()).decode(),
     ],
@@ -389,6 +518,133 @@ def test_every_spelling_of_the_password_is_hidden(monkeypatch, spelling):
     text = report.redact(f"before {spelling} after")
     assert "***" in text
     assert "ss" not in text and "rd" not in text and spelling not in text
+
+
+def test_escaped_slash_and_ampersand_are_hidden():
+    report = live_checks.Report(secrets=["a/b&c"])
+    for spelling in (r"a\/b&c", r"a/b\u0026c", "a/b&amp;c", "a/b&#38;c", "a%2Fb%26c"):
+        assert report.redact(f"x {spelling} y") == "x *** y", spelling
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"C:\Users\Jane Doe\x.py",
+        "C:/Users/Jane Doe/x.py",
+        r"c:\Users/Jane Doe\x.py",
+        r"C:\\Users\\Jane Doe\\x.py",
+        "/c/Users/Jane Doe/x.py",
+        "file:///C:/Users/Jane%20Doe/x.py",
+    ],
+)
+def test_windows_folders_are_hidden(monkeypatch, path):
+    monkeypatch.setattr(live_checks, "machine_paths", lambda: {r"C:\Users\Jane Doe": "~"})
+    shown = live_checks.Report().redact(f"in {path}")
+    assert "Jane" not in shown
+    assert "~" in shown and "x.py" in shown
+
+
+@pytest.mark.parametrize(
+    ("message", "shown"),
+    [
+        (
+            "Tag descriptions unavailable: AspenSqlError: SQL API error: no link to HOST9",
+            "Tag descriptions unavailable: AspenSqlError ...",
+        ),
+        (
+            (
+                "Tag definitions unavailable, types of tags are decided from their values: "
+                "SQL API error: no link\nto HOST9"
+            ),
+            "Tag definitions unavailable, types of tags are decided from their values: ...",
+        ),
+        ("x SQL API error: HOST9", "x SQL API error: ..."),
+        ("x Browse API error: HOST9", "x Browse API error: ..."),
+        (
+            (
+                "T1: returned as text: 9 of 10 values are numbers, but 'HOST9 is not a x' "
+                "is not a plain decimal of at most 15 significant digits"
+            ),
+            (
+                "T1: returned as text: 9 of 10 values are numbers, but one is not a plain decimal "
+                "of at most 15 significant digits"
+            ),
+        ),
+        (
+            "T1: returned as text: 9 of 10 values are numbers, but 'HOST9' is not a number",
+            "T1: returned as text: 9 of 10 values are numbers, but one is not a number",
+        ),
+    ],
+)
+def test_library_messages_show_no_text_of_the_server(message, shown):
+    formatter = live_checks.RedactingFormatter(None, live_checks.Report().redact)
+    record = logging.LogRecord("aspy21", logging.WARNING, "", 0, message, None, None)
+    assert formatter.format(record) == shown
+
+
+def test_rows_are_shown_without_errors_and_secrets():
+    redact = live_checks.Report(secrets=["s3cret-pw"]).redact
+    show = smoke_test.rows_or_outline
+    assert show('[{"name": "TAG_A", "ts": "t"}]', redact) == '[{"name": "TAG_A", "ts": "t"}]'
+    for length in range(380, 400):  # the secret is where the text is cut
+        assert "s3" not in show(f'[{{"name": "{"x" * length} s3cret-pw"}}]', redact)
+    with pytest.raises(smoke_test.AspenSqlError):
+        show('[{"AtPD_ErrorCode": 1, "AtPD_ErrorString": "no link to HOST9"}]', redact)
+    assert show('[{"name": "HOST9"', redact) == "not JSON, 17 characters"
+
+
+def test_hybrid_search_names_no_found_tag(server, monkeypatch, capfd):
+    """The library warns about found tags that have no data."""
+    warn = logging.getLogger("aspy21").warning
+    original = live_checks.AspenClient.search
+
+    @wraps(original)  # the script looks for max_tags in the signature
+    def search(self, *args, **kwargs):
+        if kwargs.get("max_tags") == 50:
+            warn("No data in SQL response for tag TAG_FOREIGN9")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(live_checks.AspenClient, "search", search)
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    check_release.main(["--section", "search", "--log-level", "WARNING"])
+    out = "".join(capfd.readouterr())
+    assert "[PASS] hybrid search reads the tag" in out
+    assert "FOREIGN9" not in out
+
+
+def test_a_client_that_cannot_be_made_gives_no_traceback(server, monkeypatch, capfd):
+    def broken(*args, **kwargs):
+        raise FileNotFoundError(f"{Path.home()}/ca.pem")
+
+    monkeypatch.setattr(httpx, "Client", broken)
+    monkeypatch.setattr(sys, "argv", ["measure_server_limits.py"])
+    assert check_release.main(["--section", "client"]) == 1
+    assert measure_server_limits.main() == 1
+    out = "".join(capfd.readouterr())
+    assert "[FAIL] the script ran to its end: FileNotFoundError" in out
+    assert "ERROR: the connection cannot be set up: FileNotFoundError" in out
+    assert "Traceback" not in out and "ca.pem" not in out
+
+
+@pytest.mark.parametrize("name", ["basic_usage.py", "search_and_read.py", "multi_tag_merge.py"])
+def test_examples_show_no_url_after_an_error(loopback, tmp_path, name):
+    LoopbackHandler.status = 404
+    (tmp_path / "examples").mkdir()  # the examples read .env from the folder above
+    script = shutil.copy(SCRIPTS.parent / "examples" / name, tmp_path / "examples")
+    environment = {**os.environ, "ASPEN_BASE_URL": f"http://127.0.0.1:{loopback}/PrivatePath"}
+    done = subprocess.run(
+        [sys.executable, script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    out = done.stdout + done.stderr
+    assert done.returncode == 1, out
+    assert "HTTPStatusError: HTTP 404" in out
+    for hidden in ("PrivatePath", "FAKEDS", "Traceback", "svc_user"):
+        assert hidden not in out
 
 
 def test_connection_secrets(monkeypatch):
@@ -477,12 +733,10 @@ def test_a_script_stops_at_the_first_refused_login(server, run, status, capsys):
     assert f"[FAIL] login: the server refused the login or the access (HTTP {status})" in out
 
 
-def test_release_check_starts_no_other_script_after_a_refused_login(
-    server, monkeypatch, tmp_path, capsys
-):
+def test_release_check_starts_no_other_script_after_a_refused_login(server, monkeypatch, capsys):
     server.reply = lambda: httpx.Response(401)
     monkeypatch.setattr(check_release, "run_existing", lambda r: pytest.fail("started"))
-    code = check_release.main(["--env-file", str(tmp_path / "none.env"), "--run-existing"])
+    code = check_release.main(["--run-existing"])
     assert code == live_checks.REFUSED
     assert len(server.requests) == 1
     out = capsys.readouterr().out
@@ -520,12 +774,12 @@ ON = ["true", "True", " TRUE ", "1", "yes", "on", "", " "]
 OFF = ["false", "False", " FALSE ", "0", "no", "Off"]
 
 
-def example_function(name: str):
+def example_function(name: str) -> Callable[[], bool]:
     """verify_ssl_setting() of an example, which cannot be imported without running it."""
     source = (SCRIPTS.parent / "examples" / name).read_text(encoding="utf-8")
     tree = ast.parse(source)
     tree.body = [n for n in tree.body if getattr(n, "name", "") == "verify_ssl_setting"]
-    scope = {"os": os, "sys": sys}
+    scope: dict[str, Any] = {"os": os, "sys": sys}
     exec(compile(tree, name, "exec"), scope)  # noqa: S102
     return scope["verify_ssl_setting"]
 
@@ -599,10 +853,10 @@ def test_last_dst_change_back(monkeypatch):
 
 
 @pytest.mark.parametrize("tz", ["America/Santiago", "Atlantic/Azores"])
-def test_checks_over_a_clock_change_at_midnight(server, monkeypatch, tz, tmp_path, capsys):
+def test_checks_over_a_clock_change_at_midnight(server, monkeypatch, tz, capsys):
     monkeypatch.setenv("ASPEN_SERVER_TIMEZONE", tz)
     check_aggregates.main(["--limit", "1"])
-    check_release.main(["--env-file", str(tmp_path / "none.env"), "--section", "timezones"])
+    check_release.main(["--section", "timezones"])
     out = capsys.readouterr().out
     assert "the script ran to its end" not in out
     assert "Repeated-hour probe" in out
@@ -627,8 +881,8 @@ def test_no_script_sends_requests_past_the_retries():
         assert not re.search(r"_client\.(get|post|request|send|stream)\(", source), path.name
 
 
-def test_an_http_error_is_an_answer_to_the_browse_probe(server, tmp_path, capsys):
+def test_an_http_error_is_an_answer_to_the_browse_probe(server, capsys):
     server.unknown_datasource = httpx.Response(500, text="<html>")
-    check_release.main(["--env-file", str(tmp_path / "none.env"), "--section", "errors"])
+    check_release.main(["--section", "errors"])
     out = capsys.readouterr().out
     assert "[INFO] raw Browse error response: HTTP 500: not JSON, 6 characters" in out

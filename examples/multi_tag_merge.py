@@ -152,8 +152,10 @@ def run_live(hours: float) -> None:
 
     try:
         df, records = live_read(base_url, tags, str(start), str(end))
-    except httpx.HTTPError as e:
-        check("live read", False, f"{type(e).__name__}: {e}")
+    except Exception as e:
+        # The text of the error can hold the whole request URL
+        status = f": HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else ""
+        check("live read", False, f"{type(e).__name__}{status}")
         return
 
     print(df.head(10))

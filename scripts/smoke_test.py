@@ -2,8 +2,8 @@
 
 Reads connection settings from .env in the project root, the same way as
 examples/basic_usage.py (see .env.example). The first tag in ASPEN_TEST_TAGS
-is used for the read checks; the last one for the aggregate checks (use a numeric tag,
-e.g. ASPEN_TEST_TAGS=VALVE_1.PV,TAG5.PV).
+is used for most checks; history and averages are read from the first tag that has any, so one
+of the tags should be numeric (e.g. ASPEN_TEST_TAGS=VALVE_1.PV,TAG5.PV).
 
 The retry checks put a transport in front of the server that fails the first requests
 (HTTP 503 or a connection error) before forwarding the rest, so the server only ever
@@ -63,7 +63,6 @@ class Smoke:
     def __init__(self, settings: Settings) -> None:
         self.s = settings
         self.tag = settings.tags[0]
-        self.agg_tag = settings.tags[-1]
         # Server local time, as IP.21 interprets query timestamps
         now = utils.server_now(settings.server_timezone).to_pydatetime()
         self.end = now - timedelta(hours=1)
@@ -105,6 +104,21 @@ def sql_error_detected(client: AspenClient, mode: str) -> str:
     raise AssertionError(f"Error response not recognized. Reply: {outline(text)}")
 
 
+def rows_or_outline(text: str, redact: Callable[[str], str]) -> str:
+    """The rows of the test tag as the server sent them; only the structure of other replies.
+
+    Raises:
+        AspenSqlError: If the reply reports an error
+    """
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return outline(text)
+    raise_for_sql_error(payload)
+    # Without secrets before it is cut, or a part of one could stay
+    return redact(text)[:400] if isinstance(payload, list) and payload else outline(text)
+
+
 def timezone_diagnostics(r: Report, ctx: Smoke, client: AspenClient) -> None:
     """Print raw server timestamps next to this machine's clock (read-only, never fails)."""
     now = datetime.now().astimezone()
@@ -126,8 +140,7 @@ def timezone_diagnostics(r: Report, ctx: Smoke, client: AspenClient) -> None:
     for label, sql in queries.items():
         try:
             text = raw_sql(client, sql).text
-            # Rows of the test tag as the server sent them; anything else can be any page
-            r.emit(f"  {label}: {text[:400] if text.startswith('[{') else outline(text)}")
+            r.emit(f"  {label}: {rows_or_outline(text, r.redact)}")
         except Exception as e:
             r.emit(f"  {label}: {describe_error(e)}")
     r.emit()
@@ -255,6 +268,36 @@ def expect_empty(result: list) -> str:
     return "no results"
 
 
+def first_with_data(tags: list[str], read: Callable[[str], list]) -> tuple[str, list] | None:
+    """The first test tag that returns data, with the data; an error of a read is not caught."""
+    for tag in tags:
+        if result := read(tag):
+            return tag, result
+    return None
+
+
+def check_history(r: Report, ctx: Smoke, c: AspenClient) -> None:
+    name = "history read (INT)"
+    with r.guard(name):
+        found = first_with_data(ctx.s.tags, lambda tag: c.read([tag], interval=600, **ctx.span))
+        r.check(name, found is not None, found[1][:3] if found else "no test tag has data")
+
+
+def check_averages(r: Report, ctx: Smoke, c: AspenClient) -> None:
+    name = "aggregate read (AVG)"
+    avg = {**ctx.span, "read_type": ReaderType.AVG}
+    with r.guard(name):
+        found = first_with_data(ctx.s.tags, lambda tag: c.read([tag], **avg))
+        if found is None:
+            r.skip(name, "no test tag returned AVG values; add a numeric tag to ASPEN_TEST_TAGS")
+            return
+        tag, result = found
+        r.check(name, True, result)
+        name = "aggregate read (AVG, 10 min interval)"
+        with r.guard(name):
+            r.check(name, True, expect_data(c.read([tag], interval=600, **avg)))
+
+
 def expect_data(result: list) -> list:
     if not result:
         raise AssertionError("No data returned")
@@ -273,8 +316,7 @@ def accepted(result: list) -> str:
 
 
 def run_checks(r: Report, ctx: Smoke, c: AspenClient) -> None:
-    tag, agg_tag, span = ctx.tag, ctx.agg_tag, ctx.span
-    avg = {**span, "read_type": ReaderType.AVG}
+    tag, span = ctx.tag, ctx.span
     checks: dict[str, Callable[[], object]] = {
         "escaped quote round-trip (escaping)": lambda: round_trip(c, tag, "O'Brien"),
         "backslash-quote round-trip (escaping)": lambda: round_trip(c, tag, "x\\'y\\"),
@@ -299,12 +341,7 @@ def run_checks(r: Report, ctx: Smoke, c: AspenClient) -> None:
         "quote in tag pattern (escaping)": lambda: accepted(
             c.search(tag="X'*", description="temp", limit=5)
         ),
-        "history read (INT)": lambda: expect_data(c.read([tag], interval=600, **span))[:3],
         "snapshot read": lambda: expect_data(c.read([tag])),
-        "aggregate read (AVG)": lambda: expect_data(c.read([agg_tag], **avg)),
-        "aggregate read (AVG, 10 min interval)": lambda: expect_data(
-            c.read([agg_tag], interval=600, **avg)
-        ),
         "2 x 503, then data (retries)": lambda: retry_recovers(ctx, 2, "503", "read"),
         "connection error, then data (retries)": lambda: retry_recovers(ctx, 1, "connect", "read"),
         "503 on browse search, then data (retries)": lambda: retry_recovers(
@@ -314,6 +351,8 @@ def run_checks(r: Report, ctx: Smoke, c: AspenClient) -> None:
         "retries=0 fails on first 503 (retries)": lambda: retry_gives_up(ctx, 1, 0),
         "closed local port, retried then ConnectError (retries)": lambda: retry_unreachable(ctx),
     }
+    check_history(r, ctx, c)
+    check_averages(r, ctx, c)
     for name, fn in checks.items():
         try:
             r.check(name, True, fn())
@@ -335,7 +374,6 @@ def main() -> int:
     r.emit(f"aspy21 {aspy21.__version__} from {short_path(aspy21.__file__)}")
     r.emit(f"Server host: {settings.host}")
     r.emit(f"Tag: {ctx.tag}")
-    r.emit(f"Aggregate tag (last in ASPEN_TEST_TAGS, use a numeric tag): {ctx.agg_tag}")
     zone = settings.server_timezone or "not set, naive"
     r.emit(f"Server timezone (ASPEN_SERVER_TIMEZONE): {zone}\n")
 

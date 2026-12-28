@@ -257,7 +257,11 @@ def spellings(secret: str) -> str:
     for char in secret:
         encoded = "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
         forms = {char, encoded, html.escape(char), json.dumps(char)[1:-1], repr(char)[1:-1]}
-        forms.add(ascii(char)[1:-1])
+        forms |= {ascii(char)[1:-1], f"&#{ord(char)};", f"&#x{ord(char):x};"}
+        if ord(char) < 0x10000:
+            forms.add(f"\\u{ord(char):04x}")  # JSON allows it for every character
+        if char == "/":
+            forms.add("\\/")
         if char in "'\"":
             forms |= {char * 2, f"\\{char}"}
         if char == " ":
@@ -275,6 +279,15 @@ def short_path(path: str | Path) -> str:
     parts = path.parts
     start = parts.index("site-packages") if "site-packages" in parts else -2
     return "/".join(("...", *parts[start:]))
+
+
+def folder_pattern(folder: str) -> str:
+    """A pattern for a folder with / or \\ between its parts, also mixed or escaped."""
+    parts = re.split(r"[\\/]+", folder)
+    names = [spellings(part) for part in parts]
+    if re.fullmatch(r"[A-Za-z]:", parts[0]):
+        names[0] = rf"(?:{names[0]}|[\\/]{parts[0][0]})"  # C:, or /c in Git Bash
+    return r"(?:[\\/]|%5C|%2F)+".join(names) + r"(?!\w)"
 
 
 def machine_paths() -> dict[str, str]:
@@ -345,7 +358,7 @@ class Report:
         joined = "|".join(pattern for _, pattern in patterns)
         self._secrets = re.compile(joined, re.IGNORECASE) if joined else None
         self._paths = [
-            (re.compile(spellings(folder), re.IGNORECASE), shown)
+            (re.compile(folder_pattern(folder), re.IGNORECASE), shown)
             for folder, shown in machine_paths().items()
         ]
         self._test_tags = {tag_key(tag) for tag in settings.tags} if settings else set()
@@ -468,8 +481,19 @@ class RedactingFormatter(logging.Formatter):
         self.redact = redact
 
     def format(self, record: logging.LogRecord) -> str:
+        text = self.redact(self.inner.format(record))
         # "e.g." introduces a row of the reply, which can name any tag
-        return re.sub(r"(?s), e\.g\. .*", "", plain(self.redact(self.inner.format(record))))
+        text = re.sub(r"(?s), e\.g\. .*", "", text)
+        # After these words comes the text of an error of the server
+        text = re.sub(
+            r"(?s)(Tag (?:descriptions|definitions) unavailable[^:]*:(?: \w*Error(?=:))?"
+            r"|(?:SQL|Browse) API error:).*",
+            r"\1 ...",
+            text,
+        )
+        # A value of a tag, which can be any text
+        text = re.sub(r"(?s)(values are numbers, but ).* is not a ", r"\1one is not a ", text)
+        return plain(text)
 
 
 # --- Settings ---------------------------------------------------------------------------
@@ -496,7 +520,8 @@ class Settings:
     server_timezone: str | None
     verify_ssl: bool
     timeout: float
-    url_login: tuple[str, str] = ("", "")  # from ASPEN_BASE_URL, even if not used
+    # User and password of the environment and of ASPEN_BASE_URL, also if not used
+    logins: tuple[tuple[str, str], ...] = ()
 
     @property
     def host(self) -> str:
@@ -508,14 +533,13 @@ class Settings:
 
     def passwords(self) -> list[str]:
         """Every password, alone and in the forms that are sent with a user."""
-        logins = [(self.username, self.password), self.url_login]
-        pairs = [f"{user}:{password}" for user, password in logins if password]
+        pairs = [f"{user}:{password}" for user, password in self.logins if password]
         encoded = [base64.b64encode(pair.encode()).decode() for pair in pairs]
-        return [*(password for _, password in logins if password), *pairs, *encoded]
+        return [*(password for _, password in self.logins if password), *pairs, *encoded]
 
     def names(self) -> list[str]:
         """The users, whole and in parts: DOMAIN\\user, user@domain."""
-        users = [user for user in (self.username, self.url_login[0]) if user]
+        users = [user for user, _ in self.logins if user]
         parts = [part for user in users for part in re.split(r"[\\/@]", user) if part]
         return [*users, *parts]
 
@@ -536,14 +560,18 @@ class Settings:
         return client
 
 
-def load_env(env_file: Path = ROOT / ".env") -> None:
-    """Add the settings of env_file to the environment, which takes precedence.
+def load_env(env_file: Path | None = None) -> None:
+    """Add the settings of a file to the environment.
 
-    A script started by check_release.py has all settings of that run already, so it reads
-    no file.
+    Without env_file, those of .env in the project, unless the environment has them. A
+    script started by check_release.py has all settings of that run, so it reads no file.
+    The settings of an env_file replace all ASPEN_* variables; the others count as empty.
     """
-    if not os.getenv(SETTINGS_COMPLETE):
-        load_dotenv(env_file)
+    if env_file is not None:
+        os.environ.update({name: "" for name in os.environ if name.startswith("ASPEN_")})
+        load_dotenv(env_file, override=True)
+    elif not os.getenv(SETTINGS_COMPLETE):
+        load_dotenv(ROOT / ".env")
 
 
 def child_environment() -> dict[str, str]:
@@ -567,12 +595,13 @@ def verify_ssl_setting(value: str | None) -> bool:
     raise ValueError("ASPEN_VERIFY_SSL must be true, 1, yes or on, or false, 0, no or off")
 
 
-def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
-    """Read the settings from the environment and env_file; a string is an error message."""
+def load_settings(env_file: Path | None = None) -> Settings | str:
+    """Read the settings as load_env() does; a string is an error message."""
+    if env_file is not None and not env_file.is_file():
+        return f"no settings file {env_file.name}"
     load_env(env_file)
     raw_url = os.getenv("ASPEN_BASE_URL", "")
-    username = os.getenv("ASPEN_USERNAME", "")
-    password = os.getenv("ASPEN_PASSWORD", "")
+    login = (os.getenv("ASPEN_USERNAME", ""), os.getenv("ASPEN_PASSWORD", ""))
     url_login = ("", "")
     try:
         parts = urlsplit(raw_url)
@@ -587,10 +616,8 @@ def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
             "special characters in a password must be percent-encoded"
         )
     if parts.username is not None:
-        # Credentials in the URL: use them unless given separately, and keep them out of output
         # Percent-encoded in the URL; the library decodes them the same way
         url_login = (unquote(parts.username), unquote(parts.password or ""))
-        username, password = username or url_login[0], password or url_login[1]
         netloc = parts.netloc.rsplit("@", 1)[1]
         raw_url = urlunsplit(parts._replace(netloc=netloc))
     tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
@@ -598,8 +625,10 @@ def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
     if not raw_url or not datasource or not tags:
         return (
             "set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS "
-            f"(and ASPEN_USERNAME, ASPEN_PASSWORD) in {env_file.name}"
+            f"(and ASPEN_USERNAME, ASPEN_PASSWORD) in {env_file.name if env_file else '.env'}"
         )
+    # Never a user of one login with the password of the other
+    username, password = next((pair for pair in (login, url_login) if all(pair)), ("", ""))
     server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
     try:
         check_timezone(server_timezone)
@@ -622,7 +651,7 @@ def load_settings(env_file: Path = ROOT / ".env") -> Settings | str:
         server_timezone=server_timezone,
         verify_ssl=verify_ssl,
         timeout=timeout,
-        url_login=url_login,
+        logins=(login, url_login),
     )
 
 

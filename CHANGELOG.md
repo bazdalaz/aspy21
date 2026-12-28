@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Live check scripts and examples: `ASPEN_VERIFY_SSL` turns the certificate check off only for
   `false`, `0`, `no` or `off`; `1`, `yes`, `on` and an empty value keep it on, other text is an
   error. The scripts exit with an error when a check failed or nothing was checked
+- `check_release.py --env-file`: the settings of the file replace all exported `ASPEN_*` variables,
+  and a missing file is an error
+- The examples show an error by its type and HTTP status, and exit with 1. `.env.example` sets the
+  log level to `WARNING`
 
 ## [0.6.0] - 2026-12-26
 

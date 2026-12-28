@@ -60,7 +60,7 @@ from urllib.parse import quote, urlencode
 
 import httpx
 import pandas as pd
-from live_checks import Masker, connection_secrets, load_env, load_settings
+from live_checks import Masker, connection_secrets, describe_error, load_env, load_settings
 
 import aspy21
 from aspy21 import AspenError, ReaderType, retry
@@ -1780,11 +1780,11 @@ def main() -> int:
     pattern_parts = [part for part in options.pattern.split("*") if len(part) > 2]
     masker = Masker([*connection_secrets(settings), *pattern_parts])
     masker.add(test_tags)
-    http = httpx.Client(
-        auth=settings.auth,
-        verify=settings.verify_ssl,
-        timeout=HTTP_TIMEOUT,
-    )
+    try:
+        http = httpx.Client(auth=settings.auth, verify=settings.verify_ssl, timeout=HTTP_TIMEOUT)
+    except Exception as e:  # such as a certificate file that is missing
+        say(f"ERROR: the connection cannot be set up: {describe_error(e, masker)}")
+        return 1
     say(
         f"aspy21 {aspy21.__version__}, {len(test_tags)} test tags, budget {options.budget:g} s, "
         f"stop after {options.stop_after:g} s"
