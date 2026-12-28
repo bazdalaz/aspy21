@@ -9,6 +9,9 @@ server local time:
   to this machine's local zone first.
 - **`server_timezone="Europe/Berlin"`**: returned timestamps are timezone-aware in that
   zone, and timezone-aware `start`/`end` values are converted to it.
+  A `zoneinfo.ZoneInfo` or `datetime.timezone` object works as well. A zone that pandas cannot
+  use in reads, such as one of `dateutil.tz.gettz()` with many versions, raises `ValueError`
+  when the client is created.
 - For a server that really returns UTC, use `server_timezone="UTC"`.
 
 ```python

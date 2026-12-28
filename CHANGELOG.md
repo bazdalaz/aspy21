@@ -7,7 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `configure_logging()` accepts a number such as `logging.INFO`
+
 ### Changed
+- `base_url` must be a string with `http://` or `https://` and a host, also when it is changed
+  later; anything else raises `ValueError`. So does a URL with an unencoded `/`, `?` or `#` in its
+  credentials: percent-encode them or use `auth`. Write an `@` in the path as `%40`
+- `auth` must be `None`, a tuple of two strings or an `httpx.Auth` object; anything else raises
+  `TypeError`. Use `tuple(...)` for a list, and a subclass of `httpx.Auth` for a function
+- `verify_ssl` must be `True` or `False`; anything else raises `TypeError`. For a certificate file
+  or an `ssl.SSLContext`, use `http_client=httpx.Client(verify=context)`
+- `timeout` in seconds: each attempt to connect takes at most 10 of them, so a server that does not
+  answer is reported after about 32 seconds instead of 92 with the default settings. Pass an
+  `httpx.Timeout` for another limit; it is used as given, as is `None`
+- Clients with an `http://` URL load no certificates until they connect to an `https://` server
+- `copy.copy()` and `copy.deepcopy()` of a client raise `TypeError`: create a new client
+- `server_timezone`: a zone that pandas cannot use in reads, such as one of `dateutil.tz.gettz()`
+  with many versions, raises `ValueError` when the client is created instead of failing in every
+  read. Use a zone name or `zoneinfo.ZoneInfo`
+- `search()`: a `tag` or `description` that is not a string raises `ValueError`. So do, without
+  `start`, an `interval` and another `read_type` or `output` than the default, which had no effect:
+  leave them out or give `start`. The type hints say the same
+- `search(read_type=ReaderType.SNAPSHOT)` says what to use instead: pass the tags of a search
+  without `start` to `read()`
+- `invalidate_cache()` checks the names in `tags` like `read()`: `None` or an empty string raises
+  `ValueError`
+- `configure_logging()`: an unknown level raises `ValueError` instead of being taken as `WARNING`.
+  An unknown level in `ASPEN_LOG_LEVEL` still means `WARNING`, now with a logged warning, and an
+  empty variable counts as not set
+- `check_row_limits.py` tries the last 6 and 24 hours when the last hour has too few values, unless
+  `--hours` is given, and says clearly when nothing was checked
 - Live check scripts and examples: `ASPEN_VERIFY_SSL` turns the certificate check off only for
   `false`, `0`, `no` or `off`; `1`, `yes`, `on` and an empty value keep it on, other text is an
   error. The scripts exit with an error when a check failed or nothing was checked
