@@ -871,9 +871,16 @@ class AspenClient:
             repeated = repeated_hour(end_ts, tz) if end is None else None
             hint = f"; clocks went back, start before {repeated[0]}" if repeated else ""
             raise ValueError(f"end ({end_ts}) is before start ({start_ts}){hint}")
-        if read_type in _AGGREGATE_TYPES and interval is None:
-            # Raises before any request if the period sent would be under 1 second
-            wall_clock_period(start_ts.isoformat(), end_ts.isoformat())
+        if read_type in _AGGREGATE_TYPES:
+            if interval is None:
+                # Raises before any request if the period sent would be under 1 second
+                wall_clock_period(start_ts.isoformat(), end_ts.isoformat())
+            elif interval > (seconds := (end_ts - start_ts).total_seconds()):
+                raise ValueError(
+                    f"interval ({interval} s) is longer than the range from {start_ts} to "
+                    f"{end_ts} ({seconds:.0f} s), so IP.21 returns no value; leave out "
+                    "interval for one value over the whole range"
+                )
 
         return read_type, start_ts.isoformat(), end_ts.isoformat(), interval, limit
 
@@ -954,7 +961,10 @@ class AspenClient:
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
                 for AVG, MIN, MAX and RNG, the length of each aggregate period (without it,
                 one value covers start to end). IP.21 stamps each aggregate at the end of
-                its period. Whole seconds, above 0; a float must be a whole number (600.0).
+                its period. An aggregate period cannot be longer than the range, and values
+                after the last whole period in the range are left out (1500 over an hour gives
+                2 values, for the first 50 minutes). An INT read without interval returns one
+                value per minute. Whole seconds, above 0; a float must be a whole number (600.0).
                 Leave it unset for RAW and SNAPSHOT reads.
             read_type: Type of data retrieval (default: INT)
 
@@ -1047,10 +1057,10 @@ class AspenClient:
                 are accepted); if start or end is not a time, not in the years 1949 to 2035,
                 or timezone-aware and in the repeated autumn hour (see start); if end is given
                 without start, or start or end with read_type=SNAPSHOT; if end is before
-                start, or an aggregate read without interval covers less than 1 second; if
-                interval is not a positive whole number or limit is not a whole number of at
-                least 1; with output=DATAFRAME, if a status or description column would have
-                the name of another requested tag
+                start, or an aggregate read covers less than 1 second or less than its
+                interval; if interval is not a positive whole number or limit is not a whole
+                number of at least 1; with output=DATAFRAME, if a status or description
+                column would have the name of another requested tag
             AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
                 AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries

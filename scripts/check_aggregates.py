@@ -261,8 +261,12 @@ def probe_repeated_hour(client, tag: str, tz: str) -> None:
     r.emit(f"  [INFO] Repeated-hour probe ({tag}): range {start_wall} to {end_wall}")
     for label, end_aware in (("first", first), ("second", second)):
         period = int((end_aware - day).total_seconds())
-        df = avg(client, [tag], start_wall.isoformat(), end_wall.isoformat(), interval=period)
-        rows = [f"{t} = {v}" for t, v in df[tag].items()] if tag in df.columns else []
+        # Not with read(), which rejects a period longer than the range on the clock
+        xml = old_request(
+            [tag], start_wall.isoformat(), end_wall.isoformat(), client.datasource, period * 10
+        )
+        frame = frames_by_tag(post(client, xml), [tag]).get(tag)
+        rows = [] if frame is None else [f"{t} = {v}" for t, v in frame[tag].items()]
         r.emit(f"  [INFO]   AVG with the {label} occurrence's period ({period} s): {rows}")
 
     raw = client.read(

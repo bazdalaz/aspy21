@@ -111,11 +111,6 @@ class TestReadTimeRange:
             client.read(["TAG1"], start=START, end=end, read_type=read_type)
         _assert_no_request(routes)
 
-    def test_aggregate_with_interval_and_equal_times_allowed(self, routes):
-        with _client() as client:
-            client.read(["TAG1"], start=START, end=START, interval=60, read_type=ReaderType.AVG)
-        assert routes[0].called
-
     def test_aggregate_without_interval_one_second_allowed(self, routes):
         with _client() as client:
             client.read(["TAG1"], start=START, end="2025-01-01 00:00:01", read_type=ReaderType.MAX)
