@@ -7,7 +7,7 @@ import json
 import pickle
 import pickletools
 import sys
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 import pytest
@@ -157,7 +157,7 @@ class TestCopiesAreIndependent:
         copied: Any = copy.deepcopy(original)
         assert type(copied) is TagDescriptions
         assert copied["self"] is copied
-        copied["notes"].append("two")
+        cast(Any, copied["notes"]).append("two")
         assert original["notes"] == ["one"]
 
 

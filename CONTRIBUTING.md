@@ -160,7 +160,7 @@ pytest -vv
 ### Writing Tests
 
 - Write tests for all new features
-- Aim for >90% code coverage
+- Keep the code coverage at 97% or more: `just test` and CI fail below it
 - Use descriptive test names: `test_<method>_<scenario>_<expected_result>`
 - Use fixtures for common setup
 - Mock external dependencies (HTTP calls, etc.)
@@ -195,7 +195,7 @@ ruff format .
 # Lint and auto-fix
 ruff check --fix .
 
-# Type checking
+# Type checking (src and tests, as in the pre-commit hook and in CI)
 pyright
 
 # Run all checks and tests
@@ -204,6 +204,7 @@ just ci  # If using just; `just --list` shows the other commands
 
 GitHub Actions runs the linter, the format check, pyright and the tests on Python 3.11 to 3.15
 with the versions in `uv.lock`, and on 3.11 with the oldest versions `pyproject.toml` allows.
+Two more jobs run the tests on Windows and with pyarrow installed.
 Coverage is reported to Codecov.
 
 ### Quality Standards
@@ -221,7 +222,8 @@ All contributions must:
 
 The [website](https://bazdalaz.github.io/aspy21/) is built with [Zensical](https://zensical.org/)
 from the Markdown files in `website/`, the docstrings (API reference) and `CHANGELOG.md`. The
-settings are in `mkdocs.yml`. It needs Python 3.12 or newer.
+settings are in `mkdocs.yml`. It needs Python 3.12 or newer, so it is built in an environment of
+its own, `.venv-docs`.
 
 ```bash
 just docs        # build into site/, stop on broken links, check the result
@@ -231,8 +233,8 @@ just docs-serve  # preview on http://localhost:8000/aspy21/, updated as you edit
 Without `just`:
 
 ```bash
-uv run --only-group docs zensical build --clean --strict
-uv run --only-group docs python scripts/check_site.py
+UV_PROJECT_ENVIRONMENT=.venv-docs uv run --only-group docs zensical build --clean --strict
+UV_PROJECT_ENVIRONMENT=.venv-docs uv run --only-group docs python scripts/check_site.py
 ```
 
 - Pages belong in `website/`; list a new one under `nav` in `mkdocs.yml`
@@ -342,6 +344,14 @@ The build tools (setuptools, setuptools-scm, wheel and what they depend on) are 
 hashes in `requirements-build.txt`, used by the release workflow and by `just build`. Source
 builds by users keep the open ranges in `pyproject.toml`. Dependabot is expected to propose
 updates to the file; to update it by hand, run `just lock-build` and commit the result.
+
+The workflows pin the version of uv, and Dependabot does not update it. To raise it, change all
+places in one commit:
+
+- `version` in every `setup-uv` step of `tests.yml`, `docs.yml` and `release.yml`
+- `checksum` in the `build` jobs of `tests.yml` and `release.yml`: the SHA-256 of
+  `uv-x86_64-unknown-linux-gnu.tar.gz`, shown on the
+  [release page of uv](https://github.com/astral-sh/uv/releases)
 
 ## Getting Help
 

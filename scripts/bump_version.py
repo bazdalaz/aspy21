@@ -12,6 +12,8 @@ import sys
 from collections.abc import Callable
 
 PARTS = ("major", "minor", "patch", "beta", "rc", "release")
+OPTIONS = ("--push", "--yes")
+USAGE = "Usage: bump_version.py <major|minor|patch|beta|rc|release> [--push] [--yes]"
 
 
 def next_version(last_tag: str, part: str) -> str:
@@ -104,10 +106,14 @@ def check_push_allowed(
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: bump_version.py <major|minor|patch|beta|rc|release> [--push] [--yes]")
+        print(USAGE)
         sys.exit(1)
 
     part = sys.argv[1]
+    unknown = [arg for arg in sys.argv[2:] if arg not in OPTIONS]
+    if unknown:
+        print(f"Error: unknown option: {' '.join(unknown)}\n{USAGE}", file=sys.stderr)
+        sys.exit(1)
     push = "--push" in sys.argv[2:]
     auto_yes = "--yes" in sys.argv[2:]
 

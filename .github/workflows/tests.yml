@@ -2,7 +2,7 @@ name: Tests & Lint
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main ]
   pull_request:
   workflow_call:  # the release workflow runs the full matrix before publishing
 
@@ -31,6 +31,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2 (no floating major tags since v8)
+        with:
+          version: "0.14.0"  # the same in all workflows, see CONTRIBUTING.md
 
       - name: Install locked dependencies
         if: matrix.resolution == 'locked'
@@ -55,7 +57,7 @@ jobs:
         run: pyright
 
       - name: Run tests
-        run: pytest --cov=aspy21 --cov-report=xml --cov-report=term
+        run: pytest --cov=aspy21 --cov-report=xml --cov-report=term --cov-fail-under=97
 
       # Each benchmark once, without measuring: only that they still work
       - name: Run the benchmarks as tests
@@ -69,6 +71,39 @@ jobs:
           files: ./coverage.xml
           fail_ci_if_error: false
 
+  # With pyarrow installed, pandas 3 stores text in it
+  pyarrow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.14.0"  # the same in all workflows, see CONTRIBUTING.md
+
+      - name: Run tests with pyarrow
+        run: uv run --python 3.13 --locked --all-extras --group pyarrow pytest
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.14.0"  # the same in all workflows, see CONTRIBUTING.md
+
+      - name: Run tests
+        run: uv run --python 3.13 --locked --all-extras pytest
+
   # The release build, so that stale or broken pins show before a tag is pushed
   build:
     runs-on: ubuntu-latest
@@ -81,7 +116,8 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
-          version: "0.14.0"  # must match the version in release.yml
+          version: "0.14.0"  # the same in all workflows, see CONTRIBUTING.md
+          checksum: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"  # x86_64 Linux
 
       - name: Build with the pinned build tools
         run: uv build --python 3.13 --build-constraints requirements-build.txt --require-hashes
