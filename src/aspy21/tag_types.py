@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Hashable, Iterable
 from enum import Enum
+from itertools import islice
 
 from .errors import AspenSqlError
 from .utils import tag_key
@@ -121,8 +122,10 @@ class TagTypeStore:
             for key, tag_type in types.items():
                 self._entries.pop((identity, key), None)  # moves a known tag to the end
                 self._entries[(identity, key)] = tag_type
-            while len(self._entries) > self.max_size:
-                del self._entries[next(iter(self._entries))]
+            # In one walk: next(iter()) for each would step over all that were deleted before
+            excess = max(len(self._entries) - self.max_size, 0)
+            for oldest in list(islice(self._entries, excess)):
+                del self._entries[oldest]
 
     def reject(self, identity: Identity, generation: int | None = None) -> bool:
         """Remember that a look-up was rejected; return False if that was known already.
