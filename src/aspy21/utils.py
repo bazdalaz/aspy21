@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from itertools import islice
-from typing import TypeVar
+from typing import Any, Literal, TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -317,6 +317,47 @@ def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
     return current_time(server_tz).replace(tzinfo=None)
 
 
+# pandas 2 localizes to a ZoneInfo one time after another
+_SLOW_ZONEINFO = int(pd.__version__.split(".")[0]) < 3
+
+# Number of times from which it is worth looking for quarter hours with many of them
+_MANY_TIMES = 1000
+
+
+def _localize_by_quarter(index: pd.DatetimeIndex, zone: ZoneInfo) -> pd.DatetimeIndex | None:
+    """Return naive server times in their zone, asking it only once for each quarter hour.
+
+    None if there are few times for each quarter hour, or if clocks change in one of them.
+    """
+    if len(index) < _MANY_TIMES or index.hasnans:
+        return None
+    codes, quarters = cast(Any, index).floor("15min").factorize()
+    count = len(quarters)
+    if count * 8 > len(index):
+        return None
+    edges = pd.DatetimeIndex(quarters.append(quarters + pd.Timedelta(seconds=899)))
+    try:
+        aware = edges.tz_localize(zone, ambiguous="raise", nonexistent="raise")
+    except Exception:  # noqa: BLE001 - a repeated or skipped time; pandas 2 raises pytz errors
+        return None
+    offsets = edges - aware.tz_convert(None)
+    if not offsets[:count].equals(offsets[count:]):
+        return None
+    utc = (index - offsets[:count].take(codes)).tz_localize("UTC")
+    return utc.tz_convert(zone).rename(index.name)
+
+
+def _localize(
+    index: pd.DatetimeIndex, server_tz: str | tzinfo, ambiguous: np.ndarray | Literal["raise"]
+) -> pd.DatetimeIndex:
+    """Return naive server times in their zone; skipped times become the end of the gap."""
+    if _SLOW_ZONEINFO and isinstance(server_tz, ZoneInfo):
+        result = _localize_by_quarter(index, server_tz)
+        if result is not None:
+            return result
+    return index.tz_localize(server_tz, ambiguous=ambiguous, nonexistent="shift_forward")
+
+
 def _first_pass(
     index: pd.DatetimeIndex,
     server_tz: str | tzinfo,
@@ -344,10 +385,8 @@ def _first_pass(
         be two values at one time
     """
     size = len(index)
-    first = index.tz_localize(server_tz, ambiguous=np.ones(size, bool), nonexistent="shift_forward")
-    second = index.tz_localize(
-        server_tz, ambiguous=np.zeros(size, bool), nonexistent="shift_forward"
-    )
+    first = _localize(index, server_tz, np.ones(size, bool))
+    second = _localize(index, server_tz, np.zeros(size, bool))
     after_end = np.zeros(size, bool) if until is None else np.asarray(second > until)
     length = second.asi8 - first.asi8  # of the repeated hour, 0 for a time that occurs once
     repeated = np.flatnonzero(length)
@@ -397,21 +436,51 @@ def localize_server_index(
     Returns:
         The DataFrame with its index adjusted
     """
-    index = df.index
-    if not isinstance(index, pd.DatetimeIndex):
-        return df
+    return localize_server_indexes([df], server_tz, repeats=repeats, guessed=guessed, until=until)[
+        0
+    ]
+
+
+def localize_server_indexes(
+    frames: list[pd.DataFrame],
+    server_tz: str | tzinfo | None,
+    *,
+    repeats: bool = True,
+    guessed: list[str] | None = None,
+    until: pd.Timestamp | None = None,
+) -> list[pd.DataFrame]:
+    """Do localize_server_index() for the frame of each tag, once for tags that share an index."""
+    index: pd.Index | None = None
+    local, guess = cast(pd.DatetimeIndex, None), False
+    result = []
+    for frame in frames:
+        if isinstance(frame.index, pd.DatetimeIndex):
+            if frame.index is not index:
+                index = frame.index
+                local, guess = _server_time_index(index, server_tz, repeats, until)
+            frame = frame.set_axis(local, axis=0)
+            if guess and guessed is not None:
+                guessed.append(str(frame.columns[0]))
+        result.append(frame)
+    return result
+
+
+def _server_time_index(
+    index: pd.DatetimeIndex,
+    server_tz: str | tzinfo | None,
+    repeats: bool,
+    until: pd.Timestamp | None,
+) -> tuple[pd.DatetimeIndex, bool]:
+    """Return the times of a tag in server local time, and whether any offset is a guess."""
+    guess = False
     if index.tz is not None:
         index = index.tz_localize(None)
     if server_tz is not None:
         try:
-            index = index.tz_localize(server_tz, ambiguous="raise", nonexistent="shift_forward")
+            index = _localize(index, server_tz, "raise")
         except Exception:  # noqa: BLE001 - pandas 2 raises pytz errors, not ValueError
             # Times that occur twice; the zone was validated by check_timezone, so any other
             # error is raised again by the calls below
             in_first, guess = _first_pass(index, server_tz, repeats=repeats, until=until)
-            index = index.tz_localize(server_tz, ambiguous=in_first, nonexistent="shift_forward")
-            if guess and guessed is not None:
-                guessed.append(str(df.columns[0]))
-    df = df.copy()
-    df.index = index
-    return df
+            index = _localize(index, server_tz, in_first)
+    return index, guess
