@@ -1630,7 +1630,7 @@ def test_search_rejects_invalid_max_tags(max_tags):
 
 def test_search_max_tags_requires_start():
     with _search_client() as c, pytest.raises(ValueError, match="max_tags applies to hybrid"):
-        c.search("FIC*", max_tags=10)
+        c.search("FIC*", max_tags=10)  # type: ignore[call-overload]
 
 
 def test_search_hybrid_exact_name_with_max_tags_1_reads_only_that_tag(mock_api):

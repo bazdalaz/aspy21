@@ -14,12 +14,12 @@ import httpx
 import pandas as pd
 
 from .arguments import (
+    _check_pattern,
     _coerce_interval,
     _coerce_limit,
     _coerce_max_tags,
     _reject_column_clash,
     _reject_long_names,
-    _reject_str_tags,
     _tag_list,
     _unique_tags,
 )
@@ -697,9 +697,11 @@ class AspenClient:
             Number of entries invalidated
 
         Raises:
-            ValueError: If tags is a string
+            ValueError: If tags is a string or not iterable, or an item is not a non-empty
+                string, as in read()
         """
-        _reject_str_tags(tags)
+        if tags is not None:
+            tags = _tag_list(tags)
         if tags is None and start is None and end is None:
             return self.clear_cache()
         if not self._cache:
@@ -1223,10 +1225,13 @@ class AspenClient:
     def _check_search_args(
         self,
         *,
+        tag: str,
+        description: str | None,
         start: str | None,
         end: str | None,
         interval: float | None,
         read_type: ReaderType,
+        output: OutputFormat,
         limit: float,
         max_tags: float | None,
     ) -> tuple[int, int | None]:
@@ -1245,8 +1250,16 @@ class AspenClient:
                 "AspenClient(base_url=..., datasource='your_datasource')"
             )
 
+        _check_pattern("tag", tag)
+        if description is not None:
+            _check_pattern("description", description)
         limit = _coerce_limit(limit)
         max_tags = _coerce_max_tags(max_tags)
+        if read_type == ReaderType.SNAPSHOT:
+            raise ValueError(
+                "search() does not read SNAPSHOT values; for current values pass the tags "
+                "of a search without start and read_type to read()"
+            )
         if start is None:
             if end is not None:
                 raise ValueError("end requires start; give start to read data for the tags")
@@ -1254,6 +1267,15 @@ class AspenClient:
                 raise ValueError(
                     "max_tags applies to hybrid mode (with start); use limit to cap a search"
                 )
+            for name, given in (
+                ("interval", interval is not None),
+                ("read_type", read_type != ReaderType.INT),
+                ("output", output != OutputFormat.JSON),
+            ):
+                if given:
+                    raise ValueError(
+                        f"{name} applies to hybrid mode; give start to read data for the tags"
+                    )
         else:
             # Hybrid mode: check the read arguments before searching. Only for checking:
             # the read resolves them again (an omitted end becomes the time of the read,
@@ -1368,13 +1390,13 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
-        max_tags: float | None = None,
+        max_tags: None = None,
         start: None = None,
-        end: str | None = None,
-        interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
+        end: None = None,
+        interval: None = None,
+        read_type: Literal[ReaderType.INT] = ReaderType.INT,
         include: Literal[IncludeFields.NONE, IncludeFields.STATUS] = IncludeFields.NONE,
-        output: OutputFormat = OutputFormat.JSON,
+        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
     ) -> list[str]: ...
 
     @overload
@@ -1385,13 +1407,13 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
-        max_tags: float | None = None,
+        max_tags: None = None,
         start: None = None,
-        end: str | None = None,
-        interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
+        end: None = None,
+        interval: None = None,
+        read_type: Literal[ReaderType.INT] = ReaderType.INT,
         include: Literal[IncludeFields.DESCRIPTION, IncludeFields.ALL],
-        output: OutputFormat = OutputFormat.JSON,
+        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
@@ -1402,8 +1424,25 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: None = None,
+        start: None = None,
+        end: None = None,
+        interval: None = None,
+        read_type: Literal[ReaderType.INT] = ReaderType.INT,
+        include: IncludeFields = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+    ) -> list[dict] | list[str]: ...
+
+    @overload
+    def search(
+        self,
+        tag: str = "*",
+        *,
+        description: str | None = None,
+        case_sensitive: bool = False,
+        limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | None = None,
+        start: str | None,
         end: str | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
@@ -1488,9 +1527,10 @@ class AspenClient:
             start: Start timestamp for data retrieval. When provided, triggers hybrid mode.
             end: End timestamp for data retrieval. If omitted, defaults to current time.
                 Requires start.
-            interval: Interval in seconds for INT and aggregate reads (see read()). Whole
-                seconds; a float must be a whole number.
-            read_type: Type of data retrieval in hybrid mode (default: INT); see read().
+            interval: Hybrid mode only: interval in seconds for INT and aggregate reads (see
+                read()). Whole seconds; a float must be a whole number.
+            read_type: Hybrid mode only: type of data retrieval (default: INT); see read().
+                Not SNAPSHOT: pass the tags of a search without start to read() instead.
             include: Field inclusion options (default: NONE).
                     In search-only mode, DESCRIPTION or ALL returns descriptions with
                     the tag names (a tag name search fetches them with one extra SQL
@@ -1498,7 +1538,7 @@ class AspenClient:
                     rights, the tags are returned with empty descriptions, a warning is
                     logged and the result is not cached). In hybrid mode, the fields
                     added to the data (see read()).
-            output: Output format in hybrid mode (default: JSON).
+            output: Hybrid mode only: output format (default: JSON).
 
                    - JSON: Return as list of dictionaries
                    - DATAFRAME: Return as pandas DataFrame
@@ -1518,10 +1558,12 @@ class AspenClient:
             - An empty list or DataFrame when no tags match
 
         Raises:
-            ValueError: If datasource is not configured; if read_type, include or output is
-                not a value of its enum (plain strings such as "DESCRIPTION" are accepted);
-                if limit is not a whole number of at least 1; if end is given without start; in
-                hybrid mode, for the invalid read arguments listed in read(). Raised before
+            ValueError: If datasource is not configured; if tag or description is not a
+                string; if read_type, include or output is not a value of its enum (plain
+                strings such as "DESCRIPTION" are accepted); if limit is not a whole number
+                of at least 1; if end, max_tags, interval, or another read_type or output than
+                the default is given without start; if read_type is SNAPSHOT; in hybrid mode, for
+                the invalid read arguments listed in read(). Raised before
                 any request, except when a status or description column of a DataFrame
                 would have the name of another tag found, or a tag found by name (without
                 description) has a name longer than 256 characters: that is only known after
@@ -1564,10 +1606,13 @@ class AspenClient:
         output = OutputFormat(output)
 
         limit, max_tags = self._check_search_args(
+            tag=tag,
+            description=description,
             start=start,
             end=end,
             interval=interval,
             read_type=read_type,
+            output=output,
             limit=limit,
             max_tags=max_tags,
         )

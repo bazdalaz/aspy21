@@ -4,6 +4,8 @@ Checked by pyright (see [tool.pyright] include), not run by pytest: a wrong over
 fails `pyright` with an assert_type error.
 """
 
+# pyright: reportUnnecessaryTypeIgnoreComment=true
+
 from __future__ import annotations
 
 from datetime import timedelta
@@ -71,6 +73,15 @@ def check_search(client: AspenClient, include: IncludeFields, start: str | None)
         pd.DataFrame,
     )
 
-    # Mode or fields only known at runtime
-    assert_type(client.search("T*", include=include), "pd.DataFrame | list[dict] | list[str]")
+    # Fields or mode only known at runtime
+    assert_type(client.search("T*", include=include), "list[dict] | list[str]")
     assert_type(client.search("T*", start=start), "pd.DataFrame | list[dict] | list[str]")
+
+
+def check_search_arguments_that_need_start(client: AspenClient) -> None:
+    """Without start these raise ValueError; an ignore that is not needed is an error."""
+    client.search("T*", output=OutputFormat.DATAFRAME)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.search("T*", read_type=ReaderType.RAW)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.search("T*", interval=60)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.search("T*", max_tags=5)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.search("T*", end="2025-01-01")  # pyright: ignore[reportCallIssue, reportArgumentType]

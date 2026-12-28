@@ -119,6 +119,21 @@ class TestStringTags:
         ):
             aspen.invalidate_cache(tags="TAG1")  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize("tags", [[None], ["TAG1", None], [""], [5], 5])
+    @pytest.mark.parametrize("cache", [True, False])
+    def test_invalidate_cache_checks_tags_like_read(self, tags, cache):
+        with AspenClient(BASE_URL, datasource="IP21", cache=cache) as aspen:
+            with pytest.raises(ValueError, match="tags must be") as invalidated:
+                aspen.invalidate_cache(tags=tags)
+            with pytest.raises(ValueError, match="tags must be") as read:
+                aspen.read(tags)
+        assert str(invalidated.value) == str(read.value)
+
+    @pytest.mark.parametrize("tags", [[], (), {"TAG1"}, pd.Index(["TAG1"]), iter(["TAG1"])])
+    def test_invalidate_cache_accepts_other_collections(self, tags):
+        with AspenClient(BASE_URL, datasource="IP21", cache=True) as aspen:
+            assert aspen.invalidate_cache(tags=tags) == 0
+
     def test_invalidate_cache_rejects_string_without_cache(self, client):
         with pytest.raises(ValueError, match="list of tag names, not a string"):
             client.invalidate_cache(tags="TAG1")  # type: ignore[arg-type]
