@@ -1073,8 +1073,10 @@ class AspenClient:
             - description: Tag description (when include=DESCRIPTION or ALL)
             - status: Status code (when include=STATUS or ALL)
 
-            An empty DataFrame or list when no tag returned data. The DataFrame has no
-            columns and an empty time index, with the zone of server_timezone if it is set.
+            One warning names tags that are not in the result, as they returned no data: up to
+            three of them, and how many more there are. It is logged again when the result comes
+            from the cache. An empty DataFrame or list when no tag returned data. The DataFrame
+            has no columns and an empty time index, with the zone of server_timezone if it is set.
 
         Raises:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
@@ -1326,6 +1328,19 @@ class AspenClient:
             with_description=with_description,
             server_timezone=self.server_timezone,
         )
+
+        # One warning for all tags without data, whatever the reader. JSON has no record for a tag
+        # that has only missing values
+        returned = (
+            {record["tag"] for record in result}
+            if isinstance(result, list)
+            else set(result.columns)
+        )
+        without_data = [tag for tag in tags if tag not in returned]
+        if without_data:
+            note = f"No data for {name_some(without_data)}"
+            logger.warning(note)
+            notes.append(note)
 
         # Cache the result if enabled
         # Only cache historical data with long TTL to avoid caching current values.

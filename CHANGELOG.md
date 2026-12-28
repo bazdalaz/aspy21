@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends no request. A new tag can take an hour (`ttl_search`) to appear in it
 - One warning for all tags of a read that reach the row limit instead of one for each. It names up
   to three of them and says how many there are
+- One warning for all tags of a read that returned no data, such as `No data for A, B, C and 12 more`,
+  also for current values, where a missing tag was not reported, and when the result comes from the
+  cache. Before, a read without any data logged three warnings that named no tag. In JSON output this
+  includes tags with only missing values. A search that finds nothing logs no warning
 - `AspenCache` used directly: lists in a different order are different parameters, and a DataFrame,
   Series, Index or array as a parameter raises `TypeError`
 - Storing many new tag definitions is faster when the process already remembers 100,000 tags

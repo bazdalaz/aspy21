@@ -208,7 +208,7 @@ class BaseReader(ABC):
         tags: list[str],
         max_rows: int,
         query: Callable[[list[str], int], object],
-        parse: Callable[[object, list[str], bool], ParsedRead],
+        parse: Callable[[object, list[str]], ParsedRead],
         notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read all tags in one query, re-reading the tags a shared row limit cut short.
@@ -237,7 +237,7 @@ class BaseReader(ABC):
             tags: Tag names
             max_rows: Maximum rows per tag (0 = no limit)
             query: Sends one query for (tags, row_limit) and returns its records
-            parse: Parses (records, tags, warn_missing) into (frames, descriptions,
+            parse: Parses (records, tags) into (frames, descriptions,
                 records per tag)
             notes: Gets that warning as well (see read())
 
@@ -263,8 +263,8 @@ class BaseReader(ABC):
                     raise
                 raise AspenSqlError(f"{e} - {_unreadable_history_hint(asked, tags)}") from e
 
-        def take(records: object, round_tags: list[str], warn_missing: bool) -> None:
-            frames, descriptions, round_counts = parse(records, round_tags, warn_missing)
+        def take(records: object, round_tags: list[str]) -> None:
+            frames, descriptions, round_counts = parse(records, round_tags)
             for tag in round_tags:
                 by_tag.pop(tag, None)
             for frame in frames:
@@ -286,10 +286,7 @@ class BaseReader(ABC):
             names = _record_names(records)
             returned = max(_row_count(records), len(names))
             if len(remaining) == 1 or max_rows == 0 or returned < row_limit:
-                take(records, remaining, True)
-                if not returned and len(remaining) < len(tags):
-                    for tag in remaining:  # an empty result is reported without the names
-                        logger.warning(f"No data in SQL response for tag {shorten(tag)}")
+                take(records, remaining)
                 remaining = []
                 continue
 
@@ -299,13 +296,13 @@ class BaseReader(ABC):
                     f"Re-read: query returned its row limit ({row_limit}) but not grouped "
                     "by tag in query order; reading the tags short of the limit one per query"
                 )
-                take(records, remaining, False)
+                take(records, remaining)
                 for tag in [tag for tag in remaining if counts[tag] < max_rows]:
-                    take(ask([tag], max_rows), [tag], True)
+                    take(ask([tag], max_rows), [tag])
                 remaining = []
                 continue
 
-            take(records, remaining, False)
+            take(records, remaining)
             # Tags before the last one in the result are complete, with their full record
             # counts; the last one's count was cut by m
             last = order[-1]
@@ -327,7 +324,7 @@ class BaseReader(ABC):
                     f"Re-read: {len(single)} tag(s) one per query ({in_vain} rows returned in vain)"
                 )
                 for tag in single:
-                    take(ask([tag], max_rows), [tag], True)
+                    take(ask([tag], max_rows), [tag])
                 # If they were short, the dense tags may be over
                 short = all(counts[tag] < max_rows for tag in single)
                 expected = 2 * sum(counts[tag] for tag in single) if short else 0

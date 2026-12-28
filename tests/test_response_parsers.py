@@ -51,7 +51,7 @@ class TestSqlSnapshotResponseParser:
             )
 
     def test_empty_response_list(self, caplog):
-        """No records are no data, which is logged."""
+        """No records are no data. The client logs it, with the names of the tags."""
         df, descriptions = SqlSnapshotResponseParser().parse(
             response=[],
             tag_names=["TAG1"],
@@ -60,7 +60,7 @@ class TestSqlSnapshotResponseParser:
         )
         assert df.empty
         assert descriptions == {}
-        assert warnings(caplog) == ["No data in snapshot SQL response"]
+        assert warnings(caplog) == []
 
     def test_only_records_of_requested_tags_are_used(self):
         """Records of another tag are left out; columns as requested."""
@@ -105,7 +105,7 @@ class TestSqlHistoryResponseParser:
             )
 
     def test_empty_response_list(self, caplog):
-        """No records are no data, which is logged."""
+        """No records are no data. The client logs it, with the names of the tags."""
         frames, descriptions = SqlHistoryResponseParser().parse(
             response=[],
             tag_names=["TAG1"],
@@ -114,10 +114,10 @@ class TestSqlHistoryResponseParser:
         )
         assert frames == []
         assert descriptions == {}
-        assert warnings(caplog) == ["No data in SQL response"]
+        assert warnings(caplog) == []
 
-    def test_tag_with_no_records_in_response(self, caplog):
-        """A requested tag without records gets no frame, and a warning."""
+    def test_tag_with_no_records_in_response(self):
+        """A requested tag without records gets no frame."""
         frames, _ = SqlHistoryResponseParser().parse(
             response=[
                 {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "value": 10.0},
@@ -132,7 +132,6 @@ class TestSqlHistoryResponseParser:
             [("2025-01-01 00:00:00+00:00", [10.0])],
             [("2025-01-01 00:00:10+00:00", [20.0])],
         ]
-        assert warnings(caplog) == ["No data in SQL response for tag TAG3"]
 
     def test_iso_timestamps_parsed_like_single_values(self):
         """Timestamps parsed together equal each one parsed on its own."""
@@ -203,28 +202,22 @@ class TestSqlAggregatesResponseParser:
             )
 
     @pytest.mark.parametrize(
-        ("response", "message"),
+        "response",
         [
-            ([], "Empty SQL aggregates response"),
-            ({"data": []}, "Empty 'data' array in SQL aggregates response"),
-            (
-                {"data": [{"cols": [{"i": 0, "n": "ts"}], "rows": []}]},
-                "No columns or rows in SQL aggregates response",
-            ),
-            (
-                {"data": [{"rows": [{"fld": [{"i": 0, "v": "2025-01-01T00:00:00Z"}]}]}]},
-                "No columns or rows in SQL aggregates response",
-            ),
+            [],
+            {"data": []},
+            {"data": [{"cols": [{"i": 0, "n": "ts"}], "rows": []}]},
+            {"data": [{"rows": [{"fld": [{"i": 0, "v": "2025-01-01T00:00:00Z"}]}]}]},
         ],
         ids=["no_records", "no_result_set", "no_rows", "no_columns"],
     )
-    def test_response_without_data(self, caplog, response, message):
-        """An empty reply is no data, and the warning says what was empty."""
+    def test_response_without_data(self, caplog, response):
+        """An empty reply is no data. The client logs it, with the names of the tags."""
         result = SqlAggregatesResponseParser().parse_counted(
             response=response, tag_names=["TAG1"], value_column="avg", max_rows=1000
         )
         assert result == ([], {}, {})
-        assert warnings(caplog) == [message]
+        assert warnings(caplog) == []
 
     def test_result_set_not_dict(self):
         """Test when first element of data array is not a dict: an error, not an empty result."""

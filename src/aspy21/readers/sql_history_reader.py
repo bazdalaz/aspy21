@@ -111,13 +111,12 @@ class SqlHistoryReader(BaseReader):
                 auth,
             )
 
-        def parse(records: object, parse_tags: list[str], warn_missing: bool) -> ParsedRead:
+        def parse(records: object, parse_tags: list[str]) -> ParsedRead:
             frames, descriptions = self.parser.parse(
                 records,
                 parse_tags,
                 include_status=include_status,
                 max_rows=max_rows,
-                warn_missing=warn_missing,
             )
             # Records per requested tag, before the parser cuts each tag to max_rows
             returned: Counter[str] = Counter()
@@ -170,14 +169,14 @@ class SqlHistoryReader(BaseReader):
         sql_response = sql_response_json(response)
         # Handle empty response (no data available)
         if sql_response is None:
-            logger.warning(
+            logger.debug(
                 "SQL endpoint returned empty response "
                 "(possibly unsupported tag type or no data in range)"
             )
             return []
 
         if is_no_data_result(sql_response):
-            logger.warning("No data in SQL response (result reported no rows)")
+            logger.debug("No data in SQL response (result reported no rows)")
             return []
         if not isinstance(sql_response, list):
             # response="Record" returns a list; anything else is not a history result

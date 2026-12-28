@@ -766,7 +766,6 @@ class DataFormatter:
         """
         # Handle empty frames case
         if not frames:
-            logger.warning("No data returned from API")
             if not as_df:
                 return []
             return empty_result(server_timezone)

@@ -242,9 +242,10 @@ class TestDescriptionSearchResponses:
             return_value=httpx.Response(200, content=b"", headers={"content-length": "0"})
         )
 
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(logging.INFO):
             assert client.search(description="temp") == []
-        assert "SQL search returned an empty response" in caplog.text
+        assert "SQL search returned 0 results" in caplog.text
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     def test_non_json_raises_sql_error(self, mock_api, client):
         mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, text="<html>Error</html>"))

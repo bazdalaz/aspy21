@@ -134,13 +134,12 @@ class AggregatesReader(BaseReader):
                 query_tags, start, end, interval, read_type, row_limit, with_description, auth
             )
 
-        def parse(response: object, parse_tags: list[str], warn_missing: bool) -> ParsedRead:
+        def parse(response: object, parse_tags: list[str]) -> ParsedRead:
             return self.parser.parse_counted(
                 response=response,
                 tag_names=parse_tags,
                 value_column=value_column,
                 max_rows=max_rows,
-                warn_missing=warn_missing,
             )
 
         return self._read_capped(tags, max_rows, query, parse, notes)
@@ -181,12 +180,12 @@ class AggregatesReader(BaseReader):
 
         response_data = sql_response_json(response)
         if response_data is None:
-            logger.warning(
+            logger.debug(
                 "SQL endpoint returned empty response for aggregates "
                 "(possibly unsupported tag type or no data in range)"
             )
             return []
         if is_no_data_result(response_data):
-            logger.warning("No data in SQL aggregates response (result reported no rows)")
+            logger.debug("No data in SQL aggregates response (result reported no rows)")
             return []
         return response_data

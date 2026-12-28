@@ -285,8 +285,8 @@ df = client.read(
   Use JSON output, or read the two tags in separate calls
 - Raw history can hold several values of one tag at the same timestamp. Each is kept on
   its own row, so the index of a RAW read can contain a timestamp more than once
-- Tags that returned no data have no column (DataFrame) or no records (JSON). Without data for any
-  tag, the DataFrame is empty but has a time index like any other, so `df.resample("1h")` works
+- Tags that returned no data have no column (DataFrame) or no records (JSON). One warning names them:
+  up to three, and how many more there are. Without data for any tag, the DataFrame is empty but has a time index like any other, so `df.resample("1h")` works
 - The type of the values depends on the definition of the tag, see [Value types](#value-types)
 - JSON values are plain Python `int`, `float` or `str`. In a DataFrame, a tag column with
   gaps holds floats, since pandas needs a float column to hold `NaN`

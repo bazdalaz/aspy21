@@ -278,7 +278,7 @@ def search_by_description(
 
         data = sql_response_json(response)
         if data is None:
-            logger.warning("SQL search returned an empty response")
+            logger.info("SQL search returned 0 results")
             return []
         logger.debug(f"SQL response type: {type(data).__name__}")
         if is_no_data_result(data):
@@ -345,7 +345,7 @@ def _browse_entries(response: httpx.Response) -> list:
         if not isinstance(result, dict) or "er" not in result:
             # A search without a match reports success: {"result": {"er": 0, ...}}
             raise AspenBrowseError(unexpected)
-        logger.warning("No 'tags' key in response - search returned no results")
+        logger.debug("No 'tags' key in response: nothing found")
         return []
     entries = data_obj["tags"]
     if not isinstance(entries, list):
