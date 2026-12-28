@@ -239,7 +239,9 @@ class AspenClient:
                 - None: Return naive server-local timestamps (default). Timezone-aware
                   start/end values are converted to this machine's local zone.
                 - Zone name or tzinfo: Return timestamps in that zone, and convert
-                  timezone-aware start/end values to it.
+                  timezone-aware start/end values to it. pandas must be able to use the
+                  tzinfo: zoneinfo.ZoneInfo and datetime.timezone work, zones of
+                  dateutil.tz.gettz() only with some versions.
             retries: How many times to repeat a request after a transient failure
                 (default: 2, so up to 3 attempts; 0 disables retries). Connection errors,
                 connect timeouts and HTTP 429/502/503/504 are retried with exponential
@@ -260,7 +262,7 @@ class AspenClient:
         Raises:
             ValueError: If base_url is not an http or https URL with a host, or has
                 credentials with special characters that are not percent-encoded; if
-                retries is negative or server_timezone is not a known zone
+                retries is negative or server_timezone is not a zone that pandas can use
             TypeError: If auth is not None, a tuple of two strings or an httpx.Auth
                 object; if verify_ssl is not True or False; if cache is not
                 None, a bool, a CacheConfig or an AspenCache

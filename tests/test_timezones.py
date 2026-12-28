@@ -7,9 +7,12 @@ An IP.21 server in a UTC+3 zone showed that:
   and getdbtime returned "08:17:10Z" when UTC was 05:17.
 """
 
-from datetime import UTC, datetime
+import importlib
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
+import dateutil.tz
 import httpx
 import pandas as pd
 import pytest
@@ -119,6 +122,83 @@ def test_snapshot_time_with_server_timezone(mock_api):
 def test_invalid_server_timezone_raises():
     with pytest.raises(ValueError, match="server_timezone"):
         AspenClient(base_url=BASE_URL, server_timezone="Not/AZone")
+
+
+class FailingZone(tzinfo):
+    """A zone without any offset."""
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        dateutil.tz.tzstr("CET-1CEST"),
+        FailingZone(),
+        "",
+        3,
+    ],
+    ids=repr,
+)
+def test_zones_that_pandas_cannot_use(zone, capfd):
+    with pytest.raises(ValueError, match="Invalid server_timezone.*ZoneInfo"):
+        AspenClient(base_url=BASE_URL, server_timezone=zone)
+    with AspenClient(base_url=BASE_URL, server_timezone="UTC") as c:
+        with pytest.raises(ValueError, match="Invalid server_timezone"):
+            c.server_timezone = zone
+        assert c.server_timezone == "UTC"
+    # pandas prints errors that it cannot raise
+    assert capfd.readouterr().err == ""
+
+
+@pytest.mark.parametrize("zone", [dateutil.tz.gettz("Europe/Berlin"), "dateutil/Europe/Berlin"])
+def test_dateutil_zone_is_rejected_or_works_in_reads(mock_api, zone, capfd):
+    """Whether pandas can use these zones depends on its version."""
+    try:
+        client = AspenClient(base_url=BASE_URL, datasource="IP21", server_timezone=zone)
+    except ValueError as e:
+        assert "Invalid server_timezone" in str(e)
+    else:
+        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=HISTORY_RESPONSE))
+        with client as c:
+            result = c.read(["T1"], **RANGE, read_type=ReaderType.RAW)
+        assert result[0]["timestamp"] == "2026-10-22T06:17:09+02:00"
+    assert capfd.readouterr().err == ""
+
+
+def pytz_zones() -> list[Any]:
+    """pytz comes with pandas 2 only."""
+    try:
+        pytz = importlib.import_module("pytz")
+    except ImportError:
+        return []
+    return [pytz.timezone("Europe/Berlin"), pytz.utc, pytz.FixedOffset(60)]
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        "Europe/Berlin",
+        "UTC",
+        "+01:00",
+        ZoneInfo("Europe/Berlin"),
+        UTC,
+        timezone(timedelta(hours=1)),
+        dateutil.tz.tzutc(),
+        dateutil.tz.tzoffset(None, 3600),
+        *pytz_zones(),
+    ],
+    ids=repr,
+)
+def test_valid_zones_work_in_reads(mock_api, zone):
+    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=HISTORY_RESPONSE))
+
+    with AspenClient(base_url=BASE_URL, datasource="IP21", server_timezone=zone) as c:
+        df = c.read(["T1"], **RANGE, read_type=ReaderType.RAW, output=OutputFormat.DATAFRAME)
+        c.read(["T1"], start="2026-10-22T03:00:00Z", read_type=ReaderType.RAW)
+
+    assert isinstance(df, pd.DataFrame)
+    first = cast(pd.Timestamp, df.index[0])
+    assert first.tz_localize(None) == pd.Timestamp("2026-10-22T06:17:09")
+    assert first.tzinfo is not None
 
 
 @pytest.mark.usefixtures("definitions_known")
