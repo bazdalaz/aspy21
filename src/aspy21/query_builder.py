@@ -6,7 +6,6 @@ Each builder handles a specific query format (SQL history, snapshot, search, agg
 
 from __future__ import annotations
 
-import logging
 import re
 from abc import ABC
 from collections.abc import Callable
@@ -15,13 +14,14 @@ from xml.sax.saxutils import quoteattr
 
 import pandas as pd
 
+from .log_text import get_logger
 from .models import ReaderType
 from .utils import check_year, parse_time, to_server_time
 
 if TYPE_CHECKING:
     from datetime import tzinfo
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def sql_literal(value: str) -> str:

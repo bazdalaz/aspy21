@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import logging
 import math
+import re
 import time
 from typing import Any
 
@@ -16,7 +16,9 @@ from tenacity import (
     wait_exponential,
 )
 
-logger = logging.getLogger(__name__)
+from .log_text import get_logger
+
+logger = get_logger(__name__)
 
 # Server responses that usually succeed when repeated. 500 is left out: it reports a
 # server-side failure, which repeating the same request rarely fixes.
@@ -74,15 +76,40 @@ def _wait(state: RetryCallState) -> float:
     return retry_after if retry_after is not None else _backoff(state)
 
 
+def failure_reason(exc: BaseException | None) -> str:
+    """Return what a warning says about a failed request: its HTTP status, or the error type.
+
+    The text of the error is for the caller. It can hold a part of a web page or of a reply,
+    which do not belong into a log.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
+def _without_query(url: str) -> str:
+    """Return a URL without its query, fragment and credentials."""
+    return re.sub(r"//[^/]*@", "//", re.split(r"[?#]", url, maxsplit=1)[0])
+
+
+def _remove_queries(exc: httpx.HTTPStatusError) -> None:
+    """Remove the queries of the URLs from the text of an error.
+
+    They can hold a key from the default params of the client, or a login ticket.
+    """
+    text = str(exc)
+    for url in (exc.response.headers.get("location"), str(exc.request.url)):
+        if url:
+            text = text.replace(url, _without_query(url))
+    exc.args = (text,)
+
+
 def _log_retry(state: RetryCallState) -> None:
     exc = state.outcome.exception() if state.outcome else None
     wait = state.next_action.sleep if state.next_action else 0.0
-    reason = (
-        f"HTTP {exc.response.status_code}"
-        if isinstance(exc, httpx.HTTPStatusError)
-        else type(exc).__name__
+    logger.warning(
+        f"Request failed ({failure_reason(exc)}), retry {state.attempt_number} in {wait:.1f}s"
     )
-    logger.warning(f"Request failed ({reason}), retry {state.attempt_number} in {wait:.1f}s")
 
 
 def send(
@@ -115,7 +142,8 @@ def send(
         A successful (2xx/3xx) response
 
     Raises:
-        httpx.HTTPStatusError: For an error response, after any retries
+        httpx.HTTPStatusError: For an error response, after any retries. Its text holds the URL
+            without the query
         httpx.RequestError: For a failed request, after any retries
     """
 
@@ -137,7 +165,11 @@ def send(
         # The body has been read, but the response and its used network stream refer to each
         # other: without this line, large replies stay in memory until the garbage collector runs
         response.stream = httpx.ByteStream(b"")
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            _remove_queries(e)
+            raise
         return response
 
     retrying = Retrying(

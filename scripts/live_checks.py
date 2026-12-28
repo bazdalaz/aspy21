@@ -489,7 +489,8 @@ class RedactingFormatter(logging.Formatter):
         text = re.sub(r"(?s), e\.g\. .*", "", text)
         # After these words comes the text of an error of the server
         text = re.sub(
-            r"(?s)(Tag (?:descriptions|definitions) unavailable[^:]*:(?: \w*Error(?=:))?"
+            r"(?s)(Tag (?:descriptions|definitions) unavailable[^:]*:(?! (?:\w*Error|HTTP \d+)$)"
+            r"(?: \w*Error(?=:))?"
             r"|(?:SQL|Browse) API error:).*",
             r"\1 ...",
             text,

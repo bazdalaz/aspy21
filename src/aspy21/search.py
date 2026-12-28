@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import urllib.parse
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from .errors import (
     is_no_data_result,
     sql_response_json,
 )
+from .log_text import get_logger, shorten
 from .query_builder import (
     MAX_NAME_LENGTH,
     SqlDescriptionQueryBuilder,
@@ -24,11 +24,11 @@ from .query_builder import (
     effective_pattern,
     pattern_matcher,
 )
-from .retry import send
+from .retry import failure_reason, send
 from .utils import chunked, tag_key
 
 # These requests are part of search(): their messages carry the name of the client
-logger = logging.getLogger("aspy21.client")
+logger = get_logger("aspy21.client")
 
 # Most tags one search asks the server for: Browse's default maximum
 SEARCH_TAG_CAP = 10_000
@@ -62,7 +62,7 @@ class SearchServer:
     def browse(self, params: dict[str, str | int]) -> httpx.Response:
         """Send a query to the Browse endpoint, repeating it after transient failures."""
         url = f"{self.base_url}/Browse"
-        logger.info(f"Browse request: GET {url}?{_encode(params.items())}")
+        logger.info(f"Browse request: GET {url}?{shorten(_encode(params.items()), 500)}")
         logger.debug(f"Query params: {params}")
         # httpx would replace the query with the default params of the client, or encode the *
         defaults = self.http_client.params.multi_items()
@@ -149,7 +149,8 @@ def add_descriptions(server: SearchServer, found: list[FoundTag]) -> tuple[list[
     try:
         fetched = fetch_descriptions(server, missing)
     except (AspenError, httpx.HTTPStatusError) as e:
-        logger.warning(f"Tag descriptions unavailable: {type(e).__name__}: {e}")
+        logger.warning(f"Tag descriptions unavailable: {failure_reason(e)}")
+        logger.debug(f"Description request failed: {e}")
         fetched = {}
         complete = False
     return [(name, text or fetched.get(tag_key(name), "")) for name, text in found], complete

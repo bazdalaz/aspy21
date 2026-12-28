@@ -37,10 +37,10 @@ from .auth import (
 )
 from .cache import AspenCache, CacheConfig, lookup, store
 from .errors import AspenSqlError, is_no_data_result, sql_response_json
-from .log_text import name_some
+from .log_text import get_logger, name_some, shorten
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
-from .retry import RETRY_STATUS_CODES, send
+from .retry import RETRY_STATUS_CODES, failure_reason, send
 from .search import SEARCH_TAG_CAP, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 
     from .readers.base_reader import BaseReader
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Cache operations used for read() results (see _determine_cache_operation)
 DEFAULT_TIMEOUT = 30.0  # seconds
@@ -1048,7 +1048,7 @@ class AspenClient:
             20-digit batch ID. Values the server sends as JSON numbers keep their type.
 
             If at least 90% of the values of an analog or unknown tag were numbers but it is
-            returned as text, a warning names the tag and a value that was not. Status and
+            returned as text, a warning names the tag, but no value. Status and
             description values are returned unchanged.
 
             If output=DATAFRAME: pandas DataFrame indexed by time ("time"), sorted, with one
@@ -1447,8 +1447,10 @@ class AspenClient:
             # After a change it is not known what was sent (see below): only warn
             if current_identity() != identity or TAG_TYPES.reject(identity, generation):
                 logger.warning(
-                    f"Tag definitions unavailable, types of tags are decided from their values: {e}"
+                    "Tag definitions unavailable, types of tags are decided from their values: "
+                    f"{failure_reason(e)}"
                 )
+                logger.debug(f"Definition request failed: {e}")
             return types, False
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
@@ -1889,7 +1891,8 @@ class AspenClient:
         )
 
         logger.info(
-            f"Searching tags: pattern={tag}, description={description}, "
+            f"Searching tags: pattern={shorten(tag)}, "
+            f"description={None if description is None else shorten(description)}, "
             f"hybrid_mode={start is not None}"
         )
 

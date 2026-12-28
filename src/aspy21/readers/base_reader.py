@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from ..errors import AspenSqlError
-from ..log_text import name_some
+from ..log_text import name_some, shorten
 from ..retry import send
 from ..utils import tag_key
 
@@ -107,7 +107,7 @@ def _row_limit_warning(cut: list[str], max_rows: int, by_tag: dict[str, pd.DataF
         return f" after {last_time[0]}"
 
     if len(cut) == 1:
-        found, values = f"{cut[0]}: returned", f"values{after(cut[0])}"
+        found, values = f"{shorten(cut[0])}: returned", f"values{after(cut[0])}"
     else:
         found, values = f"{len(cut)} tags returned", f"values of {name_some(cut, after)}"
     return (
@@ -289,7 +289,7 @@ class BaseReader(ABC):
                 take(records, remaining, True)
                 if not returned and len(remaining) < len(tags):
                     for tag in remaining:  # an empty result is reported without the names
-                        logger.warning(f"No data in SQL response for tag {tag}")
+                        logger.warning(f"No data in SQL response for tag {shorten(tag)}")
                 remaining = []
                 continue
 

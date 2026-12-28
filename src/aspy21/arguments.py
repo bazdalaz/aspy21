@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import logging
 import math
 import numbers
 
+from .log_text import get_logger
 from .query_builder import MAX_NAME_LENGTH
 from .utils import tag_key
 
 # The checks are part of read() and search(): their messages carry the name of the client
-logger = logging.getLogger("aspy21.client")
+logger = get_logger("aspy21.client")
 
 
 def _whole_number(value: object) -> int | None:

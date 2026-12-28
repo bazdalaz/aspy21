@@ -121,8 +121,14 @@ At `DEBUG`, every request is logged with its full SQL query, the tag names and t
 of each response, including returned values. Don't leave `DEBUG` on where logs are shared
 or kept for long.
 
-Other levels can show data too: `INFO` logs search patterns and
-descriptions, and a warning about a malformed row can quote that row.
+`INFO` logs search patterns and the server's URL. Warnings name tags, but hold no values, no text of
+the server and no URL: a warning about a failed request gives the HTTP status or the type of the
+error, and its text is logged at `DEBUG`. Each message is one line: line breaks and other control
+characters in a tag name or pattern are escaped, and long ones are cut, except at `DEBUG`.
+
+The text of an `httpx.HTTPStatusError` that aspy21 raises holds the URL without its query, so
+default parameters of an `http_client`, such as an API key, are not in it. They are in
+`e.request.url`, and httpx logs the full URL of every request at `INFO` under its own `httpx` logger.
 
 `configure_logging()` adds a handler for the `aspy21` logger, unless that logger already
 has one or the root logger has one (the application has configured logging, for example

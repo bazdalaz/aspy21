@@ -134,7 +134,8 @@ class TestColumnConversion:
         assert out["A"].tolist()[-1] == "BAD"
         warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
         assert len(warnings) == 1
-        assert "A" in warnings[0] and "'BAD'" in warnings[0] and "9 of 10" in warnings[0]
+        assert warnings[0].startswith("A: ") and "9 of 10" in warnings[0]
+        assert "BAD" not in warnings[0]
 
     def test_text_tag_below_threshold_does_not_warn(self, caplog):
         values = [f"  {i}.5" for i in range(8)] + ["  BAD  ", " OTHER "]

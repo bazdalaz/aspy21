@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from ..errors import is_no_data_result, sql_response_json
+from ..log_text import get_logger
 from ..query_builder import SqlAggregatesQueryBuilder
 from .base_reader import BaseReader, ParsedRead
 from .response_parser import SqlAggregatesResponseParser
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
 
     from ..models import ReaderType
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AggregatesReader(BaseReader):

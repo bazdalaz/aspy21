@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 import pandas as pd
 
 from ..errors import AspenSqlError, is_no_data_result, sql_response_json
+from ..log_text import get_logger
 from ..query_builder import SqlHistoryQueryBuilder
 from ..utils import tag_key
 from .base_reader import BaseReader, ParsedRead
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 
     from ..models import ReaderType
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SqlHistoryReader(BaseReader):

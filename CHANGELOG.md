@@ -132,6 +132,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   last record were checked, and the other rows were returned and cached
 - `search()` with `start`: a tag found whose name holds `]]>` is left out with one warning that names
   it, and the other tags are read. The whole call raised `ValueError`
+- Log messages are always one line: line breaks and control characters in tag names, patterns and
+  text of the server are escaped. Names and patterns are cut to 256 characters, except at `DEBUG`
+- A warning about tag descriptions or definitions that could not be read gives the HTTP status or the
+  type of the error, no URL and no part of the reply; the text is logged at `DEBUG`. The text of an
+  `httpx.HTTPStatusError` has the URL without its query, which can hold an API key from the default
+  parameters of an `http_client`
+- Warnings hold no process values: the one about an analog tag that is returned as text no longer
+  quotes a value, and those about unexpected rows no longer quote a row
 
 ## [0.6.0] - 2026-12-26
 

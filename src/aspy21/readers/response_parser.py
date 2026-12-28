@@ -6,7 +6,6 @@ Each parser handles a specific response format (SQL snapshot, SQL history, SQL a
 
 from __future__ import annotations
 
-import logging
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Iterable
@@ -17,9 +16,10 @@ import numpy as np
 import pandas as pd
 
 from ..errors import AspenSqlError
+from ..log_text import get_logger, shorten
 from ..utils import tag_key
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +290,7 @@ class SqlHistoryResponseParser(ResponseParser):
 
             if not records:
                 if warn_missing:
-                    logger.warning(f"No data in SQL response for tag {tag_name}")
+                    logger.warning(f"No data in SQL response for tag {shorten(tag_name)}")
                 continue
 
             incomplete = next((r for r in records if "ts" not in r or "value" not in r), None)
@@ -491,7 +491,9 @@ class SqlAggregatesResponseParser(ResponseParser):
 
             if not records_for_tag:
                 if warn_missing:
-                    logger.warning(f"No data in SQL aggregates response for tag {tag_name}")
+                    logger.warning(
+                        f"No data in SQL aggregates response for tag {shorten(tag_name)}"
+                    )
                 continue
 
             # Build DataFrame from records
@@ -519,7 +521,9 @@ class SqlAggregatesResponseParser(ResponseParser):
             _check_values(values, value_column, tag_name)
             _check_values([descriptions.get(tag_name)], "description", tag_name)
             if no_value_count:
-                logger.warning(f"Skipped {no_value_count} record(s) without a value for {tag_name}")
+                logger.warning(
+                    f"Skipped {no_value_count} record(s) without a value for {shorten(tag_name)}"
+                )
 
             if values:
                 if index is None or timestamps != times:
@@ -528,7 +532,7 @@ class SqlAggregatesResponseParser(ResponseParser):
                 frames.append(df)
                 logger.debug(f"Parsed {len(df)} aggregate records for tag {tag_name}")
             else:
-                logger.warning(f"No valid rows extracted for tag {tag_name}")
+                logger.warning(f"No valid rows extracted for tag {shorten(tag_name)}")
 
         logger.debug(f"Parsed {len(frames)} DataFrame(s) from aggregates response")
         return frames, descriptions, counts

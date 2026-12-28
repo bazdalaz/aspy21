@@ -596,6 +596,11 @@ def test_windows_folders_are_hidden(monkeypatch, path):
             ),
             "Tag definitions unavailable, types of tags are decided from their values: ...",
         ),
+        ("Tag descriptions unavailable: HTTP 403", "Tag descriptions unavailable: HTTP 403"),
+        (
+            "Tag definitions unavailable, types are unknown: AspenSqlError",
+            "Tag definitions unavailable, types are unknown: AspenSqlError",
+        ),
         ("x SQL API error: HOST9", "x SQL API error: ..."),
         ("x Browse API error: HOST9", "x Browse API error: ..."),
         (
