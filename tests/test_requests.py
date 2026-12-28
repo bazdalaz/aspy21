@@ -250,6 +250,27 @@ def test_browse_with_default_params_of_the_http_client(mock_api, defaults, other
         assert httpx.QueryParams(defaults) == post.url.params
 
 
+@pytest.mark.parametrize(
+    ("pattern", "browse", "like"),
+    [
+        ("T***1", "T*1", "T%1"),
+        ("***", "*", None),
+        ("", "*", None),
+        ("T**?*??1", "T*1", "T%_%__1"),
+        ("*T_**", "*T_*", "%T!_%"),
+    ],
+)
+def test_a_run_of_stars_is_sent_as_one(sent, mock_api, pattern, browse, like):
+    with client() as c:
+        c.search(pattern)
+        c.search(pattern, description="a**b")
+
+    assert mock_api.calls[0].request.url.params["tag"] == browse
+    sql = sent("aspy21_search")[1]
+    assert "d like 'a%b'" in sql
+    assert f"name like '{like}'" in sql if like else "name like" not in sql
+
+
 def test_browse_without_default_params_keeps_the_star(sent, mock_api):
     with client() as c:
         c.search("T #*", limit=7)

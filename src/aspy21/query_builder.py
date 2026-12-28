@@ -7,6 +7,7 @@ Each builder handles a specific query format (SQL history, snapshot, search, agg
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -65,7 +66,8 @@ def effective_pattern(pattern: str) -> str:
 
     Only ``*`` (any run of characters) and ``?`` (exactly one character) are wildcards. A
     pattern without either matches as a substring, so it is wrapped in ``*...*``; a pattern
-    with wildcards is used as written.
+    with wildcards is used as written, except that a run of ``*`` becomes one: it means the
+    same, and each ``*`` costs time for every name compared.
 
     Args:
         pattern: Search pattern as given by the caller
@@ -73,9 +75,9 @@ def effective_pattern(pattern: str) -> str:
     Returns:
         The pattern that is matched against the whole value
     """
-    if "*" in pattern or "?" in pattern:
-        return pattern
-    return f"*{pattern}*"
+    if "*" not in pattern and "?" not in pattern:
+        pattern = f"*{pattern}*"
+    return re.sub(r"\*{2,}", "*", pattern)
 
 
 # Marks a literal % or _ in a LIKE pattern. IP.21 accepts it in LIKE ... ESCAPE
@@ -397,7 +399,8 @@ class SqlSearchQueryBuilder(QueryBuilder):
             datasource: Aspen datasource name
             description: Description pattern (``*`` and ``?`` wildcards; substring match
                 when it has neither)
-            tag_pattern: Tag name pattern, same rule; "*" adds no name filter
+            tag_pattern: Tag name pattern, same rule; one that matches every name, such as "*",
+                adds no name filter
             max_results: Maximum number of results
 
         Returns:
@@ -405,7 +408,7 @@ class SqlSearchQueryBuilder(QueryBuilder):
         """
         # The caller still filters the rows with pattern_matcher(), which is the exact rule
         where_clauses = [like_condition("d", description)]
-        if tag_pattern != "*":
+        if effective_pattern(tag_pattern) != "*":
             where_clauses.append(like_condition("name", tag_pattern))
 
         where_clause = " and ".join(where_clauses)

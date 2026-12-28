@@ -269,6 +269,11 @@ def test_search_query_omits_name_filter_for_star():
     assert "name like" not in _search_sql("pump")
 
 
+@pytest.mark.parametrize("tag_pattern", ["***", ""])
+def test_search_query_omits_name_filter_for_a_pattern_that_matches_all(tag_pattern):
+    assert _search_sql("pump", tag_pattern) == _search_sql("pump")
+
+
 @pytest.mark.parametrize(
     ("pattern", "value", "matches"),
     [
@@ -286,6 +291,11 @@ def test_search_query_omits_name_filter_for_star():
         ("[AB]", "A", False),
         ("*", "", True),
         ("", "anything", True),
+        ("***", "", True),
+        ("a**b***", "AxxBx", True),
+        ("a**b***", "xAxxB", False),
+        ("a*?*b", "AB", False),  # ? still needs its character
+        ("a*?*b", "AxB", True),
     ],
 )
 def test_pattern_matcher(pattern, value, matches):
@@ -309,6 +319,17 @@ def test_pattern_matcher_is_fast_on_many_stars():
 
     started = time.perf_counter()
     assert not pattern_matcher("*a" * 14 + "b")("a" * 28)
+    assert time.perf_counter() - started < 0.1
+
+
+def test_pattern_matcher_is_fast_on_a_long_run_of_stars():
+    import time
+
+    from aspy21.query_builder import pattern_matcher
+
+    matches = pattern_matcher("T" + "*" * 10_000 + "x")
+    started = time.perf_counter()
+    assert not any(matches(f"T{i}") for i in range(1000))
     assert time.perf_counter() - started < 0.1
 
 

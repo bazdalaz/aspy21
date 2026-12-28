@@ -115,6 +115,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tag named `self` no longer raises `TypeError` when its values are converted
 - An empty DataFrame has a time index with a name and the zone of `server_timezone`, like any other
   result, so `df.resample()` works on it. It had an index of integers
+- Default parameters of a provided `http_client` no longer replace the query of a search by tag name.
+  With httpx 0.28 or newer, the data source, the pattern and the limit were lost. The parameters are
+  still sent, except those named like one of the query
+- A search pattern with thousands of `*` in a row is as fast as one with a single `*`
 
 ## [0.6.0] - 2026-12-26
 

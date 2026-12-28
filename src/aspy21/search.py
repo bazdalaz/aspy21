@@ -351,7 +351,7 @@ def browse_tags(
         # Browse matches neither substrings nor ?: send the pattern wrapped in
         # *...* when it has no wildcards, with ? widened to *. The server then
         # returns a superset, and the client filter below keeps the result exact
-        "tag": effective_pattern(tag).replace("?", "*"),
+        "tag": effective_pattern(effective_pattern(tag).replace("?", "*")),
         "max": max_results,
         "getTrendable": 0,
     }
