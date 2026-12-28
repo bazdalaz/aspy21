@@ -6,6 +6,7 @@ import functools
 import json
 import logging
 import os
+import ssl
 from typing import TYPE_CHECKING, Literal, overload
 
 import httpx
@@ -47,7 +48,6 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    import ssl
     from datetime import tzinfo
     from typing import Self
 
@@ -74,6 +74,22 @@ def _default_ssl_context() -> ssl.SSLContext:
     first client is created.
     """
     return httpx.create_ssl_context()
+
+
+def _check_verify_ssl(verify_ssl: object) -> None:
+    """Raise TypeError unless verify_ssl is True or False.
+
+    Other values would turn certificate checks off (None, "", 0) or be dropped (a file).
+    """
+    if verify_ssl is True or verify_ssl is False:
+        return
+    message = f"verify_ssl must be True or False, got {type(verify_ssl).__name__}"
+    if isinstance(verify_ssl, (str, os.PathLike, ssl.SSLContext)):
+        message += (
+            "; for your own certificates pass http_client=httpx.Client(verify=context) with "
+            "context = ssl.create_default_context(cafile=...)"
+        )
+    raise TypeError(message)
 
 
 def configure_logging(level: str | None = None) -> None:
@@ -159,7 +175,8 @@ class AspenClient:
                   when auth is not given (auth takes precedence, as in httpx). With a
                   provided http_client they are sent when it has no auth of its own.
             timeout: Request timeout in seconds (default: 30.0)
-            verify_ssl: Whether to verify SSL certificates (default: True)
+            verify_ssl: Whether to verify SSL certificates (default: True). Only True or
+                False: for a server with a company certificate see the last example
             datasource: IP.21 datasource name, e.g. "IP21". Required: read() and
                 search() raise ValueError without it.
             http_client: Optional httpx.Client instance. If None, creates a new client.
@@ -201,7 +218,8 @@ class AspenClient:
                 credentials with special characters that are not percent-encoded; if
                 retries is negative or server_timezone is not a known zone
             TypeError: If auth is not None, a tuple of two strings or an httpx.Auth
-                object; if cache is not None, a bool, a CacheConfig or an AspenCache
+                object; if verify_ssl is not True or False; if cache is not
+                None, a bool, a CacheConfig or an AspenCache
 
         Examples:
             Using context manager with authentication:
@@ -223,9 +241,12 @@ class AspenClient:
             ... ) as client:
             ...     tags = client.search("TEMP*")
 
-            With custom HTTP client (timeout, verify_ssl and auth are set on it):
+            With custom HTTP client, here to trust the certificate file of a company
+            (timeout, certificate checks and auth are set on it):
 
-            >>> http = httpx.Client(timeout=60.0, verify=False, auth=("user", "pass"))
+            >>> import ssl
+            >>> context = ssl.create_default_context(cafile="company-ca.pem")
+            >>> http = httpx.Client(timeout=60.0, verify=context, auth=("user", "pass"))
             >>> aspen = AspenClient(
             ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
             ...     datasource="IP21",
@@ -233,6 +254,7 @@ class AspenClient:
             ... )
         """
         _check_auth(auth)
+        _check_verify_ssl(verify_ssl)
         base_url, url_credentials = _split_url_credentials(base_url)
         # Sent by a provided http_client that has no auth of its own, as httpx would
         self._url_credentials: tuple[str, str] | None = None

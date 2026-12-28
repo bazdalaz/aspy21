@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import ssl
 import traceback
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -222,3 +224,32 @@ def test_auth_of_a_wrong_type(auth, got):
     )
     with httpx.Client() as http:
         assert message == error_of(TypeError, AspenClient, BASE_URL, auth=auth, http_client=http)
+
+
+# --- verify_ssl
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, 1.0, []])
+def test_verify_ssl_that_is_not_a_bool(value):
+    message = error_of(TypeError, AspenClient, BASE_URL, verify_ssl=value, datasource="IP21")
+    assert message == f"verify_ssl must be True or False, got {type(value).__name__}"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "false",
+        f"/home/{PASSWORD}/ca.pem",
+        Path(f"{PASSWORD}.pem"),
+        ssl.create_default_context(),
+    ],
+)
+def test_verify_ssl_with_a_certificate_points_to_http_client(value):
+    message = error_of(TypeError, AspenClient, BASE_URL, verify_ssl=value, datasource="IP21")
+    assert message.startswith(f"verify_ssl must be True or False, got {type(value).__name__}; ")
+    assert "http_client=httpx.Client(verify=context)" in message
+    with httpx.Client() as http:
+        assert message == error_of(
+            TypeError, AspenClient, BASE_URL, verify_ssl=value, http_client=http
+        )
