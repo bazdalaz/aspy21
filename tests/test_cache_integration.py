@@ -1034,6 +1034,16 @@ class TestInvalidateCache:
             self._fill(client, ["TAG1"], start="2025-01-01 01:00:00")
             assert client.invalidate_cache(start=START) == 2
 
+    @pytest.mark.parametrize("cache", [True, None])
+    @pytest.mark.parametrize("argument", ["start", "end"])
+    def test_empty_time_raises(self, argument, cache):
+        """Not taken as "any time", which would remove more than asked for."""
+        with (
+            _client(cache=cache) as client,
+            pytest.raises(ValueError, match="Invalid timestamp: ''"),
+        ):
+            client.invalidate_cache(tags=["TAG1"], **{argument: ""})
+
     @respx.mock
     @pytest.mark.usefixtures("definitions_known")
     def test_time_range_without_tags(self, mock_api):

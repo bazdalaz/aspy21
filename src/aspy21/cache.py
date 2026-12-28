@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from enum import Enum
 from itertools import chain
 from typing import Any
 
@@ -170,6 +171,24 @@ def _estimate_size(value: Any) -> int:
     return int(total)
 
 
+def _key_part(value: Any) -> Any:
+    """Return what stands for a value in a cache key that JSON has no form for."""
+    if isinstance(value, (pd.DataFrame, pd.Series, pd.Index, np.ndarray)):
+        # Their text leaves out rows, so different data could look the same
+        raise TypeError(
+            f"A {type(value).__name__} cannot be a cache parameter; pass what identifies it, "
+            "such as a name"
+        )
+    if isinstance(value, Enum):
+        return value.value
+    return f"{type(value).__qualname__}: {value}"
+
+
+def _key_text(value: Any) -> str:
+    """Return a value of a cache key as text. Lists with another order have another text."""
+    return json.dumps(value, sort_keys=True, default=_key_part)
+
+
 @dataclass
 class CacheConfig:
     """Configuration for caching behavior.
@@ -313,26 +332,11 @@ class AspenCache:
 
         Returns:
             SHA-256 hex digest of the operation and parameters
+
+        Raises:
+            TypeError: If a parameter is or holds a DataFrame, Series, Index or array
         """
-        # Sort parameters for consistent keys
-        sorted_params = sorted(params.items())
-
-        # Handle special types
-        key_data: dict[str, Any] = {"op": operation}
-        for k, v in sorted_params:
-            if isinstance(v, (list, tuple)):
-                # Sort and convert to tuple for consistent hashing
-                key_data[k] = tuple(str(x) for x in sorted(v)) if v else ()
-            elif isinstance(v, pd.DataFrame):
-                # Don't cache DataFrames as keys
-                continue
-            elif hasattr(v, "value"):  # Enum
-                key_data[k] = v.value
-            else:
-                key_data[k] = v
-
-        # Generate hash
-        key_str = json.dumps(key_data, sort_keys=True, default=str)
+        key_str = _key_text([operation, params])
         return hashlib.sha256(key_str.encode()).hexdigest()
 
     @property
@@ -479,47 +483,56 @@ class AspenCache:
         Args:
             operation: If specified, only invalidate entries for this operation.
                       If None, clear entire cache.
-            **params: If specified, only invalidate entries matching these params.
+            **params: If specified, only invalidate entries that have these params with
+                these values, whatever other params they have.
 
         Returns:
             Number of entries invalidated
         """
-        with self._lock:
-            self._generation += 1
-            if operation is None and not params:
-                # Clear entire cache
+        if operation is None and not params:
+            with self._lock:
+                self._generation += 1
                 count = len(self._cache)
                 self._cache.clear()
                 self._bytes = 0
-                logger.info(f"Cleared entire cache ({count} entries)")
-                return count
+            logger.info(f"Cleared entire cache ({count} entries)")
+            return count
 
-            # Invalidate specific entry
-            key = self._generate_key(operation or "", **params)
-            if key in self._cache:
-                self._remove(key)
-                logger.debug(f"Invalidated cache entry: {operation} (key={key})")
-                return 1
+        wanted = {name: _key_text(value) for name, value in params.items()}
 
-            return 0
+        def matches(entry_operation: str, entry_params: dict[str, Any]) -> bool:
+            return (operation is None or entry_operation == operation) and all(
+                name in entry_params and _key_text(entry_params[name]) == text
+                for name, text in wanted.items()
+            )
+
+        return self.invalidate_where(matches)
 
     def invalidate_where(self, predicate: Callable[[str, dict[str, Any]], bool]) -> int:
         """Invalidate every entry for which predicate(operation, params) is true.
 
         Args:
             predicate: Called with each entry's operation and the parameters it was
-                cached with. Entries for which it returns True are removed.
+                cached with. Entries for which it returns True are removed. It may use
+                the cache itself.
 
         Returns:
             Number of entries invalidated
         """
         with self._lock:
             self._generation += 1
-            keys = [k for k, v in self._cache.items() if predicate(v.operation, v.params)]
-            for key in keys:
-                self._remove(key)
-        logger.debug(f"Invalidated {len(keys)} matching cache entries")
-        return len(keys)
+            entries = list(self._cache.items())
+        # Without the lock, as the predicate may use the cache. An entry stored from here on
+        # comes from a request made after this call began, so it can stay
+        matching = [(k, entry) for k, entry in entries if predicate(entry.operation, entry.params)]
+        count = 0
+        with self._lock:
+            for key, entry in matching:
+                if self._cache.get(key) is entry:
+                    self._remove(key)
+                    count += 1
+        logger.debug(f"Invalidated {count} matching cache entries")
+        return count
 
     def get_stats(self) -> dict[str, Any]:
         """Get cache statistics.

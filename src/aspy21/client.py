@@ -756,20 +756,22 @@ class AspenClient:
 
         Raises:
             ValueError: If tags is a string or not iterable, or an item is not a non-empty
-                string, as in read()
+                string, as in read(); if start or end is not a timestamp
         """
         if tags is not None:
             tags = _tag_list(tags)
         if tags is None and start is None and end is None:
             return self.clear_cache()
+        if start is not None:
+            start = to_server_time(start, self.server_timezone).isoformat()
+        if end is not None:
+            end = to_server_time(end, self.server_timezone).isoformat()
         if not self._cache:
             return 0
 
         identity = self._client_cache_identity()
         # Tag names are case-insensitive, as in read()
         tag_set = {tag_key(tag) for tag in tags} if tags is not None else None
-        start = to_server_time(start, self.server_timezone).isoformat() if start else None
-        end = to_server_time(end, self.server_timezone).isoformat() if end else None
 
         def matches(operation: str, params: dict) -> bool:
             if operation not in _READ_CACHE_OPERATIONS:
