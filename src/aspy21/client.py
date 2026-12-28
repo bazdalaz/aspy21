@@ -5,9 +5,10 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import numbers
 import os
 import ssl
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import httpx
 import pandas as pd
@@ -64,6 +65,10 @@ _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
 
 _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG)
 
+# Longest wait for a connection, in seconds. Connecting takes milliseconds, so a server that
+# does not answer is noticed early, also with a long timeout for slow queries
+_CONNECT_TIMEOUT = 10.0
+
 
 @functools.cache
 def _default_ssl_context() -> ssl.SSLContext:
@@ -71,9 +76,44 @@ def _default_ssl_context() -> ssl.SSLContext:
 
     httpx builds a new context for every client and loads the certifi bundle each time,
     which takes about 0.5 s on Windows. SSL_CERT_FILE and SSL_CERT_DIR are read when the
-    first client is created.
+    first client with an https:// base_url is created, or at the first https:// connection
+    of another client.
     """
     return httpx.create_ssl_context()
+
+
+class _LazyContext(ssl.SSLContext):
+    """Stands for the shared context and builds it at the first https:// connection.
+
+    For clients with an http:// base_url, which need no certificates unless base_url changes
+    or their Auth object asks an https:// server for a token. Every connection is made by the
+    shared context, with its checks. This context has no certificates of its own and requires
+    them (PROTOCOL_TLS_CLIENT), so it would refuse a connection made with it directly.
+    """
+
+    def set_alpn_protocols(self, *args: Any, **kwargs: Any) -> None:
+        _default_ssl_context().set_alpn_protocols(*args, **kwargs)
+
+    def wrap_socket(self, *args: Any, **kwargs: Any) -> ssl.SSLSocket:
+        return _default_ssl_context().wrap_socket(*args, **kwargs)
+
+    def wrap_bio(self, *args: Any, **kwargs: Any) -> ssl.SSLObject:
+        return _default_ssl_context().wrap_bio(*args, **kwargs)
+
+
+def _checking_context(base_url: str) -> ssl.SSLContext:
+    """Return the context of a client that checks certificates."""
+    if httpx.URL(base_url).scheme == "https":
+        return _default_ssl_context()
+    return _LazyContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _limit_connecting(timeout: Any) -> Any:
+    """Return a timeout in seconds with a limit for connecting; other kinds as they are."""
+    if isinstance(timeout, numbers.Real):
+        seconds = float(timeout)
+        return httpx.Timeout(seconds, connect=min(seconds, _CONNECT_TIMEOUT))
+    return timeout
 
 
 def _check_verify_ssl(verify_ssl: object) -> None:
@@ -152,7 +192,7 @@ class AspenClient:
         base_url: str,
         *,
         auth: Auth | tuple[str, str] | None = None,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT,
         verify_ssl: bool = True,
         datasource: str | None = None,
         http_client: httpx.Client | None = None,
@@ -174,7 +214,9 @@ class AspenClient:
                   never appear in log messages or cache keys, and used as the tuple
                   when auth is not given (auth takes precedence, as in httpx). With a
                   provided http_client they are sent when it has no auth of its own.
-            timeout: Request timeout in seconds (default: 30.0)
+            timeout: Request timeout in seconds (default: 30.0). Each attempt to connect
+                takes at most 10 of them, so a server that cannot be reached is noticed
+                early. An httpx.Timeout or None (no limit) is used as given
             verify_ssl: Whether to verify SSL certificates (default: True). Only True or
                 False: for a server with a company certificate see the last example
             datasource: IP.21 datasource name, e.g. "IP21". Required: read() and
@@ -292,8 +334,10 @@ class AspenClient:
         # Support dependency injection of HTTP client
         self._owns_client = http_client is None
         if http_client is None:
-            verify = _default_ssl_context() if verify_ssl else False
-            self._client = httpx.Client(timeout=timeout, verify=verify, auth=auth)
+            verify = _checking_context(self.base_url) if verify_ssl else False
+            self._client = httpx.Client(
+                timeout=_limit_connecting(timeout), verify=verify, auth=auth
+            )
             if not verify_ssl:
                 logger.warning("SSL certificate verification is disabled (verify_ssl=False)")
         else:

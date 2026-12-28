@@ -61,3 +61,14 @@ def test_verify_ssl_false_turns_checks_off(verify_args):
     AspenClient(BASE_URL, datasource="IP21", verify_ssl=False).close()
 
     assert verify_args == [False]
+
+
+def test_http_client_does_not_load_certificates(verify_args):
+    _default_ssl_context.cache_clear()
+    AspenClient("http://aspen.example.com/ProcessData", datasource="IP21").close()
+
+    assert _default_ssl_context.cache_info().currsize == 0
+    context = verify_args[0]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
