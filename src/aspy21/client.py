@@ -52,7 +52,7 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from datetime import tzinfo
+    from datetime import date, tzinfo
     from typing import Self
 
     from httpx import Auth
@@ -739,7 +739,10 @@ class AspenClient:
         return 0
 
     def invalidate_cache(
-        self, tags: list[str] | None = None, start: str | None = None, end: str | None = None
+        self,
+        tags: list[str] | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
     ) -> int:
         """Invalidate specific cache entries.
 
@@ -749,7 +752,7 @@ class AspenClient:
         and cookies its http_client had, are removed when they
         match every argument given: any of their tags is in ``tags``, and their start
         and end equal ``start`` and ``end``. Start and end are compared as server times, so
-        any string accepted by read() for the same instant matches. The results of reads and
+        any value accepted by read() for the same instant matches. The results of reads and
         searches that are under way in other threads are not cached.
 
         Args:
@@ -763,16 +766,16 @@ class AspenClient:
 
         Raises:
             ValueError: If tags is a string or not iterable, or an item is not a non-empty
-                string, as in read(); if start or end is not a timestamp
+                string, as in read(); if start or end is not a time that read() accepts
         """
         if tags is not None:
             tags = _tag_list(tags)
         if tags is None and start is None and end is None:
             return self.clear_cache()
         if start is not None:
-            start = to_server_time(start, self.server_timezone).isoformat()
+            start = to_server_time(start, self.server_timezone, "start").isoformat()
         if end is not None:
-            end = to_server_time(end, self.server_timezone).isoformat()
+            end = to_server_time(end, self.server_timezone, "end").isoformat()
         if not self._cache:
             return 0
 
@@ -804,8 +807,8 @@ class AspenClient:
     def _resolve_read_args(
         self,
         *,
-        start: str | None,
-        end: str | None,
+        start: str | date | None,
+        end: str | date | None,
         interval: float | None,
         limit: float,
         read_type: ReaderType,
@@ -837,12 +840,12 @@ class AspenClient:
 
         tz = self.server_timezone
         # IP.21 interprets query times as server local time
-        start_ts = to_server_time(start, tz)
+        start_ts = to_server_time(start, tz, "start")
         if end is None:
             end_ts = server_now(tz)
             logger.debug(f"End time not provided, using current time: {end_ts}")
         else:
-            end_ts = to_server_time(end, tz)
+            end_ts = to_server_time(end, tz, "end")
 
         if end_ts < start_ts:
             raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
@@ -857,8 +860,8 @@ class AspenClient:
         self,
         tags: list[str],
         *,
-        start: str | None = None,
-        end: str | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -871,8 +874,8 @@ class AspenClient:
         self,
         tags: list[str],
         *,
-        start: str | None = None,
-        end: str | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -885,8 +888,8 @@ class AspenClient:
         self,
         tags: list[str],
         *,
-        start: str | None = None,
-        end: str | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -898,8 +901,8 @@ class AspenClient:
         self,
         tags: list[str],
         *,
-        start: str | None = None,
-        end: str | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -914,11 +917,13 @@ class AspenClient:
                 not matter, as in IP.21; results use the names as given here. A tag listed
                 more than once, also in a different case, is read once under its first
                 spelling.
-            start: Start timestamp (ISO format or compatible string). If start and end are
+            start: Start of the range: ISO 8601 text ("2025-01-31", "2025-01-31 08:00:00",
+                "2025-01-31T08:00:00+01:00"), a datetime or pandas Timestamp, or a date (its
+                midnight). Any other text or type raises ValueError. If start and end are
                 both omitted, the current values are read (SNAPSHOT). Naive values are server
                 local time; timezone-aware values are converted (see server_timezone).
-            end: End timestamp (ISO format or compatible string). Defaults to the current
-                time when only start is given.
+            end: End of the range, given like start. Defaults to the current time when only
+                start is given.
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
                 for AVG, MIN, MAX and RNG, the length of each aggregate period (without it,
                 one value covers start to end). IP.21 stamps each aggregate at the end of
@@ -1012,12 +1017,12 @@ class AspenClient:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
                 non-empty strings of at most 256 characters; if datasource is not set; if read_type,
                 include or output is not a value of its enum (plain strings such as "RAW"
-                are accepted); if end is given without start, or start or end with
-                read_type=SNAPSHOT; if end is before start, or an aggregate read without
-                interval covers less than 1 second; if interval is not a positive whole
-                number or limit is not a whole number of at least 1; with
-                output=DATAFRAME, if a status or description column would have the name
-                of another requested tag
+                are accepted); if start or end is not a time (see start); if end is given
+                without start, or start or end with read_type=SNAPSHOT; if end is before
+                start, or an aggregate read without interval covers less than 1 second; if
+                interval is not a positive whole number or limit is not a whole number of at
+                least 1; with output=DATAFRAME, if a status or description column would have
+                the name of another requested tag
             AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
                 AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries
@@ -1061,8 +1066,8 @@ class AspenClient:
         self,
         tags: list[str],
         *,
-        start: str | None,
-        end: str | None,
+        start: str | date | None,
+        end: str | date | None,
         interval: float | None,
         read_type: ReaderType,
         include: IncludeFields,
@@ -1092,7 +1097,7 @@ class AspenClient:
         as_df = output == OutputFormat.DATAFRAME
 
         end_given = end is not None
-        effective_read_type, start, end, interval, limit = self._resolve_read_args(
+        effective_read_type, range_start, range_end, interval, limit = self._resolve_read_args(
             start=start, end=end, interval=interval, limit=limit, read_type=read_type
         )
 
@@ -1124,8 +1129,8 @@ class AspenClient:
         def build_cache_key_params() -> dict:
             return self._read_cache_key_params(
                 tags=tags,
-                start=start,
-                end=end,
+                start=range_start,
+                end=range_end,
                 interval=interval,
                 read_type=effective_read_type,
                 include_status=include_status,
@@ -1141,8 +1146,10 @@ class AspenClient:
         generation = self._cache._generation if self._cache else None
         notes: list[str] = []  # warnings about the result, repeated when it is a cache hit
         # Without an end, the read ends now: the next one has another range and never hits
-        if self._cache and end_given and self._is_historical_data(end):
-            cache_operation = self._determine_cache_operation(effective_read_type, start, end)
+        if self._cache and end_given and self._is_historical_data(range_end):
+            cache_operation = self._determine_cache_operation(
+                effective_read_type, range_start, range_end
+            )
             cache_key_params = build_cache_key_params()
             cached_result, cached_notes = lookup(self._cache, cache_operation, cache_key_params)
             if cached_result is not None:
@@ -1152,7 +1159,7 @@ class AspenClient:
                 return cached_result
 
         # Require datasource for historical reads (RAW, INT, MIN, MAX, AVG, RNG)
-        if start is not None and end is not None and not self.datasource:
+        if range_start is not None and range_end is not None and not self.datasource:
             message = "Datasource is required for historical reads. "
             message += "Please set datasource when creating AspenClient: "
             message += "AspenClient(base_url=..., datasource='your_datasource')"
@@ -1164,11 +1171,11 @@ class AspenClient:
 
         # Select appropriate reader strategy
         for reader in self._readers:
-            if reader.can_handle(effective_read_type, start, end):
+            if reader.can_handle(effective_read_type, range_start, range_end):
                 frames, tag_descriptions = reader.read(
                     tags=tags,
-                    start=start,
-                    end=end,
+                    start=range_start,
+                    end=range_end,
                     interval=interval,
                     read_type=effective_read_type,
                     include_status=include_status,
@@ -1195,7 +1202,7 @@ class AspenClient:
             frames,
             tags,
             {tag: types[tag_key(tag)] for tag in tags if tag_key(tag) in types},
-            history=start is not None,
+            history=range_start is not None,
         )
 
         # Format output using formatter
@@ -1348,8 +1355,8 @@ class AspenClient:
         *,
         tag: str,
         description: str | None,
-        start: str | None,
-        end: str | None,
+        start: str | date | None,
+        end: str | date | None,
         interval: float | None,
         read_type: ReaderType,
         output: OutputFormat,
@@ -1504,8 +1511,8 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str,
-        end: str | None = None,
+        start: str | date,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -1521,8 +1528,8 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str,
-        end: str | None = None,
+        start: str | date,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -1589,8 +1596,8 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | None,
-        end: str | None = None,
+        start: str | date | None,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -1606,8 +1613,8 @@ class AspenClient:
         limit: float = 10_000,
         max_tags: float | None = None,
         # Read parameters (optional, triggers hybrid mode when start is provided)
-        start: str | None = None,
-        end: str | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
         include: IncludeFields = IncludeFields.NONE,
@@ -1675,8 +1682,8 @@ class AspenClient:
             max_tags: Hybrid mode only: max number of tags read (default: None, up to
                    10000). At least 1, a float must be a whole number; raises ValueError
                    without start.
-            start: Start timestamp for data retrieval. When provided, triggers hybrid mode.
-            end: End timestamp for data retrieval. If omitted, defaults to current time.
+            start: Start of the range to read, as in read(). When provided, triggers hybrid mode.
+            end: End of the range to read, as in read(). If omitted, defaults to current time.
                 Requires start.
             interval: Hybrid mode only: interval in seconds for INT and aggregate reads (see
                 read()). Whole seconds; a float must be a whole number.

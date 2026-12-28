@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
-from datetime import UTC, datetime, timezone, tzinfo
+from contextlib import suppress
+from datetime import UTC, date, datetime, timezone, tzinfo
 from itertools import islice
 from typing import TypeVar
 from zoneinfo import ZoneInfo
@@ -84,23 +86,62 @@ def timezone_identity(server_tz: str | tzinfo | None) -> str | None:
     return f"{server_tz!r} {_object_token(server_tz)}"
 
 
-def to_server_time(value: str | datetime, server_tz: str | tzinfo | None) -> pd.Timestamp:
-    """Convert a timestamp to naive server-local wall-clock time.
+# A date, alone or with a time after "T" or a space. datetime.fromisoformat() checks the rest;
+# alone it would take any character between the two, and "2025-01-02-05:00" as 5 o'clock
+_ISO_TIME = re.compile(r"(?:\d{4}-\d\d-\d\d|\d{8})(?:[Tt ]\d.*)?")
+
+
+def parse_time(value: object, name: str = "time") -> pd.Timestamp:
+    """Return a time argument as a Timestamp, timezone-aware if the value has an offset.
+
+    The only place that decides which times the client accepts: ISO 8601 text with a whole
+    date (a time and an offset are optional), datetime, pandas Timestamp, date (its midnight)
+    and numpy datetime64. pandas would also read "03.04.2025" as 4 March, a number as
+    nanoseconds since 1970, and drop a zone abbreviation, depending on its version.
+
+    Args:
+        value: The argument
+        name: Its name, for the message of the error
+
+    Raises:
+        ValueError: If value is anything else
+    """
+    time = None
+    if isinstance(value, str):
+        text = value.strip()
+        if _ISO_TIME.fullmatch(text):
+            with suppress(ValueError):  # such as month 13; reported below
+                time = pd.Timestamp(datetime.fromisoformat(text.replace("z", "Z")))
+    elif isinstance(value, (date, np.datetime64)):
+        time = pd.Timestamp(value)
+    if isinstance(time, pd.Timestamp):  # not NaT
+        return time
+    raise ValueError(
+        f'{name} must be ISO 8601 text such as "2025-01-31 08:00:00" or '
+        f'"2025-01-31T08:00:00+01:00", or a datetime, got {value!r}'
+    )
+
+
+def to_server_time(
+    value: str | date, server_tz: str | tzinfo | None, name: str = "time"
+) -> pd.Timestamp:
+    """Convert a time argument to naive server-local wall-clock time.
 
     Naive values are taken as server local time already. Aware values are converted to
     server_tz, or to this machine's local zone when server_tz is None.
 
     Args:
-        value: Timestamp string or datetime
+        value: Time as parse_time() accepts it
         server_tz: Server time zone, or None to assume this machine's zone
+        name: Name of the argument, for the messages of errors
 
     Returns:
         Naive pandas Timestamp in server local time
+
+    Raises:
+        ValueError: If value is not a time (see parse_time())
     """
-    dt = pd.Timestamp(value)
-    if not isinstance(dt, pd.Timestamp):
-        # NaT: an invalid value rather than a wrong type, so ValueError
-        raise ValueError(f"Invalid timestamp: {value!r}")  # noqa: TRY004
+    dt = parse_time(value, name)
     if dt.tzinfo is None:
         return dt
     if server_tz is None:

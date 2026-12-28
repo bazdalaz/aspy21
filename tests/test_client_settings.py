@@ -59,6 +59,7 @@ NOW = pd.Timestamp("2025-06-30T20:30:40.7Z")
     ],
 )
 def test_omitted_end_is_the_time_of_the_server(mock_api, monkeypatch, server_timezone, start, end):
+    given = pd.to_datetime(start, format="%d-%b-%y %H:%M:%S")
     monkeypatch.setattr(
         "aspy21.client.server_now", lambda tz: NOW.tz_convert(tz or "UTC").tz_localize(None)
     )
@@ -68,9 +69,9 @@ def test_omitted_end_is_the_time_of_the_server(mock_api, monkeypatch, server_tim
     route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
 
     with AspenClient(BASE_URL, datasource="IP21", server_timezone=server_timezone) as c:
-        c.read(["T1"], start=start, read_type=ReaderType.RAW)
-        c.read(["T1"], start=start, read_type=ReaderType.AVG)
-        c.search("T1", start=start, read_type=ReaderType.RAW)
+        c.read(["T1"], start=given, read_type=ReaderType.RAW)
+        c.read(["T1"], start=given, read_type=ReaderType.AVG)
+        c.search("T1", start=given, read_type=ReaderType.RAW)
 
     raw, average, hybrid = (
         ET.fromstring(call.request.content.decode()).text or "" for call in route.calls

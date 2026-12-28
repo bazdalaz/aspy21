@@ -15,7 +15,7 @@ from xml.sax.saxutils import quoteattr
 import pandas as pd
 
 from .models import ReaderType
-from .utils import to_server_time
+from .utils import parse_time, to_server_time
 
 if TYPE_CHECKING:
     from datetime import tzinfo
@@ -182,12 +182,12 @@ def sql_timestamp(value: str) -> str:
     fractional seconds are dropped because IP.21 rejects them.
 
     Args:
-        value: Timestamp string in any format pandas can parse (e.g. ISO 8601)
+        value: Time in ISO 8601 format (see parse_time())
 
     Returns:
         Timestamp formatted for SQLplus, e.g. 21-Oct-26 13:35:59
     """
-    dt = pd.to_datetime(value)
+    dt = parse_time(value)
     return f"{dt.day:02d}-{_MONTHS[dt.month - 1]}-{dt:%y %H:%M:%S}"
 
 
