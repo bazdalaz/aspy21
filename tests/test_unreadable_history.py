@@ -138,19 +138,20 @@ class TestReadAgainAfterRowLimit:
         )
 
     def test_several_tags_are_named(self, mock_api, read_type):
-        # The first query returns A whole and cuts B; B, C and BAD are read together
-        route = mock_api.post(SQL_URL).mock(side_effect=server({"A": 35, "B": 25, "C": 1}, "BAD"))
+        # The first query returns A and B whole and cuts C; C, D and BAD are read together
+        rows = {"A": 20, "B": 25, "C": 25, "D": 1}
+        route = mock_api.post(SQL_URL).mock(side_effect=server(rows, "BAD"))
 
-        assert "one or more of these 3 tags (B, C, BAD) may have" in read_error(
-            ["A", "B", "C", "BAD"], read_type, limit=10
+        assert "one or more of these 3 tags (C, D, BAD) may have" in read_error(
+            ["A", "B", "C", "D", "BAD"], read_type, limit=10
         )
         assert route.call_count == 2
 
     def test_repeated_tags_do_not_mislead(self, mock_api, read_type):
-        mock_api.post(SQL_URL).mock(side_effect=server({"A": 25, "B": 10}, "BAD"))
+        mock_api.post(SQL_URL).mock(side_effect=server({"A": 15, "B": 20, "C": 15}, "BAD"))
 
-        assert "one or more of these 2 tags (B, BAD) may have" in read_error(
-            ["A", "B", "BAD", "a", "B"], read_type, limit=10
+        assert "one or more of these 2 tags (C, BAD) may have" in read_error(
+            ["A", "B", "C", "BAD", "a", "C"], read_type, limit=10
         )
 
     def test_long_list_is_cut(self, mock_api, read_type):

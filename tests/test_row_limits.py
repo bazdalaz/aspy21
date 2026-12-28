@@ -6,7 +6,9 @@ the whole result, and rows come back grouped by tag in the order of the query's 
 
 from __future__ import annotations
 
+import itertools
 import logging
+import random
 import re
 
 import httpx
@@ -190,8 +192,19 @@ class TestReReadRounds:
         assert limits_sent(route) == [2000, 4788]
 
     @pytest.mark.usefixtures("definitions_known")
+    def test_a_small_limit_needs_few_requests(self, mock_api):
+        """Tags above the limit cost little when they are short: not one request for each."""
+        tags = [f"T{i:03d}" for i in range(500)]
+
+        df, route = read_with_route(mock_api, history_server(dict.fromkeys(tags, 27)), tags, 5)
+
+        assert counts(df, tags) == dict.fromkeys(tags, 5)
+        # Round 1: 92 tags whole, T092 cut at 16. Round 2 has room for all 407 tags left
+        assert limits_sent(route) == [2500, 13186]
+
+    @pytest.mark.usefixtures("definitions_known")
     def test_dense_tags_read_one_per_query(self, mock_api):
-        """Tags far above the limit: rounds would pull whole tags; one query each instead."""
+        """Tags far above the limit: a few small queries in between find out if all are dense."""
         tags = [f"T{i:03d}" for i in range(200)]
 
         df, route = read_with_route(
@@ -199,19 +212,42 @@ class TestReReadRounds:
         )
 
         assert counts(df, tags) == dict.fromkeys(tags, 10)
-        # The batch returned only T000 (cut by m): no density known, so no rounds
-        assert limits_sent(route) == [2000] + [10] * 199
+        # Each query for several tags returns one of them: 1, 2, 4 ... tags alone after it
+        alone = [[10] * n for n in (1, 2, 4, 8, 16, 32, 64)]
+        assert limits_sent(route) == [
+            2000,
+            *itertools.chain(*(a + [260] for a in alone)),
+            *[10] * 65,
+        ]
 
     @pytest.mark.usefixtures("definitions_known")
-    def test_tags_denser_than_the_round_limit_read_one_per_query(self, mock_api):
+    def test_large_limit_moves_no_whole_tags(self, mock_api):
+        """With 3 times the limit in each tag, whole tags cost more than a query for each."""
+        tags = [f"T{i:03d}" for i in range(30)]
+        returned: list[int] = []
+        server = history_server(dict.fromkeys(tags, 3000))
+
+        def counting_server(request: httpx.Request) -> httpx.Response:
+            response = server(request)
+            returned.append(len(response.json()))
+            return response
+
+        df, _ = read_with_route(mock_api, counting_server, tags, 1000)
+
+        assert counts(df, tags) == dict.fromkeys(tags, 1000)
+        # The first query returns 30,000 rows for 10 tags. 20 tags are left
+        assert sum(returned) <= 30_000 + 20 * 1000 + 5 * 250
+
+    @pytest.mark.usefixtures("definitions_known")
+    def test_tags_10_times_above_a_small_limit_are_read_together(self, mock_api):
         tags = [f"T{i:03d}" for i in range(200)]
 
         df, route = read_with_route(mock_api, history_server(dict.fromkeys(tags, 100)), tags, 10)
 
         assert counts(df, tags) == dict.fromkeys(tags, 10)
-        # 100 records per whole tag is more than 4x the limit: the 180 tags left are read
-        # one per query, as rounds would transfer 10x the rows asked for
-        assert limits_sent(route) == [2000] + [10] * 180
+        # Round 1: 20 tags whole. They returned 1,800 rows in vain, but saved 19 queries. The
+        # next one may return as many rows in vain as 19 queries cost: 10 + 200 + 19 * 250
+        assert limits_sent(route) == [2000, 4960, 12_760, 240]
 
     @pytest.mark.usefixtures("definitions_known")
     def test_mixed_sparse_then_dense_tags(self, mock_api):
@@ -221,9 +257,10 @@ class TestReReadRounds:
         df, route = read_with_route(mock_api, history_server(rows), tags, 10)
 
         assert counts(df, tags) == {tag: 5 if i < 100 else 10 for i, tag in enumerate(tags)}
-        # Round 1: the 100 sparse tags whole, then T100 cut with 1,500 records, more than
-        # 4x the limit: the 99 tags after it are read one per query
-        assert limits_sent(route) == [2000] + [10] * 99
+        # Round 1: the 100 sparse tags whole, then T100 cut with 1,500 records, less than 100
+        # queries cost. Round 2 returns one tag: then 1, 2, 4 ... tags alone
+        assert limits_sent(route)[:5] == [2000, 990, 10, 260, 10]
+        assert limits_sent(route).count(10) >= 90
 
     @pytest.mark.usefixtures("definitions_known")
     def test_alternating_sparse_and_dense_tags(self, mock_api):
@@ -241,10 +278,11 @@ class TestReReadRounds:
         df, route = read_with_route(mock_api, counting_server, tags, 10)
 
         assert counts(df, tags) == {tag: 5 if i % 2 == 0 else 10 for i, tag in enumerate(tags)}
-        # Round 1: T000 whole (5), T001 cut with 1,995 records: dense, so the 198 tags
-        # after it are read one per query
-        assert limits_sent(route) == [2000] + [10] * 198
-        assert sum(returned) <= 2000 + 10 * 198  # not ~100 rounds of ~2,000 rows
+        # Round 1: T000 whole (5), T001 cut with 1,995 records, more than the query saved. A
+        # small query answers two tags, a sparse and a dense one
+        assert limits_sent(route)[:3] == [2000, 10, 260]
+        assert route.call_count < 199
+        assert sum(returned) <= 2000 + 260 * route.call_count  # not rounds of ~2,000 rows
 
     @pytest.mark.usefixtures("definitions_known")
     def test_sparse_tags_before_the_cut_are_not_read_again(self, mock_api):
@@ -301,49 +339,43 @@ class TestReReadRounds:
         df, route = read_with_route(mock_api, history_server(rows), tags, 1)
 
         assert counts(df, tags) == dict.fromkeys(tags, 1)
-        # The batch returned only T0, cut: the rest are read one per query
-        assert limits_sent(route) == [5, 1, 1, 1, 1]
+        # The batch returned only T0, cut: T1 is read alone. The next query returns T2 whole
+        # and cuts T3, which has its row
+        assert limits_sent(route) == [5, 1, 251, 1]
 
     @pytest.mark.usefixtures("definitions_known")
-    def test_round_limit_is_capped(self, mock_api, monkeypatch):
-        from aspy21.readers import base_reader
+    @pytest.mark.parametrize(
+        ("rows", "second"),
+        [
+            pytest.param([30] * 40, 936, id="room-for-the-tags-left"),
+            pytest.param([2] * 20 + [1000] + [1] * 19, 190, id="the-limit-for-each-tag"),
+            pytest.param([100] * 40, 800, id="what-the-last-query-was-worth"),
+        ],
+    )
+    def test_row_limit_of_the_next_query(self, mock_api, rows, second):
+        tags = [f"T{i:02d}" for i in range(40)]
+        per_tag = dict(zip(tags, rows, strict=True))
 
-        monkeypatch.setattr(base_reader, "_MAX_ROUND_ROWS", 50)
-        tags = ["A", "B", "C", "D"]
+        df, route = read_with_route(mock_api, history_server(per_tag), tags, 10)
 
-        df, route = read_with_route(mock_api, history_server(dict.fromkeys(tags, 30)), tags, 10)
+        assert counts(df, tags) == {tag: min(n, 10) for tag, n in per_tag.items()}
+        assert limits_sent(route)[:2] == [400, second]
 
-        assert counts(df, tags) == dict.fromkeys(tags, 10)
-        # Round 1: A whole, B cut at 10. Round 2 (C, D) would ask for 30 * 2 * 1.2 = 72
-        # rows; capped at 50
-        assert limits_sent(route) == [40, 50]
+    @pytest.mark.usefixtures("definitions_known")
+    def test_random_sizes_and_limits(self, mock_api):
+        """Every tag gets its first rows, whatever the requests were."""
+        rng = random.Random(0)
+        for _ in range(60):
+            limit = rng.choice([1, 2, 5, 20, 100])
+            sizes = [0, limit - 1, limit, limit + 1, 3 * limit, 20 * limit]
+            rows = {f"T{i}": rng.choice(sizes) for i in range(rng.choice([2, 3, 12, 40]))}
+            rows["T0"] += 1  # an empty result has no columns
 
-    def test_round_limit_at_most_four_times_the_rows_asked_for(self, mock_api):
-        tags = ["A", "B", "C", "D", "E"]
-        rows = {"A": 40, "B": 30, "C": 100, "D": 100, "E": 100}
+            df, _ = read_with_route(mock_api, history_server(rows), list(rows), limit)
 
-        df, route = read_with_route(mock_api, history_server(rows), tags, 10)
-
-        assert counts(df, tags) == dict.fromkeys(tags, 10)
-        # Round 1 (m=50): A whole (40 = 4x the limit), B cut at 10. Round 2 (C, D, E):
-        # 40 * 3 * 1.2 = 144, capped at 4 x 10 x 3 = 120
-        assert limits_sent(route)[:2] == [50, 120]
-
-
-@pytest.mark.parametrize(
-    ("per_tag", "n_tags", "max_rows", "expected"),
-    [
-        pytest.param(30, 133, 10, 4_788, id="estimate"),
-        pytest.param(5, 10, 10, 100, id="at-least-max-rows-per-tag"),
-        pytest.param(40, 10, 10, 400, id="at-most-4x-max-rows-per-tag"),
-        pytest.param(40, 3_000, 10, 100_000, id="capped"),
-        pytest.param(1_000, 200, 1_000, 200_000, id="max-rows-per-tag-above-cap"),
-    ],
-)
-def test_round_row_limit(per_tag, n_tags, max_rows, expected):
-    from aspy21.readers.base_reader import _round_row_limit
-
-    assert _round_row_limit(per_tag, n_tags, max_rows) == expected
+            for tag, size in rows.items():
+                values = df[tag].dropna().tolist() if tag in df.columns else []
+                assert values == list(range(min(size, limit)))
 
 
 def test_history_reader_without_limit_sends_one_query(mock_api):

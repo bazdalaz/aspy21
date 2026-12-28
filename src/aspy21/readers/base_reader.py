@@ -90,12 +90,8 @@ def _tags_in_result_order(names: list[object], tags: list[str]) -> list[int] | N
     return order
 
 
-# Re-read rounds only pay off for tags with at most this many times max_rows records: a
-# round returns whole tags, so it transfers that multiple of the rows asked for. Denser
-# tags are read one per query with the row limit, which their grouping makes optimal
-_ROUND_DENSITY = 4
-# Upper bound of the row limit of a re-read round
-_MAX_ROUND_ROWS = 100_000
+# One more request takes the server about as long as this many rows
+_REQUEST_ROWS = 250
 
 
 def _row_limit_warning(cut: list[str], max_rows: int, by_tag: dict[str, pd.DataFrame]) -> str:
@@ -120,18 +116,6 @@ def _row_limit_warning(cut: list[str], max_rows: int, by_tag: dict[str, pd.DataF
         f"{found} {max_rows} rows, the row limit; {values} may be missing "
         "(raise limit to read them)"
     )
-
-
-def _round_row_limit(per_tag: float, n_tags: int, max_rows: int) -> int:
-    """Row limit of a re-read round of n_tags tags.
-
-    Room for the records per complete tag seen so far (plus 20%), at least max_rows per
-    tag, at most _ROUND_DENSITY times that, and at most _MAX_ROUND_ROWS unless max_rows
-    per tag needs more.
-    """
-    floor = max_rows * n_tags
-    estimate = max(int(per_tag * n_tags * 1.2), floor)
-    return min(estimate, _ROUND_DENSITY * floor, max(floor, _MAX_ROUND_ROWS))
 
 
 # In the server's error when the history of a tag cannot be read, in lower case. One such
@@ -237,14 +221,15 @@ class BaseReader(ABC):
         are complete, and only that last tag (if it has fewer than max_rows records) and
         the tags after it are read again.
 
-        While the tags returned whole have at most _ROUND_DENSITY times max_rows records
-        on average, the rest are read together in rounds, with a row limit estimated from
-        those records (each tag is cut to max_rows here). Denser tags (also a cut tag
-        that returned more than that), a round that returns no tag whole, a single tag
-        left, and a result not grouped in query order read the remaining (short) tags one
-        per query with max_rows.
+        A query for several tags pays off if the rows it returns in vain (more than max_rows
+        of a tag, or of a tag that is read again) cost less than the queries it saves, one for
+        each further tag it answers. Then the rest are read together, with a row limit
+        estimated from the tags returned whole, and the next query may return as many rows in
+        vain as this one was worth. Otherwise the tags are dense: 1, 2, 4 ... of them are read
+        one per query before a small query for all the others is tried again. A single tag left
+        and a result not grouped in query order are read one tag per query with max_rows.
 
-        One warning names the tags that reach max_rows. Both decisions use the records the server
+        One warning names the tags that reach max_rows. All decisions use the records the server
         returned per tag, which can be more than the rows parsed (e.g. aggregates without
         a value are skipped).
 
@@ -287,6 +272,7 @@ class BaseReader(ABC):
             tag_descriptions.update(descriptions)
             counts.update({tag: round_counts.get(tag, 0) for tag in round_tags})
 
+        alone = 1  # tags to read one per query after the next query that does not pay off
         remaining = tags
         row_limit = max_rows * len(tags)
         if len(tags) > 1:
@@ -330,30 +316,35 @@ class BaseReader(ABC):
             if counts[last_tag] < max_rows:
                 next_tags = [last_tag, *next_tags]
 
-            per_tag = sum(full_counts) / len(full_counts) if full_counts else 0.0
-            if len(next_tags) == 1:
-                reason = "one tag left"
-            elif len(next_tags) >= len(remaining) or not full:
-                reason = "no tag in the last query was returned whole"
-            elif counts[last_tag] > _ROUND_DENSITY * max_rows:
-                # Even cut, the tag returned more records than rounds are worth: the tags
-                # hold dense ones, which would each fill a round
-                reason = f"{last_tag} returned more than {_ROUND_DENSITY}x the limit"
-            elif per_tag > _ROUND_DENSITY * max_rows:
-                reason = f"{per_tag:.0f} records per tag, more than {_ROUND_DENSITY}x the limit"
-            else:
-                reason = ""
-            if reason:
-                logger.debug(f"Re-read: {len(next_tags)} tag(s) one per query ({reason})")
-                for tag in next_tags:
-                    take(ask([tag], max_rows), [tag], True)
+            if not next_tags:
                 break
 
-            row_limit = _round_row_limit(per_tag, len(next_tags), max_rows)
-            logger.debug(
-                f"Re-read: {len(next_tags)} tag(s) together with row limit {row_limit} "
-                f"({per_tag:.0f} records per complete tag)"
-            )
+            answered = remaining[: len(remaining) - len(next_tags)]
+            kept = sum(min(counts[tag], max_rows) for tag in answered)
+            in_vain = max(_row_count(records), len(names)) - kept
+            worth = (len(answered) - 1) * _REQUEST_ROWS
+            del records, names  # can be large, and are not needed during the re-reads
+            if in_vain > worth:
+                logger.debug(
+                    f"Re-read: {min(alone, len(next_tags))} tag(s) one per query "
+                    f"({in_vain} rows returned in vain)"
+                )
+                for tag in next_tags[:alone]:
+                    take(ask([tag], max_rows), [tag], True)
+                next_tags = next_tags[alone:]
+                alone *= 2
+                row_limit = max_rows + _REQUEST_ROWS
+            else:
+                alone = 1
+                per_tag = sum(full_counts) / len(full_counts) if full_counts else 0.0
+                estimate = max(int(per_tag * len(next_tags) * 1.2), max_rows * len(next_tags))
+                row_limit = min(estimate, max_rows + kept + worth)
+            if len(next_tags) == 1:
+                row_limit = max_rows
+            elif next_tags:
+                logger.debug(
+                    f"Re-read: {len(next_tags)} tag(s) together with row limit {row_limit}"
+                )
             remaining = next_tags
 
         if max_rows > 0:

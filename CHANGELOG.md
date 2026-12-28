@@ -76,6 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The index of a DataFrame never has a `freq`. Some aggregate reads had one by accident
 - With pandas 2, a `ZoneInfo` as `server_timezone` is as fast as the name of the zone: 116,400 rows
   take 0.20 s in the client instead of 0.58 s, if clocks do not change between them
+- Reads of many tags that reach the row limit send fewer requests or move fewer rows: 500 tags with
+  27 values each and `limit=5` take 2 requests instead of 408, and 100 tags with 30,000 values each
+  and `limit=10_000` return 1.7 million rows instead of 2.9 million
 
 ### Fixed
 - With `server_timezone`, values of the hour that is repeated when clocks go back get the right
