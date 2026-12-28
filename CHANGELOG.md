@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AspenCache` used directly: lists in a different order are different parameters, and a DataFrame,
   Series, Index or array as a parameter raises `TypeError`
 - Storing many new tag definitions is faster when the process already remembers 100,000 tags
+- Reads of many tags take less time in the client: current values of 5,000 tags 0.12 s instead of
+  0.59 s, history of 500 tags with 20 values each 0.11 s instead of 0.36 s as a DataFrame
+- The index of a DataFrame never has a `freq`. Some aggregate reads had one by accident
 
 ### Fixed
 - With `server_timezone`, values of the hour that is repeated when clocks go back get the right
@@ -100,6 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Text values over 1 kB always count for `max_bytes`. Expired entries leave the cache with the next
   read or search, and entries with a lifetime of 0 seconds are never returned
 - A read without `end` is not stored with `historical_after=0`: no later read could use the result
+- Large replies no longer stay in memory after a read until Python's garbage collector runs. A process
+  that read much data as DataFrames could keep hundreds of MB
 
 ## [0.6.0] - 2026-12-26
 

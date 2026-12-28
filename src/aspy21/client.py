@@ -46,7 +46,7 @@ from .utils import (
     check_bound,
     check_timezone,
     current_time,
-    localize_server_index,
+    localize_server_indexes,
     longest_range,
     repeated_hour,
     server_time_given,
@@ -1284,16 +1284,13 @@ class AspenClient:
             moved = second_pass is not None and not (is_aggregate and interval is None)
             if moved:
                 until = second_pass
-            frames = [
-                localize_server_index(
-                    frame,
-                    self.server_timezone,
-                    repeats=effective_read_type == ReaderType.RAW,
-                    guessed=guessed,
-                    until=until,
-                )
-                for frame in frames
-            ]
+            frames = localize_server_indexes(
+                frames,
+                self.server_timezone,
+                repeats=effective_read_type == ReaderType.RAW,
+                guessed=guessed,
+                until=until,
+            )
             if moved:
                 # The query went on to the end of the repeated hour
                 frames = [frame.loc[frame.index <= second_pass] for frame in frames]

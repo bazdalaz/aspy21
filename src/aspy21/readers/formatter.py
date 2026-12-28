@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from abc import ABC, abstractmethod
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from typing import Any, cast
 
 import numpy as np
@@ -31,16 +31,36 @@ def _merge_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
     Returns:
         A DataFrame sorted by time, with one row per timestamp and occurrence
     """
-    numbered = []
-    for frame in frames:
-        occurrence = frame.groupby(level=0).cumcount().to_numpy()
-        index = pd.MultiIndex.from_arrays(
-            [frame.index, occurrence], names=[frame.index.name, "_occurrence"]
-        )
-        numbered.append(frame.set_axis(index, axis=0))
+    occurrences = [_occurrences(frame) for frame in frames]
+    times = _integer_times([frame.index for frame in frames])
+    if times is None:
+        numbered = []
+        for frame, occurrence in zip(frames, occurrences, strict=True):
+            index = pd.MultiIndex.from_arrays(
+                [frame.index, occurrence], names=[frame.index.name, "_occurrence"]
+            )
+            numbered.append(frame.set_axis(index, axis=0))
+        merged = pd.concat(numbered, axis=1).sort_index()
+        return merged.droplevel("_occurrence")
 
-    merged = pd.concat(numbered, axis=1).sort_index()
-    return merged.droplevel("_occurrence")
+    # One sort over the rows of all frames gives each (time, occurrence) its row number, so
+    # pandas only has to move the rows of each frame there
+    occurrence = np.concatenate(occurrences)
+    order = np.lexsort((occurrence, times))
+    first = np.ones(len(order), dtype=bool)  # the first row of each (time, occurrence)
+    first[1:] = (np.diff(times[order]) != 0) | (np.diff(occurrence[order]) != 0)
+    numbers = np.empty(len(order), dtype=np.intp)
+    numbers[order] = np.cumsum(first) - 1
+    index = frames[0].index.append([frame.index for frame in frames[1:]]).take(order[first])
+    all_rows = pd.RangeIndex(len(index))
+    parts, begin = [], 0
+    for frame in frames:
+        end = begin + len(frame)
+        parts.append(frame.set_axis(numbers[begin:end], axis=0).reindex(all_rows))
+        begin = end
+    merged = pd.concat(parts, axis=1)
+    merged.index = index
+    return merged
 
 
 # A plain decimal: optional sign, digits with an optional fraction, or a bare fraction. No
@@ -102,10 +122,9 @@ class _Parsed:
         self._stripped = stripped  # strings stripped, other values kept (some not parsed)
         self._missing = missing  # which values are missing also if the tag is text
 
-    def numbers(self) -> pd.Series:
+    def numbers(self) -> np.ndarray:
         """The values as float64, NaN where missing (only when every value parsed)."""
-        column = self.column
-        return pd.Series(self._numbers, index=column.index, name=column.name, dtype="float64")
+        return cast(np.ndarray, self._numbers)
 
     def stripped(self) -> pd.Series:
         """Each string stripped, other values kept, in the column's text dtype."""
@@ -222,12 +241,17 @@ def _text_value(value: object, *, history: bool) -> object:
     return str(value)
 
 
-def _text_column(column: pd.Series, *, history: bool) -> pd.Series:
-    """Return a column of a text or discrete tag as text, NaN where a value is missing."""
+def _text_columns(columns: list[pd.Series], *, history: bool) -> list[Any]:
+    """Return columns of text or discrete tags as arrays of text, NaN where a value is missing.
+
+    The values are converted together: a Series for each column of a wide snapshot is slow.
+    """
+    lists = [column.tolist() for column in columns]
+    values = [_text_value(value, history=history) for column in lists for value in column]
     # The dtype pandas gives to text (object, or str since pandas 3), also without any value
-    dtype = pd.Series([""]).dtype
-    values = [_text_value(value, history=history) for value in column.tolist()]
-    return pd.Series(values, index=column.index, name=column.name, dtype=dtype)
+    text = pd.Series(values, dtype=pd.Series([""]).dtype).array
+    bounds = [0, *accumulate(map(len, lists))]
+    return [text[begin:end] for begin, end in pairwise(bounds)]
 
 
 def _numbers_as_inferred(
@@ -250,8 +274,20 @@ def _numbers_as_inferred(
     return frames
 
 
-def _is_number_column(values: pd.Series) -> bool:
-    return pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values)
+def _is_number_dtype(dtype: Any) -> bool:
+    return pd.api.types.is_numeric_dtype(dtype) or pd.api.types.is_bool_dtype(dtype)
+
+
+def _replace_columns(frame: pd.DataFrame, new: dict[str, Any]) -> pd.DataFrame:
+    """Return frame.assign(**new), built at once instead of one column at a time."""
+    columns = {
+        # An array takes less memory than a Series, which counts with thousands of columns
+        name: new[name] if name in new else frame[name].array
+        for name in frame.columns
+    }
+    replaced = pd.DataFrame(columns, index=frame.index)
+    replaced.columns = frame.columns
+    return replaced
 
 
 def numeric_tag_values(
@@ -300,15 +336,23 @@ def numeric_tag_values(
 
     # Converted columns per frame, assigned once per frame at the end: assigning them one
     # by one copies a wide snapshot frame once per tag
-    updates: list[dict[str, pd.Series]] = [{} for _ in frames]
+    updates: list[dict[str, Any]] = [{} for _ in frames]
 
     types = types or {}
-    for tag in [tag for tag in holders if types.get(tag) is TagType.TEXT]:
-        for i in holders.pop(tag):
-            updates[i][tag] = _text_column(cast(pd.Series, frames[i][tag]), history=history)
+    texts = [
+        (i, tag)
+        for tag in [tag for tag in holders if types.get(tag) is TagType.TEXT]
+        for i in holders.pop(tag)
+    ]
+    if texts:
+        columns = [cast(pd.Series, frames[i][tag]) for i, tag in texts]
+        for (i, tag), text in zip(texts, _text_columns(columns, history=history), strict=True):
+            updates[i][tag] = text
 
     if history:
         frames = _numbers_as_inferred(frames, holders)
+
+    dtypes = [dict(zip(frame.columns, frame.dtypes, strict=True)) for frame in frames]
 
     # Every other text column of every frame, parsed in one pass per rule
     parsed: dict[tuple[int, str], _Parsed] = {}
@@ -318,12 +362,16 @@ def numeric_tag_values(
             for tag, indexes in holders.items()
             if (types.get(tag) is TagType.ANALOG) == analog
             for i in indexes
-            if not _is_number_column(cast(pd.Series, frames[i][tag]))
+            if not _is_number_dtype(dtypes[i][tag])
         ]
         if keys:
-            columns = [cast(pd.Series, frames[i][tag]) for i, tag in keys]
-            results = _parse_columns(columns, analog=analog, history=history)
+            results = _parse_columns(
+                [cast(pd.Series, frames[i][tag]) for i, tag in keys],
+                analog=analog,
+                history=history,
+            )
             parsed.update(zip(keys, results, strict=True))
+            del results
 
     for tag, indexes in holders.items():
         mine = {i: parsed[(i, tag)] for i in indexes if (i, tag) in parsed}
@@ -332,8 +380,11 @@ def numeric_tag_values(
 
         if all(p.parsed == p.present for p in mine.values()):
             for i in indexes:
-                column = mine[i].numbers() if i in mine else cast(pd.Series, frames[i][tag])
-                updates[i][tag] = column.astype("float64")
+                updates[i][tag] = (
+                    mine[i].numbers()
+                    if i in mine
+                    else cast(pd.Series, frames[i][tag]).astype("float64")
+                )
             continue
 
         for i, result in mine.items():
@@ -354,8 +405,9 @@ def numeric_tag_values(
                 f"{example!r} is not a {expected}"
             )
 
+    parsed.clear()  # frees a Series for each column before the new frames take memory
     return [
-        frame.assign(**update) if update else frame
+        _replace_columns(frame, update) if update else frame
         for frame, update in zip(frames, updates, strict=True)
     ]
 
@@ -617,20 +669,26 @@ class JsonFormatter(OutputFormatter):
             row order of the merged DataFrame
         """
         tag_position = {tag: position for position, tag in enumerate(tags)}
+        places: dict[object, list[int]] = {}  # where each name is in tags
+        for place, tag in enumerate(tags):
+            places.setdefault(tag, []).append(place)
         records: list[dict] = []
         # Row (counted over all frames) and tag position of each record, to sort by. Kept as
         # lists: numpy work per tag would slow down a snapshot with thousands of columns
         rows: list[int] = []
         positions: list[int] = []
         first_row = 0
+        index: pd.Index | None = None
+        timestamps: list[str] = []
         for frame in frames:
-            timestamps = _iso_timestamps(frame.index)
+            if frame.index is not index:  # tags with the same times can share an index
+                index = frame.index
+                timestamps = _iso_timestamps(index)
             frame_rows = range(first_row, first_row + len(frame))
             first_row += len(frame)
             columns = set(frame.columns)
-            for tag in tags:
-                if tag not in columns:
-                    continue
+            present = sorted(place for name in columns for place in places.get(name, ()))
+            for tag in [tags[place] for place in present]:
                 values = _json_values(frame[tag].tolist())
                 status_col = StatusKey(tag)
                 statuses = (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 
 import httpx
@@ -9,8 +10,9 @@ import pandas as pd
 import pytest
 import respx
 
-from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
-from aspy21.readers.formatter import DataFormatter, DataFrameFormatter
+from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType, utils
+from aspy21.readers import formatter, response_parser
+from aspy21.readers.formatter import DataFormatter, DataFrameFormatter, _merge_frames
 from aspy21.readers.response_parser import StatusKey
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -350,3 +352,72 @@ class TestDescriptionColumns:
         df.loc[:, "A_status"] = 8
 
         pd.testing.assert_frame_equal(source, before)
+
+
+def joined_by_pandas(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """The expected merge: rows numbered within their time, joined on time and number."""
+    numbered = []
+    for one in frames:
+        occurrence = one.groupby(level=0).cumcount().to_numpy()
+        index = pd.MultiIndex.from_arrays([one.index, occurrence], names=["time", "n"])
+        numbered.append(one.set_axis(index, axis=0))
+    return pd.concat(numbered, axis=1).sort_index().droplevel("n")
+
+
+@pytest.mark.parametrize("tz", [None, "Europe/Berlin"])
+@pytest.mark.parametrize("seed", range(20))
+def test_merge_is_a_join_on_time_and_occurrence(seed, tz):
+    rng = random.Random(seed)
+    values = {
+        "number": lambda: rng.random(),
+        "integer": lambda: rng.randrange(9),
+        "text": lambda: rng.choice(["RUN", "STOP"]),
+    }
+    # Times around the end of daylight saving time, repeated and out of order
+    times = pd.date_range("2026-10-25 01:00", periods=12, freq="30min", tz=tz, name="time")
+    frames = []
+    for i in range(rng.choice([1, 2, 5])):
+        rows = rng.randrange(1, 15)
+        make = values[rng.choice(list(values))]
+        columns: dict = {f"T{i}": [make() for _ in range(rows)]}
+        if rng.random() < 0.5:
+            columns[StatusKey(f"T{i}")] = [0] * rows
+        picked = pd.DatetimeIndex(times[[rng.randrange(12) for _ in range(rows)]])
+        frames.append(pd.DataFrame(columns, index=picked))
+
+    pd.testing.assert_frame_equal(_merge_frames(frames), joined_by_pandas(frames))
+
+
+def test_tags_with_the_same_times_share_the_work(monkeypatch):
+    """The times of a wide read are parsed, localized and written once, not once for each tag."""
+    calls = []
+    for module, name in [
+        (response_parser, "_time_index"),
+        (utils, "_server_time_index"),
+        (formatter, "_iso_timestamps"),
+    ]:
+        original = getattr(module, name)
+        monkeypatch.setattr(
+            module, name, lambda *args, _f=original, _n=name: calls.append(_n) or _f(*args)
+        )
+    records = [
+        {"ts": f"2025-01-01T0{hour}:00:00Z", "name": tag, "avg": hour}
+        for tag in ("A", "B", "C")
+        for hour in (1, 2)
+    ]
+    reply = httpx.MockTransport(lambda request: httpx.Response(200, json=records))
+
+    with AspenClient(
+        BASE_URL,
+        datasource="IP21",
+        server_timezone="UTC",
+        http_client=httpx.Client(transport=reply),
+    ) as client:
+        result = client.read(
+            ["A", "B", "C"], start="2025-01-01", end="2025-01-02", read_type=ReaderType.AVG
+        )
+
+    assert [(r["tag"], r["value"]) for r in result] == [
+        ("A", 1), ("B", 1), ("C", 1), ("A", 2), ("B", 2), ("C", 2),
+    ]  # fmt: skip
+    assert calls == ["_time_index", "_server_time_index", "_iso_timestamps"]

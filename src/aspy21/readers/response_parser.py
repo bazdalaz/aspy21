@@ -239,6 +239,8 @@ class SqlHistoryResponseParser(ResponseParser):
 
         # Build DataFrame for each tag
         frames = []
+        times: list = []  # tags read with an interval have the same times and share an index
+        index: pd.Index | None = None
         descriptions = {
             name: tag_descriptions[tag_key(name)]
             for name in tag_names
@@ -270,8 +272,11 @@ class SqlHistoryResponseParser(ResponseParser):
                     record.get("status", float("nan")) for record in records
                 ]
 
-            df = pd.DataFrame(columns, index=_time_index([record["ts"] for record in records]))
-            if max_rows > 0:
+            tag_times = [record["ts"] for record in records]
+            if index is None or tag_times != times:
+                times, index = tag_times, _time_index(tag_times)
+            df = pd.DataFrame(columns, index=index)
+            if 0 < max_rows < len(df):
                 df = df.iloc[:max_rows]
             frames.append(df)
             logger.debug(f"Parsed {len(df)} data points for tag {tag_name}")
@@ -455,6 +460,8 @@ class SqlAggregatesResponseParser(ResponseParser):
             if tag_key(name) in tag_descriptions
         }
         counts: dict[str, int] = {}
+        times: list = []  # tags have the same periods and share an index
+        index: pd.Index | None = None
         for tag_name in tag_names:
             records_for_tag = tag_records.get(tag_key(tag_name), [])
             counts[tag_name] = len(records_for_tag)
@@ -499,7 +506,9 @@ class SqlAggregatesResponseParser(ResponseParser):
                 )
 
             if values:
-                df = pd.DataFrame({tag_name: values}, index=_time_index(timestamps))
+                if index is None or timestamps != times:
+                    times, index = timestamps, _time_index(timestamps)
+                df = pd.DataFrame({tag_name: values}, index=index)
                 frames.append(df)
                 logger.debug(f"Parsed {len(df)} aggregate records for tag {tag_name}")
             else:

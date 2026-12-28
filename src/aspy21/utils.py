@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from itertools import islice
-from typing import TypeVar
+from typing import TypeVar, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -397,9 +397,43 @@ def localize_server_index(
     Returns:
         The DataFrame with its index adjusted
     """
-    index = df.index
-    if not isinstance(index, pd.DatetimeIndex):
-        return df
+    return localize_server_indexes([df], server_tz, repeats=repeats, guessed=guessed, until=until)[
+        0
+    ]
+
+
+def localize_server_indexes(
+    frames: list[pd.DataFrame],
+    server_tz: str | tzinfo | None,
+    *,
+    repeats: bool = True,
+    guessed: list[str] | None = None,
+    until: pd.Timestamp | None = None,
+) -> list[pd.DataFrame]:
+    """Do localize_server_index() for the frame of each tag, once for tags that share an index."""
+    index: pd.Index | None = None
+    local, guess = cast(pd.DatetimeIndex, None), False
+    result = []
+    for frame in frames:
+        if isinstance(frame.index, pd.DatetimeIndex):
+            if frame.index is not index:
+                index = frame.index
+                local, guess = _server_time_index(index, server_tz, repeats, until)
+            frame = frame.set_axis(local, axis=0)
+            if guess and guessed is not None:
+                guessed.append(str(frame.columns[0]))
+        result.append(frame)
+    return result
+
+
+def _server_time_index(
+    index: pd.DatetimeIndex,
+    server_tz: str | tzinfo | None,
+    repeats: bool,
+    until: pd.Timestamp | None,
+) -> tuple[pd.DatetimeIndex, bool]:
+    """Return the times of a tag in server local time, and whether any offset is a guess."""
+    guess = False
     if index.tz is not None:
         index = index.tz_localize(None)
     if server_tz is not None:
@@ -410,8 +444,4 @@ def localize_server_index(
             # error is raised again by the calls below
             in_first, guess = _first_pass(index, server_tz, repeats=repeats, until=until)
             index = index.tz_localize(server_tz, ambiguous=in_first, nonexistent="shift_forward")
-            if guess and guessed is not None:
-                guessed.append(str(df.columns[0]))
-    df = df.copy()
-    df.index = index
-    return df
+    return index, guess
