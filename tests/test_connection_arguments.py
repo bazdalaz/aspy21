@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import ssl
 import traceback
@@ -253,3 +254,14 @@ def test_verify_ssl_with_a_certificate_points_to_http_client(value):
         assert message == error_of(
             TypeError, AspenClient, BASE_URL, verify_ssl=value, http_client=http
         )
+
+
+# --- Copies
+
+
+@pytest.mark.parametrize("copy_client", [copy.copy, copy.deepcopy])
+def test_client_cannot_be_copied(copy_client):
+    with AspenClient(BASE_URL, auth=("svc", PASSWORD), datasource="IP21") as client:
+        for value in (client, [client] if copy_client is copy.deepcopy else client):
+            message = error_of(TypeError, copy_client, value)
+            assert message == "AspenClient cannot be copied; create a new client"

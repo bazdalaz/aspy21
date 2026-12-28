@@ -8,7 +8,7 @@ import logging
 import numbers
 import os
 import ssl
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, overload
 
 import httpx
 import pandas as pd
@@ -185,6 +185,8 @@ class AspenClient:
     or server_timezone while other threads use the client is not supported. As a
     best-effort guard, a call skips caching its result when it sees such a change, but
     it misses a change that is reverted before the call ends.
+
+    A client cannot be copied: copy.copy() and copy.deepcopy() raise TypeError.
     """
 
     def __init__(
@@ -486,6 +488,14 @@ class AspenClient:
         for reader in self._readers:
             for name, value in settings.items():
                 setattr(reader, name, value)
+
+    def __copy__(self) -> NoReturn:
+        """Refuse to copy: a copy would share its readers and connections with the original."""
+        raise TypeError("AspenClient cannot be copied; create a new client")
+
+    def __deepcopy__(self, memo: dict) -> NoReturn:
+        """Refuse to copy, see __copy__."""
+        self.__copy__()
 
     def __enter__(self) -> Self:
         """Enter context manager.
