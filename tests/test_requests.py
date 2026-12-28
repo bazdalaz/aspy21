@@ -271,6 +271,30 @@ def test_a_run_of_stars_is_sent_as_one(sent, mock_api, pattern, browse, like):
     assert f"name like '{like}'" in sql if like else "name like" not in sql
 
 
+@pytest.mark.parametrize(
+    ("defaults", "others"),
+    [
+        ({}, b""),
+        ({"key": "a&b=c *", "tag": "X"}, b"&key=a%26b%3Dc%20*"),
+        ({"k y": "\u00e9+#%2A"}, b"&k%20y=%C3%A9%2B%23%252A"),
+    ],
+)
+def test_raw_browse_query_with_retry_auth_and_hooks(mock_api, defaults, others):
+    """IP.21 needs the * itself. Everything else is as in any other request."""
+    route = mock_api.get(url__startswith=f"{BASE_URL}/Browse")
+    route.mock(side_effect=[httpx.Response(503), httpx.Response(200, json={"data": {"tags": []}})])
+    hooked: list[bytes] = []
+    hooks = {"request": [lambda request: hooked.append(request.url.query)]}
+    with httpx.Client(params=defaults, auth=AUTH, event_hooks=hooks) as http:
+        AspenClient(BASE_URL, datasource="A B", http_client=http).search("T #?1*", limit=7)
+
+    query = b"dataSource=A%20B&tag=T%20%23*1*&max=10000&getTrendable=0" + others
+    assert hooked == [query, query]
+    for call in mock_api.calls:
+        assert call.request.url.query == query
+        assert call.request.headers["Authorization"] == AUTHORIZATION
+
+
 def test_browse_without_default_params_keeps_the_star(sent, mock_api):
     with client() as c:
         c.search("T #*", limit=7)

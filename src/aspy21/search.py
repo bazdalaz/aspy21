@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import urllib.parse
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +39,11 @@ DESCRIPTION_CHUNK = 500
 FoundTag = tuple[str, str]
 
 
+def _encode(params: Iterable[tuple[str, str | int]]) -> str:
+    """Encode a query. The * of a pattern stays: the server does not read %2A as one."""
+    return urllib.parse.urlencode(list(params), safe="*", quote_via=urllib.parse.quote)
+
+
 @dataclass(frozen=True)
 class SearchServer:
     """The server a search asks, and how its requests are sent."""
@@ -55,15 +61,21 @@ class SearchServer:
 
     def browse(self, params: dict[str, str | int]) -> httpx.Response:
         """Send a query to the Browse endpoint, repeating it after transient failures."""
-        # Encoded by hand, to keep the * of the pattern
-        query = urllib.parse.urlencode(params, safe="*", quote_via=urllib.parse.quote)
-        url = f"{self.base_url}/Browse?{query}"
-        logger.info(f"Browse request: GET {url}")
+        url = f"{self.base_url}/Browse"
+        logger.info(f"Browse request: GET {url}?{_encode(params.items())}")
         logger.debug(f"Query params: {params}")
-        # The default params of the client would replace the query in the URL. Given like this,
-        # they are sent as well, except those with a name used here
-        merged: dict[str, Any] = {"params": params} if self.http_client.params else {}
-        return send(self.http_client, "GET", url, retries=self.retries, auth=self.auth, **merged)
+        # httpx would replace the query with the default params of the client, or encode the *
+        defaults = self.http_client.params.multi_items()
+        others = [(name, value) for name, value in defaults if name not in params]
+        query = _encode([*params.items(), *others]).encode("ascii")
+        return send(
+            self.http_client,
+            "GET",
+            url,
+            retries=self.retries,
+            auth=self.auth,
+            raw_query=query,
+        )
 
     def post_sql(self, xml: str) -> httpx.Response:
         """Send a query to the SQL endpoint, repeating it after transient failures."""

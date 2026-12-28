@@ -93,6 +93,7 @@ def send(
     retries: int,
     auth: httpx.Auth | None = None,
     fallback_auth: httpx.Auth | None = None,
+    raw_query: bytes | None = None,
     **kwargs: Any,
 ) -> httpx.Response:
     """Send a request, repeating it after transient failures.
@@ -106,6 +107,8 @@ def send(
             use the same credentials even if the client's auth is replaced meanwhile
         fallback_auth: Sent when the client has no auth of its own: credentials taken
             from base_url for a provided http_client
+        raw_query: Encoded query, sent as it is in place of the one that httpx builds from
+            the URL and the default params of the client
         **kwargs: Passed to httpx.Client.request()
 
     Returns:
@@ -122,7 +125,15 @@ def send(
         kwargs["auth"] = fallback_auth
 
     def attempt() -> httpx.Response:
-        response = client.request(method, url, **kwargs)
+        if raw_query is None:
+            response = client.request(method, url, **kwargs)
+        else:
+            # What client.request() does, with the URL corrected in between
+            options = dict(kwargs)
+            send_auth = options.pop("auth", httpx.USE_CLIENT_DEFAULT)
+            request = client.build_request(method, url, **options)
+            request.url = request.url.copy_with(query=raw_query)
+            response = client.send(request, auth=send_auth)
         # The body has been read, but the response and its used network stream refer to each
         # other: without this line, large replies stay in memory until the garbage collector runs
         response.stream = httpx.ByteStream(b"")
