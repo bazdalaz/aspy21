@@ -264,11 +264,14 @@ def to_server_time(
     return dt if server_tz is None else _after_skipped_hour(dt, server_tz)
 
 
+def current_time(server_tz: str | tzinfo | None) -> pd.Timestamp:
+    """Return the current time in server_tz, or the naive time of this machine without it."""
+    return pd.Timestamp.now(tz=server_tz)
+
+
 def server_now(server_tz: str | tzinfo | None) -> pd.Timestamp:
-    """Return the current time as naive server-local wall-clock time."""
-    if server_tz is None:
-        return pd.Timestamp.now()
-    return pd.Timestamp.now(tz=server_tz).tz_localize(None)
+    """Return the current time as naive server-local wall-clock time, as queries use it."""
+    return current_time(server_tz).replace(tzinfo=None)
 
 
 def _first_pass(

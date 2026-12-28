@@ -45,6 +45,7 @@ from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
     check_bound,
     check_timezone,
+    current_time,
     localize_server_index,
     repeated_hour,
     server_now,
@@ -607,7 +608,11 @@ class AspenClient:
             # IP.21 archives values late (store-and-forward, compression), so only
             # reads ending before the settle margin are final
             margin = self._cache.config.historical_after if self._cache else 0
-            return end_dt < (server_now(self.server_timezone) - pd.Timedelta(seconds=margin))
+            if self.server_timezone is not None:
+                # Moments, not wall-clock times: an hour is missing or repeated between
+                # them after a clock change. The later of two possible ends is the safe one
+                end_dt = end_dt.tz_localize(self.server_timezone, ambiguous=False)
+            return end_dt < current_time(self.server_timezone) - pd.Timedelta(seconds=margin)
         except (ValueError, TypeError):
             # If we can't parse, assume not historical to be safe
             return False
@@ -1212,15 +1217,12 @@ class AspenClient:
             raise ValueError(f"No reader available for read_type={effective_read_type}")
 
         guessed: list[str] = []
-        frames = [
-            localize_server_index(
-                frame,
-                self.server_timezone,
-                repeats=effective_read_type == ReaderType.RAW,
-                guessed=guessed,
-            )
-            for frame in frames
-        ]
+        if range_start is not None:  # a snapshot has its time zone already
+            repeats = effective_read_type == ReaderType.RAW
+            frames = [
+                localize_server_index(frame, self.server_timezone, repeats=repeats, guessed=guessed)
+                for frame in frames
+            ]
         if guessed:
             note = _guessed_offset_warning(guessed)
             logger.warning(note)

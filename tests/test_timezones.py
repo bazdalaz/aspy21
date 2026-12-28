@@ -453,3 +453,52 @@ def test_no_warning_for_hourly_interpolated_values(mock_api, caplog):
 
     assert [r["timestamp"][-6:] for r in records] == ["+02:00", "+02:00", "+01:00", "+01:00"]
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize(
+    ("now", "timestamp"),
+    [
+        ("2026-10-25T00:30:00Z", "2026-10-25T02:30:00+02:00"),
+        ("2026-10-25T01:30:00Z", "2026-10-25T02:30:00+01:00"),
+    ],
+)
+def test_snapshot_in_the_repeated_hour(mock_api, monkeypatch, caplog, now, timestamp):
+    monkeypatch.setattr(pd.Timestamp, "now", lambda tz=None: pd.Timestamp(now).tz_convert(tz))
+    row = {"name": "T1", "name->ip_input_value": 8.16}
+    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[row]))
+
+    with AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as c:
+        caplog.clear()
+        (record,) = c.read(["T1"])
+        df = c.read(["T1"], output=OutputFormat.DATAFRAME)
+
+    assert record["timestamp"] == timestamp
+    assert str(df.index[0]) == timestamp.replace("T", " ")
+    assert "one hour off" not in caplog.text
+
+
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize(
+    ("now", "end", "cached"),
+    [
+        # 30 minutes ago, and 90 on the clock
+        ("2026-03-29T01:15:00Z", "2026-03-29 01:45", False),
+        ("2026-03-29T01:46:00Z", "2026-03-29 01:45", True),
+        # 80 minutes ago, and 20 on the clock
+        ("2026-10-25T01:10:00Z", "2026-10-25 01:50", True),
+        # 30 minutes or 90: the server does not say
+        ("2026-10-25T02:00:00Z", "2026-10-25 02:30", False),
+        ("2026-10-25T02:31:00Z", "2026-10-25 02:30", True),
+    ],
+)
+def test_time_since_the_end_is_real_time(mock_api, monkeypatch, now, end, cached):
+    """A read is cached if it ended an hour ago (historical_after), also after a clock change."""
+    monkeypatch.setattr(pd.Timestamp, "now", lambda tz=None: pd.Timestamp(now).tz_convert(tz))
+    row = {"ts": f"{end[:10]}T00:30:00.000000Z", "name": "T1", "value": 1.0}
+    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[row]))
+
+    with AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin", cache=True) as c:
+        for _ in range(2):
+            c.read(["T1"], start=end[:10], end=end, read_type=ReaderType.RAW)
+
+    assert route.call_count == (1 if cached else 2)
