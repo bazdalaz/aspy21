@@ -5,19 +5,22 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import numbers
 import os
-from typing import TYPE_CHECKING, Literal, overload
+import ssl
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import httpx
+import numpy as np
 import pandas as pd
 
 from .arguments import (
+    _check_pattern,
     _coerce_interval,
     _coerce_limit,
     _coerce_max_tags,
     _reject_column_clash,
     _reject_long_names,
-    _reject_str_tags,
     _tag_list,
     _unique_tags,
 )
@@ -25,8 +28,10 @@ from .auth import (
     _NO_AUTH,
     _auth_identity,
     _basic_identity,
+    _check_auth,
     _object_token,
     _origin,
+    _parse_base_url,
     _split_url_credentials,
 )
 from .cache import AspenCache, CacheConfig
@@ -45,7 +50,6 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    import ssl
     from datetime import tzinfo
     from typing import Self
 
@@ -62,6 +66,10 @@ _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
 
 _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG)
 
+# Longest wait for a connection, in seconds. Connecting takes milliseconds, so a server that
+# does not answer is noticed early, also with a long timeout for slow queries
+_CONNECT_TIMEOUT = 10.0
+
 
 @functools.cache
 def _default_ssl_context() -> ssl.SSLContext:
@@ -69,12 +77,76 @@ def _default_ssl_context() -> ssl.SSLContext:
 
     httpx builds a new context for every client and loads the certifi bundle each time,
     which takes about 0.5 s on Windows. SSL_CERT_FILE and SSL_CERT_DIR are read when the
-    first client is created.
+    first client with an https:// base_url is created, or at the first https:// connection
+    of another client.
     """
     return httpx.create_ssl_context()
 
 
-def configure_logging(level: str | None = None) -> None:
+class _LazyContext(ssl.SSLContext):
+    """Stands for the shared context and builds it at the first https:// connection.
+
+    For clients with an http:// base_url, which need no certificates unless base_url changes
+    or their Auth object asks an https:// server for a token. Every connection is made by the
+    shared context, with its checks. This context has no certificates of its own and requires
+    them (PROTOCOL_TLS_CLIENT), so it would refuse a connection made with it directly.
+    """
+
+    def set_alpn_protocols(self, *args: Any, **kwargs: Any) -> None:
+        _default_ssl_context().set_alpn_protocols(*args, **kwargs)
+
+    def wrap_socket(self, *args: Any, **kwargs: Any) -> ssl.SSLSocket:
+        return _default_ssl_context().wrap_socket(*args, **kwargs)
+
+    def wrap_bio(self, *args: Any, **kwargs: Any) -> ssl.SSLObject:
+        return _default_ssl_context().wrap_bio(*args, **kwargs)
+
+
+def _checking_context(base_url: str) -> ssl.SSLContext:
+    """Return the context of a client that checks certificates."""
+    # A library such as truststore may have replaced ssl.SSLContext since this module was
+    # imported; httpx 0.27 accepts only contexts of the current class
+    replaced = not issubclass(_LazyContext, ssl.SSLContext)
+    if replaced or httpx.URL(base_url).scheme == "https":
+        return _default_ssl_context()
+    return _LazyContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _limit_connecting(timeout: Any) -> Any:
+    """Return a timeout in seconds with a limit for connecting; other kinds as they are."""
+    if isinstance(timeout, numbers.Real):
+        seconds = float(timeout)
+        return httpx.Timeout(seconds, connect=min(seconds, _CONNECT_TIMEOUT))
+    return timeout
+
+
+def _check_verify_ssl(verify_ssl: object) -> bool:
+    """Return verify_ssl as a bool; raise TypeError unless it is one (or a numpy bool).
+
+    Other values would turn certificate checks off (None, "", 0) or be dropped (a file).
+    """
+    if isinstance(verify_ssl, (bool, np.bool_)):
+        return bool(verify_ssl)
+    message = f"verify_ssl must be True or False, got {type(verify_ssl).__name__}"
+    if isinstance(verify_ssl, (str, os.PathLike, ssl.SSLContext)):
+        message += (
+            "; for your own certificates pass http_client=httpx.Client(verify=context) with "
+            "context = ssl.create_default_context(cafile=...)"
+        )
+    raise TypeError(message)
+
+
+def _level_number(level: str | int) -> int | None:
+    """Return the number of a logging level, or None if there is no such level."""
+    if isinstance(level, bool):
+        return None
+    if isinstance(level, int):
+        return level
+    # Names added with logging.addLevelName() are known as well
+    return logging.getLevelNamesMapping().get(level.upper()) if isinstance(level, str) else None
+
+
+def configure_logging(level: str | int | None = None) -> None:
     """Configure logging level for aspy21 library.
 
     Applies to every aspy21 module (client, readers, retries, cache), not only the client.
@@ -90,14 +162,27 @@ def configure_logging(level: str | None = None) -> None:
     instead: ``logging.getLogger("aspy21").setLevel(logging.INFO)``.
 
     Args:
-        level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).
-               If None, reads from ASPEN_LOG_LEVEL environment variable.
-               Defaults to WARNING if not set.
-    """
-    if level is None:
-        level = os.getenv("ASPEN_LOG_LEVEL", "WARNING")
+        level: Logging level: a name (DEBUG, INFO, WARNING, ERROR, CRITICAL) in any letter
+               case, or a number such as logging.INFO. If None, reads the name from the
+               ASPEN_LOG_LEVEL environment variable. Defaults to WARNING if that is not set
+               or empty, and with a logged warning if it is not a known level.
 
-    numeric_level = getattr(logging, level.upper(), logging.WARNING)
+    Raises:
+        ValueError: If level is not a known level
+    """
+    unknown = ""
+    if level is None:
+        name = os.getenv("ASPEN_LOG_LEVEL", "").strip()
+        numeric_level = _level_number(name or "WARNING")
+        if numeric_level is None:
+            # The environment is not under the control of the caller: no error
+            numeric_level, unknown = logging.WARNING, name
+    else:
+        numeric_level = _level_number(level)
+        if numeric_level is None:
+            raise ValueError(
+                f"level must be DEBUG, INFO, WARNING, ERROR, CRITICAL or a number, got {level!r}"
+            )
     package_logger = logging.getLogger("aspy21")
     package_logger.setLevel(numeric_level)
 
@@ -109,6 +194,8 @@ def configure_logging(level: str | None = None) -> None:
         )
         handler.setFormatter(formatter)
         package_logger.addHandler(handler)
+    if unknown:
+        logger.warning(f"ASPEN_LOG_LEVEL={unknown!r} is not a known level; using WARNING")
 
 
 class AspenClient:
@@ -127,6 +214,9 @@ class AspenClient:
     or server_timezone while other threads use the client is not supported. As a
     best-effort guard, a call skips caching its result when it sees such a change, but
     it misses a change that is reverted before the call ends.
+
+    A client cannot be copied or pickled: copy.copy(), copy.deepcopy() and pickle raise
+    TypeError, unless a subclass handles its state itself.
     """
 
     def __init__(
@@ -134,7 +224,7 @@ class AspenClient:
         base_url: str,
         *,
         auth: Auth | tuple[str, str] | None = None,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT,
         verify_ssl: bool = True,
         datasource: str | None = None,
         http_client: httpx.Client | None = None,
@@ -146,15 +236,21 @@ class AspenClient:
 
         Args:
             base_url: URL of the ProcessData REST API, ending in AtProcessDataREST.dll,
-                e.g. "https://server/ProcessData/AtProcessDataREST.dll"
-            auth: Authentication as (username, password) tuple or httpx Auth object.
+                e.g. "https://server/ProcessData/AtProcessDataREST.dll". Must start with
+                http:// or https://
+            auth: Authentication as (username, password) tuple of two strings, which may
+                  be empty, or httpx Auth object.
                   If None, no authentication is used. Credentials in base_url
-                  (http://user:password@server/...) are removed from the URL, so they
+                  (http://user:password@server/..., with special characters such as
+                  / ? # percent-encoded) are removed from the URL, so they
                   never appear in log messages or cache keys, and used as the tuple
                   when auth is not given (auth takes precedence, as in httpx). With a
                   provided http_client they are sent when it has no auth of its own.
-            timeout: Request timeout in seconds (default: 30.0)
-            verify_ssl: Whether to verify SSL certificates (default: True)
+            timeout: Request timeout in seconds (default: 30.0). Each attempt to connect
+                takes at most 10 of them, so a server that cannot be reached is noticed
+                early. An httpx.Timeout or None (no limit) is used as given
+            verify_ssl: Whether to verify SSL certificates (default: True). Only True or
+                False: for a server with a company certificate see the last example
             datasource: IP.21 datasource name, e.g. "IP21". Required: read() and
                 search() raise ValueError without it.
             http_client: Optional httpx.Client instance. If None, creates a new client.
@@ -173,7 +269,9 @@ class AspenClient:
                 - None: Return naive server-local timestamps (default). Timezone-aware
                   start/end values are converted to this machine's local zone.
                 - Zone name or tzinfo: Return timestamps in that zone, and convert
-                  timezone-aware start/end values to it.
+                  timezone-aware start/end values to it. pandas must be able to use the
+                  tzinfo: zoneinfo.ZoneInfo and datetime.timezone work, zones of
+                  dateutil.tz.gettz() only with some versions.
             retries: How many times to repeat a request after a transient failure
                 (default: 2, so up to 3 attempts; 0 disables retries). Connection errors,
                 connect timeouts and HTTP 429/502/503/504 are retried with exponential
@@ -192,8 +290,12 @@ class AspenClient:
         plain http:// base_url, in clear text; also when base_url is changed to one.
 
         Raises:
-            ValueError: If retries is negative or server_timezone is not a known zone
-            TypeError: If cache is not None, a bool, a CacheConfig or an AspenCache
+            ValueError: If base_url is not an http or https URL with a host, or has
+                credentials with special characters that are not percent-encoded; if
+                retries is negative or server_timezone is not a zone that pandas can use
+            TypeError: If auth is not None, a tuple of two strings or an httpx.Auth
+                object; if verify_ssl is not True or False; if cache is not
+                None, a bool, a CacheConfig or an AspenCache
 
         Examples:
             Using context manager with authentication:
@@ -215,15 +317,20 @@ class AspenClient:
             ... ) as client:
             ...     tags = client.search("TEMP*")
 
-            With custom HTTP client (timeout, verify_ssl and auth are set on it):
+            With custom HTTP client, here to trust the certificate file of a company
+            (timeout, certificate checks and auth are set on it):
 
-            >>> http = httpx.Client(timeout=60.0, verify=False, auth=("user", "pass"))
+            >>> import ssl
+            >>> context = ssl.create_default_context(cafile="company-ca.pem")
+            >>> http = httpx.Client(timeout=60.0, verify=context, auth=("user", "pass"))
             >>> aspen = AspenClient(
             ...     "https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
             ...     datasource="IP21",
             ...     http_client=http,
             ... )
         """
+        _check_auth(auth)
+        verify_ssl = _check_verify_ssl(verify_ssl)
         base_url, url_credentials = _split_url_credentials(base_url)
         # Sent by a provided http_client that has no auth of its own, as httpx would
         self._url_credentials: tuple[str, str] | None = None
@@ -261,8 +368,10 @@ class AspenClient:
         # Support dependency injection of HTTP client
         self._owns_client = http_client is None
         if http_client is None:
-            verify = _default_ssl_context() if verify_ssl else False
-            self._client = httpx.Client(timeout=timeout, verify=verify, auth=auth)
+            verify = _checking_context(self.base_url) if verify_ssl else False
+            self._client = httpx.Client(
+                timeout=_limit_connecting(timeout), verify=verify, auth=auth
+            )
             if not verify_ssl:
                 logger.warning("SSL certificate verification is disabled (verify_ssl=False)")
         else:
@@ -337,7 +446,7 @@ class AspenClient:
     def base_url(self, value: str) -> None:
         # Credentials in the URL are only taken apart at init, where they become auth;
         # the message leaves out the URL, which would show the password
-        url = httpx.URL(value)
+        url = _parse_base_url(value)
         if url.userinfo:
             raise ValueError(
                 "base_url must not contain credentials when changed after creation; "
@@ -411,6 +520,18 @@ class AspenClient:
         for reader in self._readers:
             for name, value in settings.items():
                 setattr(reader, name, value)
+
+    def __getstate__(self) -> object:
+        """Refuse to copy or pickle: a copy would share its readers with the original.
+
+        copy.copy(), copy.deepcopy() and pickle all ask for the state here, unless a subclass
+        has methods of its own for them. One that handles the state itself gets it.
+        """
+        hooks = ("__getstate__", "__setstate__", "__reduce__", "__reduce_ex__")
+        cls = type(self)
+        if all(getattr(cls, name, None) is getattr(AspenClient, name, None) for name in hooks):
+            raise TypeError(f"{cls.__name__} cannot be copied or pickled; create a new client")
+        return super().__getstate__()
 
     def __enter__(self) -> Self:
         """Enter context manager.
@@ -610,9 +731,11 @@ class AspenClient:
             Number of entries invalidated
 
         Raises:
-            ValueError: If tags is a string
+            ValueError: If tags is a string or not iterable, or an item is not a non-empty
+                string, as in read()
         """
-        _reject_str_tags(tags)
+        if tags is not None:
+            tags = _tag_list(tags)
         if tags is None and start is None and end is None:
             return self.clear_cache()
         if not self._cache:
@@ -1136,10 +1259,13 @@ class AspenClient:
     def _check_search_args(
         self,
         *,
+        tag: str,
+        description: str | None,
         start: str | None,
         end: str | None,
         interval: float | None,
         read_type: ReaderType,
+        output: OutputFormat,
         limit: float,
         max_tags: float | None,
     ) -> tuple[int, int | None]:
@@ -1158,8 +1284,16 @@ class AspenClient:
                 "AspenClient(base_url=..., datasource='your_datasource')"
             )
 
+        _check_pattern("tag", tag)
+        if description is not None:
+            _check_pattern("description", description)
         limit = _coerce_limit(limit)
         max_tags = _coerce_max_tags(max_tags)
+        if read_type == ReaderType.SNAPSHOT:
+            raise ValueError(
+                "search() does not read SNAPSHOT values; for current values pass the tags "
+                "of a search without start and read_type to read()"
+            )
         if start is None:
             if end is not None:
                 raise ValueError("end requires start; give start to read data for the tags")
@@ -1167,6 +1301,15 @@ class AspenClient:
                 raise ValueError(
                     "max_tags applies to hybrid mode (with start); use limit to cap a search"
                 )
+            for name, given in (
+                ("interval", interval is not None),
+                ("read_type", read_type != ReaderType.INT),
+                ("output", output != OutputFormat.JSON),
+            ):
+                if given:
+                    raise ValueError(
+                        f"{name} applies to hybrid mode; give start to read data for the tags"
+                    )
         else:
             # Hybrid mode: check the read arguments before searching. Only for checking:
             # the read resolves them again (an omitted end becomes the time of the read,
@@ -1281,13 +1424,13 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
-        max_tags: float | None = None,
+        max_tags: None = None,
         start: None = None,
-        end: str | None = None,
-        interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
+        end: None = None,
+        interval: None = None,
+        read_type: Literal[ReaderType.INT] = ReaderType.INT,
         include: Literal[IncludeFields.NONE, IncludeFields.STATUS] = IncludeFields.NONE,
-        output: OutputFormat = OutputFormat.JSON,
+        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
     ) -> list[str]: ...
 
     @overload
@@ -1298,13 +1441,13 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
-        max_tags: float | None = None,
+        max_tags: None = None,
         start: None = None,
-        end: str | None = None,
-        interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
+        end: None = None,
+        interval: None = None,
+        read_type: Literal[ReaderType.INT] = ReaderType.INT,
         include: Literal[IncludeFields.DESCRIPTION, IncludeFields.ALL],
-        output: OutputFormat = OutputFormat.JSON,
+        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
@@ -1315,8 +1458,25 @@ class AspenClient:
         description: str | None = None,
         case_sensitive: bool = False,
         limit: float = 10_000,
+        max_tags: None = None,
+        start: None = None,
+        end: None = None,
+        interval: None = None,
+        read_type: Literal[ReaderType.INT] = ReaderType.INT,
+        include: IncludeFields = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+    ) -> list[dict] | list[str]: ...
+
+    @overload
+    def search(
+        self,
+        tag: str = "*",
+        *,
+        description: str | None = None,
+        case_sensitive: bool = False,
+        limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | None = None,
+        start: str | None,
         end: str | None = None,
         interval: float | None = None,
         read_type: ReaderType = ReaderType.INT,
@@ -1401,9 +1561,10 @@ class AspenClient:
             start: Start timestamp for data retrieval. When provided, triggers hybrid mode.
             end: End timestamp for data retrieval. If omitted, defaults to current time.
                 Requires start.
-            interval: Interval in seconds for INT and aggregate reads (see read()). Whole
-                seconds; a float must be a whole number.
-            read_type: Type of data retrieval in hybrid mode (default: INT); see read().
+            interval: Hybrid mode only: interval in seconds for INT and aggregate reads (see
+                read()). Whole seconds; a float must be a whole number.
+            read_type: Hybrid mode only: type of data retrieval (default: INT); see read().
+                Not SNAPSHOT: pass the tags of a search without start to read() instead.
             include: Field inclusion options (default: NONE).
                     In search-only mode, DESCRIPTION or ALL returns descriptions with
                     the tag names (a tag name search fetches them with one extra SQL
@@ -1411,7 +1572,7 @@ class AspenClient:
                     rights, the tags are returned with empty descriptions, a warning is
                     logged and the result is not cached). In hybrid mode, the fields
                     added to the data (see read()).
-            output: Output format in hybrid mode (default: JSON).
+            output: Hybrid mode only: output format (default: JSON).
 
                    - JSON: Return as list of dictionaries
                    - DATAFRAME: Return as pandas DataFrame
@@ -1431,10 +1592,12 @@ class AspenClient:
             - An empty list or DataFrame when no tags match
 
         Raises:
-            ValueError: If datasource is not configured; if read_type, include or output is
-                not a value of its enum (plain strings such as "DESCRIPTION" are accepted);
-                if limit is not a whole number of at least 1; if end is given without start; in
-                hybrid mode, for the invalid read arguments listed in read(). Raised before
+            ValueError: If datasource is not configured; if tag or description is not a
+                string; if read_type, include or output is not a value of its enum (plain
+                strings such as "DESCRIPTION" are accepted); if limit is not a whole number
+                of at least 1; if end, max_tags, interval, or another read_type or output than
+                the default is given without start; if read_type is SNAPSHOT; in hybrid mode, for
+                the invalid read arguments listed in read(). Raised before
                 any request, except when a status or description column of a DataFrame
                 would have the name of another tag found, or a tag found by name (without
                 description) has a name longer than 256 characters: that is only known after
@@ -1477,10 +1640,13 @@ class AspenClient:
         output = OutputFormat(output)
 
         limit, max_tags = self._check_search_args(
+            tag=tag,
+            description=description,
             start=start,
             end=end,
             interval=interval,
             read_type=read_type,
+            output=output,
             limit=limit,
             max_tags=max_tags,
         )

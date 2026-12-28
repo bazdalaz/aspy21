@@ -58,6 +58,14 @@ def _coerce_limit(limit: object) -> int:
     return number
 
 
+def _check_pattern(name: str, pattern: object) -> None:
+    """Raise ValueError unless a search pattern is text; name is the argument to report."""
+    if not isinstance(pattern, str):
+        kind = type(pattern).__name__
+        # ValueError, like the other argument checks (see _reject_str_tags)
+        raise ValueError(f"{name} must be a string, got {kind}")  # noqa: TRY004
+
+
 def _reject_str_tags(tags: object) -> None:
     """Raise ValueError for a single string, which would be read as one tag per character."""
     if isinstance(tags, str):
@@ -68,7 +76,7 @@ def _reject_str_tags(tags: object) -> None:
 
 
 def _tag_list(tags: object) -> list[str]:
-    """Return the tags argument of read() as a list of plain strings.
+    """Return the tags argument of read() or invalidate_cache() as a list of plain strings.
 
     Any iterable of names is accepted (list, pandas Index, numpy array, generator) and is
     iterated once.

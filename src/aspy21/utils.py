@@ -46,13 +46,20 @@ def tag_key(name: object) -> str:
 
 
 def check_timezone(server_tz: str | tzinfo | None) -> None:
-    """Raise ValueError if server_tz is not a valid time zone."""
+    """Raise ValueError if server_tz is not a time zone that pandas can use in a read."""
     if server_tz is None:
         return
     try:
+        # As localize_server_index() does. Depending on its version, pandas takes zones of
+        # dateutil.tz.gettz() for a single time but not for an index. The index comes first:
+        # with such a zone, pandas 2 prints an ignored error in Timestamp.now()
+        pd.DatetimeIndex(["2025-01-01"]).tz_localize(server_tz)
         pd.Timestamp.now(tz=server_tz)
     except Exception as e:
-        raise ValueError(f"Invalid server_timezone: {server_tz!r}") from e
+        raise ValueError(
+            f"Invalid server_timezone: {server_tz!r}. Use a zone name such as "
+            '"Europe/Berlin", a zoneinfo.ZoneInfo or a datetime.timezone'
+        ) from e
 
 
 def to_server_time(value: str | datetime, server_tz: str | tzinfo | None) -> pd.Timestamp:

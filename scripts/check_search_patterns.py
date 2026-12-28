@@ -16,7 +16,6 @@ Usage:
 from __future__ import annotations
 
 import json
-import os
 import sys
 import urllib.parse
 
@@ -69,7 +68,7 @@ def main() -> int:
         print(f"ERROR: {settings}")
         return 1
     r, datasource = Report(settings), settings.datasource
-    r.start_logging(os.getenv("ASPEN_LOG_LEVEL") or "ERROR")
+    r.start_logging(default="ERROR")
     tag = next((t for t in settings.tags if "_" in t), settings.tags[0])
 
     r.emit(f"Server host: {settings.host}")

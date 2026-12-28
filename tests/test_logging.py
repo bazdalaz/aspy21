@@ -58,6 +58,57 @@ def test_configure_logging_default(package_logger, monkeypatch):
     assert package_logger.level == logging.WARNING
 
 
+@pytest.mark.parametrize(
+    ("level", "number"),
+    [
+        ("info", logging.INFO),
+        ("Critical", logging.CRITICAL),
+        ("WARN", logging.WARNING),
+        ("FATAL", logging.CRITICAL),
+        ("NOTSET", logging.NOTSET),
+        (logging.DEBUG, logging.DEBUG),
+        (15, 15),
+        (0, 0),
+    ],
+)
+def test_configure_logging_known_levels(package_logger, monkeypatch, level, number):
+    monkeypatch.setenv("ASPEN_LOG_LEVEL", "ERROR")  # an argument wins, also 0
+    configure_logging(level)
+    assert package_logger.level == number
+
+
+@pytest.mark.parametrize(
+    "level", ["VERBOSE", "", "10", " INFO", "BASIC_FORMAT", True, 1.5, b"INFO"]
+)
+def test_configure_logging_unknown_level(package_logger, level):
+    bare_root()
+    package_logger.setLevel(logging.ERROR)
+    with pytest.raises(ValueError, match="level must be DEBUG, INFO"):
+        configure_logging(level)
+    # Nothing was changed
+    assert package_logger.level == logging.ERROR
+    assert package_logger.handlers == []
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_empty_level_in_environment_counts_as_not_set(package_logger, monkeypatch, capsys, value):
+    bare_root()
+    monkeypatch.setenv("ASPEN_LOG_LEVEL", value)
+    configure_logging()
+    assert package_logger.level == logging.WARNING
+    assert capsys.readouterr().err == ""
+
+
+def test_unknown_level_in_environment_warns(package_logger, monkeypatch, capsys):
+    """An environment variable must not stop an application."""
+    bare_root()
+    monkeypatch.setenv("ASPEN_LOG_LEVEL", "verbose")
+    configure_logging()
+    assert package_logger.level == logging.WARNING
+    err = capsys.readouterr().err
+    assert "WARNING - ASPEN_LOG_LEVEL='verbose' is not a known level; using WARNING" in err
+
+
 def test_configure_logging_handler_format(package_logger):
     """Test that handler has correct format."""
     bare_root()

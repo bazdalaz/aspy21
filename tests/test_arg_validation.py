@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import respx
 
-from aspy21 import AspenClient, ReaderType
+from aspy21 import AspenClient, OutputFormat, ReaderType
 from aspy21.readers import SnapshotReader
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
@@ -233,8 +233,64 @@ class TestSearch:
 
     def test_end_without_start(self, routes):
         with _client() as client, pytest.raises(ValueError, match="end requires start"):
-            client.search(tag="TAG*", end=END)
+            client.search(tag="TAG*", end=END)  # type: ignore[call-overload]
         _assert_no_request(routes)
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("interval", 60),
+            ("interval", 0),
+            ("read_type", ReaderType.RAW),
+            ("read_type", "AVG"),
+            ("output", OutputFormat.DATAFRAME),
+            ("output", "DATAFRAME"),
+        ],
+    )
+    def test_read_arguments_without_start(self, routes, name, value):
+        kwargs: dict[str, Any] = {name: value}
+        with _client() as client, pytest.raises(ValueError, match=f"{name} applies to hybrid"):
+            client.search("TAG*", **kwargs)
+        _assert_no_request(routes)
+
+    def test_default_read_arguments_without_start(self, routes):
+        """The defaults may be given: a caller can pass them on."""
+        with _client() as client:
+            found = client.search(
+                "TAG*",
+                start=None,
+                interval=None,
+                read_type=ReaderType.INT,
+                output=OutputFormat.JSON,
+            )
+        assert found == ["TAG1"]
+
+    @pytest.mark.parametrize("times", [{}, {"start": START}, {"start": START, "end": END}])
+    def test_snapshot(self, routes, times):
+        with _client() as client, pytest.raises(ValueError, match="does not read SNAPSHOT") as e:
+            client.search("TAG*", read_type=ReaderType.SNAPSHOT, **times)
+        assert "read()" in str(e.value)
+        _assert_no_request(routes)
+
+    @pytest.mark.parametrize("name", ["tag", "description"])
+    @pytest.mark.parametrize("times", [{}, {"start": START}])
+    @pytest.mark.parametrize("value", [["TAG*"], ("TAG*",), 5, b"TAG*", np.nan])
+    def test_pattern_that_is_not_text(self, routes, name, times, value):
+        kwargs: dict[str, Any] = {name: value, **times}
+        match = f"^{name} must be a string, got"
+        with _client(cache=True) as client, pytest.raises(ValueError, match=match):
+            client.search(**kwargs)
+        _assert_no_request(routes)
+
+    def test_tag_none(self, routes):
+        tag: Any = None
+        with _client() as client, pytest.raises(ValueError, match="tag must be a string"):
+            client.search(tag)
+        _assert_no_request(routes)
+
+    def test_text_of_numpy_and_no_description(self, routes):
+        with _client() as client:
+            assert client.search(np.str_("TAG*"), description=None) == ["TAG1"]
 
     @pytest.mark.parametrize(
         ("kwargs", "match"),

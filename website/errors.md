@@ -11,7 +11,8 @@ raised as `AspenError`:
   returned a response that could not be read
 
 `AspenError` is a subclass of `ValueError`. Invalid arguments, such as an empty tag list
-or a client without `datasource`, raise a plain `ValueError`.
+or a client without `datasource`, raise a plain `ValueError`. An `auth`, `verify_ssl` or `cache`
+of the wrong type raises `TypeError` when the client is created.
 
 ```python
 from aspy21 import AspenClient, AspenError, OutputFormat
@@ -87,6 +88,8 @@ Requests that fail for a reason likely to pass are repeated, up to `retries` tim
 Between attempts the client waits 0.5s, then 1s, 2s and so on up to 8s. If the server sends
 a `Retry-After` header (in seconds), that wait is used instead, up to 30s. Each retry is
 logged as a warning. When all attempts fail, the error from the last one is raised.
+A server that does not answer at all is reported after about 32 seconds with the default
+settings: three attempts to connect of at most 10 seconds each, and the waits between them.
 
 ```python
 # More attempts for an unreliable network
@@ -109,6 +112,10 @@ from aspy21 import configure_logging
 configure_logging("INFO")  # DEBUG, INFO, WARNING (default), ERROR or CRITICAL
 configure_logging()        # level from the ASPEN_LOG_LEVEL environment variable
 ```
+
+The level can also be a number such as `logging.INFO`. An unknown level raises `ValueError`; in
+`ASPEN_LOG_LEVEL`, it is replaced by `WARNING` and a warning is logged. An empty variable counts
+as not set.
 
 At `DEBUG`, every request is logged with its full SQL query, the tag names and the start
 of each response, including returned values. Don't leave `DEBUG` on where logs are shared

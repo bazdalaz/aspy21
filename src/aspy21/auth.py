@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -64,6 +65,25 @@ def _basic_identity(user: str, password: str) -> str:
     return "basic:" + hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
 
 
+def _check_auth(auth: object) -> None:
+    """Raise TypeError unless auth is None, a (username, password) tuple or an httpx.Auth.
+
+    The message names types only: the value holds a password. Empty strings are valid, and so
+    are bytes, which httpx sends as they are.
+    """
+    if auth is None or isinstance(auth, httpx.Auth):
+        return
+    got = type(auth).__name__
+    if isinstance(auth, tuple):
+        if len(auth) == 2 and all(isinstance(item, (str, bytes)) for item in auth):
+            return
+        got = f"a tuple of ({', '.join(type(item).__name__ for item in auth)})"
+    raise TypeError(
+        "auth must be None, a tuple of two strings (username, password) or an httpx.Auth "
+        f"object, got {got}"
+    )
+
+
 def _auth_identity(auth: Auth | tuple[str, str] | None) -> str | None:
     """Return the cache identity of an auth argument: a digest or an object token."""
     if auth is None:
@@ -73,13 +93,64 @@ def _auth_identity(auth: Auth | tuple[str, str] | None) -> str | None:
     return _object_token(auth)
 
 
+def _parse_base_url(value: object) -> httpx.URL:
+    """Return base_url as a URL; raise ValueError if requests cannot be sent to it.
+
+    The messages never repeat the value, which may hold a password. They are raised outside
+    the except block, so the exception of httpx, which may quote a part of it, is not chained.
+    """
+    if not isinstance(value, str):
+        kind = type(value).__name__
+        raise ValueError(f"base_url must be a string, got {kind}")  # noqa: TRY004
+    url = None
+    # httpx.InvalidURL is not a ValueError; text that cannot be encoded raises one
+    with contextlib.suppress(httpx.InvalidURL, ValueError):
+        url = httpx.URL(value)
+    if _has_unencoded_credentials(value):
+        raise ValueError(
+            "base_url has an @ after the host, as when a password in it contains / ? or #. "
+            "Percent-encode these characters (%2F, %3F, %23) or pass the credentials as auth; "
+            "write an @ that belongs to the path as %40"
+        )
+    if url is None:
+        raise ValueError(
+            "base_url is not a valid URL. Expected e.g. "
+            "https://server/ProcessData/AtProcessDataREST.dll; special characters in "
+            "credentials must be percent-encoded, or pass the credentials as auth"
+        )
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError(
+            "base_url must start with http:// or https:// and a host, e.g. "
+            "https://server/ProcessData/AtProcessDataREST.dll"
+        )
+    return url
+
+
+def _has_unencoded_credentials(base_url: str) -> bool:
+    """Return True if base_url may hold user:password@ that a URL parser does not see.
+
+    An unencoded / ? or # in the user name or password ends the host part of a URL, so the
+    credentials would be taken for the host and the path. Without a colon before the last @
+    there is no password, and a host in brackets is an IPv6 address: then the @ is a part of
+    the path.
+    """
+    rest = base_url.partition("://")[2]
+    before, at, _ = rest.rpartition("@")
+    return (
+        bool(at) and ":" in before and not rest.startswith("[") and bool(set(before) & set("/?#"))
+    )
+
+
 def _split_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
     """Split credentials in base_url (http://user:pass@host/...) off the URL.
 
     Returns the URL without them and the (user, password) tuple, or None if there are
     none, so the password never reaches log messages or cache keys.
+
+    Raises:
+        ValueError: If base_url is not valid (see _parse_base_url)
     """
-    url = httpx.URL(base_url)
+    url = _parse_base_url(base_url)
     if not url.userinfo:
         return base_url, None
     stripped = str(url.copy_with(username=None, password=None))

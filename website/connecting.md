@@ -3,6 +3,8 @@
 A client needs the address of the REST API and the name of the data source. All parameters are
 in the [API reference](api.md#aspy21.AspenClient).
 
+`base_url` must start with `http://` or `https://` and a host; anything else raises `ValueError`.
+
 ## HTTP Basic authentication
 
 ```python
@@ -19,6 +21,9 @@ Basic authentication sends the password with every request. Over a plain `http:/
 base URL it travels in clear text, and the client logs a warning (also for credentials in
 `base_url` and for the auth of a provided `http_client`); use `https://` where the server
 offers it. `verify_ssl=False` also logs a warning.
+
+`auth` is a tuple of two strings, which may be empty, or an `httpx.Auth` object; anything else
+raises `TypeError`.
 
 ## No authentication
 
@@ -47,6 +52,13 @@ with AspenClient(
     pass
 ```
 
+Each attempt to connect takes at most 10 seconds of the `timeout`, so a server that cannot be
+reached is noticed early, also with a long timeout for slow queries. For other limits pass an
+`httpx.Timeout`, such as `httpx.Timeout(300.0, connect=30.0)`; it is used as given.
+
+`verify_ssl` must be `True` or `False`; anything else raises `TypeError`. For a server with a
+company certificate, see the next section.
+
 The [time zone](time-zones.md) of the server, [retries](errors.md#retries) and the
 [cache](caching.md) are described on their own pages.
 
@@ -56,11 +68,34 @@ Pass an `httpx.Client` as `http_client` for settings such as a proxy or a client
 `auth`, `timeout` and `verify_ssl` are not applied to it: set them on the `httpx.Client`. Closing
 the `AspenClient` does not close it.
 
+For example, to trust the certificate file of a company:
+
+```python
+import ssl
+
+context = ssl.create_default_context(cafile="company-ca.pem")
+with (
+    httpx.Client(verify=context, auth=("user", "password"), timeout=60.0) as http,
+    AspenClient(
+        base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
+        datasource="IP21",
+        http_client=http,
+    ) as client,
+):
+    # Your code here
+    pass
+```
+
 ### Credentials in the URL
 
 Credentials in `base_url` (`https://user:password@server/...`) are removed from the URL, so they
 are not logged. They are used when `auth` is not given, or by an `http_client` without auth of its
 own.
+
+Special characters in them must be percent-encoded, for example with
+`urllib.parse.quote(password, safe="")`: a URL with an unencoded `/`, `?` or `#` in the password
+raises `ValueError`. Passing them as `auth` needs no encoding. If the path of the URL contains
+an `@`, write it as `%40`.
 
 ## Changing settings later
 
@@ -70,4 +105,5 @@ A new `base_url` must not contain credentials, and when the credentials came fro
 `base_url` it must stay on the same server (scheme, host and port); otherwise
 `ValueError`.
 `timeout`, `verify_ssl` and `auth` are applied when the HTTP client is created, so
-changing them later has no effect; create a new client instead.
+changing them later has no effect; create a new client instead. A client cannot be copied with
+`copy.copy()` or `copy.deepcopy()`: they raise `TypeError`.
