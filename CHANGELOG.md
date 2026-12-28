@@ -130,6 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   number as time gave a date in 1970
 - An error record between the rows of a reply raises `AspenSqlError`. Before, only the first and the
   last record were checked, and the other rows were returned and cached
+- `search()` with `start`: a tag found whose name holds `]]>` is left out with one warning that names
+  it, and the other tags are read. The whole call raised `ValueError`
 
 ## [0.6.0] - 2026-12-26
 

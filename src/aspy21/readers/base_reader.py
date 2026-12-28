@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from ..errors import AspenSqlError
+from ..log_text import name_some
 from ..retry import send
 from ..utils import tag_key
 
@@ -19,9 +20,6 @@ if TYPE_CHECKING:
     import httpx
 
     from ..models import ReaderType
-
-# How many tags the row limit warning names
-_NAMED_TAGS = 3
 
 # What a reader's parse step returns: frames, tag descriptions, and the number of records
 # the server returned per requested tag (before rows without a value are skipped)
@@ -111,9 +109,7 @@ def _row_limit_warning(cut: list[str], max_rows: int, by_tag: dict[str, pd.DataF
     if len(cut) == 1:
         found, values = f"{cut[0]}: returned", f"values{after(cut[0])}"
     else:
-        named = ", ".join(f"{tag}{after(tag)}" for tag in cut[:_NAMED_TAGS])
-        more = f" and {len(cut) - _NAMED_TAGS} more" if len(cut) > _NAMED_TAGS else ""
-        found, values = f"{len(cut)} tags returned", f"values of {named}{more}"
+        found, values = f"{len(cut)} tags returned", f"values of {name_some(cut, after)}"
     return (
         f"{found} {max_rows} rows, the row limit; {values} may be missing "
         "(raise limit to read them)"

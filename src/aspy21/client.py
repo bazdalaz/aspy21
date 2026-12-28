@@ -37,6 +37,7 @@ from .auth import (
 )
 from .cache import AspenCache, CacheConfig, lookup, store
 from .errors import AspenSqlError, is_no_data_result, sql_response_json
+from .log_text import name_some
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
 from .retry import RETRY_STATUS_CODES, send
@@ -83,9 +84,8 @@ _CONNECT_TIMEOUT = 10.0
 
 def _guessed_offset_warning(tags: list[str]) -> str:
     """Return one warning for all tags with a time whose offset is a guess."""
-    more = f" and {len(tags) - 3} more" if len(tags) > 3 else ""
     return (
-        f"{', '.join(tags[:3])}{more}: times in the hour that is repeated when clocks go back "
+        f"{name_some(tags)}: times in the hour that is repeated when clocks go back "
         "may be one hour off, as the server does not say which of the two they are in"
     )
 
@@ -1826,6 +1826,7 @@ class AspenClient:
             - If output=JSON: List of dictionaries with timestamp, tag, value, and optional fields
             - If output=DATAFRAME: pandas DataFrame with time index and tag columns
             - An empty list or DataFrame when no tags match
+            - A tag whose name holds ``]]>`` is left out with a warning: no query can carry it
 
         Raises:
             ValueError: If datasource is not configured; if tag or description is not a
@@ -1916,6 +1917,12 @@ class AspenClient:
             with_descriptions=False,
             call_auth=call_auth,
         )
+        unreadable = [name for name in found if "]]>" in name]
+        if unreadable:
+            logger.warning(
+                f"Not read, as a query cannot hold ']]>' in a tag name: {name_some(unreadable)}"
+            )
+            found = [name for name in found if "]]>" not in name]
         if not found:
             from .readers.formatter import empty_result
 
