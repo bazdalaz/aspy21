@@ -341,6 +341,7 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
         tags: list[str] | str,
         datasource: str,
         with_description: bool = False,
+        include_status: bool = False,
     ) -> str:
         """Generate SQL query for current snapshot values.
 
@@ -348,6 +349,7 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
             tags: One or more tag names to fetch.
             datasource: Aspen datasource name.
             with_description: Include ip_description field in response.
+            include_status: Include ip_input_quality field in response.
 
         Returns:
             XML query string for SQL snapshot endpoint.
@@ -360,7 +362,8 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
         if with_description:
             select_fields.append("name->ip_description")
         select_fields.append("name->ip_input_value")
-        select_fields.append("name->ip_input_quality")
+        if include_status:
+            select_fields.append("name->ip_input_quality")
 
         select_clause = ", ".join(select_fields)
         tag_list_str = ", ".join(sql_literal(tag) for tag in tag_list)
@@ -398,7 +401,7 @@ class SqlSearchQueryBuilder(QueryBuilder):
             max_results: Maximum number of results
 
         Returns:
-            XML query string for SQL endpoint
+            XML query string for SQL endpoint; rows are name, description
         """
         # The caller still filters the rows with pattern_matcher(), which is the exact rule
         where_clauses = [like_condition("d", description)]
@@ -409,7 +412,7 @@ class SqlSearchQueryBuilder(QueryBuilder):
 
         # The names are not known before, so they always get the width
         sql_query = (
-            f"Select {_WIDE_NAME_COLUMN}, name->ip_description d, name->ip_input_value "
+            f"Select {_WIDE_NAME_COLUMN}, name->ip_description d "
             f"from all_records where {where_clause}"
         )
 

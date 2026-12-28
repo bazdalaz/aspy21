@@ -163,7 +163,7 @@ def test_snapshot_read_uses_sql(mock_api, monkeypatch):
     assert list(df.index) == [frozen_time]
     request_body = route.calls.last.request.content.decode("utf-8")
     assert (
-        "Select name, name->ip_description, name->ip_input_value, name->ip_input_quality "
+        "Select name, name->ip_description, name->ip_input_value "
         "from all_records where name in ('VALVE_1.PV', 'PRESS_1.PV')"
     ) in request_body
     assert df.loc[frozen_time, "VALVE_1.PV"] == 12.5

@@ -390,8 +390,7 @@ def test_queries_of_short_names_have_no_width():
             f"AND ts BETWEEN {span.format('AND')} AND period = 36000"
             for tag in tags
         ),
-        "snapshot": "Select name, name->ip_input_value, name->ip_input_quality "
-        f"from all_records where name in ({names})",
+        "snapshot": f"Select name, name->ip_input_value from all_records where name in ({names})",
         "descriptions": "Select name, name->ip_description d from all_records "
         f"where name in ({names})",
         "definitions": f"Select name, definition from all_records where name in ({names})",
@@ -408,4 +407,4 @@ def test_one_long_name_sets_the_width_for_the_whole_query():
 def test_search_by_description_always_sets_the_width():
     xml = SqlSearchQueryBuilder().build("IP21", "pump")
 
-    assert "Select name width 256, name->ip_description d, name->ip_input_value from" in xml
+    assert "Select name width 256, name->ip_description d from" in xml

@@ -17,7 +17,7 @@ def test_build_snapshot_sql_query_multiple_tags():
     assert 'ds="IP21"' in xml
     assert 'm="2"' in xml
     expected_query = (
-        "Select name, name->ip_input_value, name->ip_input_quality from all_records "
+        "Select name, name->ip_input_value from all_records "
         "where name in ('VALVE_1.PV', 'PRESS_1.PV')"
     )
     assert expected_query in xml
@@ -29,6 +29,7 @@ def test_build_snapshot_sql_query_with_description_single_tag():
         tags="REACTOR_1.PHASE",
         datasource="PLANT",
         with_description=True,
+        include_status=True,
     )
 
     expected_query = (
@@ -259,7 +260,7 @@ def test_search_query_without_literal_wildcards_is_unchanged(description, tag_pa
         '<SQL g="aspy21_search" t="SQLplus" ds="IP21" '
         'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
         'm="7" to="30" response="Original" s="1"><![CDATA['
-        "Select name width 256, name->ip_description d, name->ip_input_value "
+        "Select name width 256, name->ip_description d "
         f"from all_records where {where}]]></SQL>"
     )
 

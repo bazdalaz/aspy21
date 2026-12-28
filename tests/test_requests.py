@@ -124,9 +124,11 @@ def test_history_of_one_tag_with_interval(sent):
 @pytest.mark.parametrize(
     ("include", "columns"),
     [
-        (IncludeFields.NONE, "name, name->ip_input_value, name->ip_input_quality"),
+        (IncludeFields.NONE, "name, name->ip_input_value"),
+        (IncludeFields.STATUS, "name, name->ip_input_value, name->ip_input_quality"),
+        (IncludeFields.DESCRIPTION, "name, name->ip_description, name->ip_input_value"),
         (
-            IncludeFields.DESCRIPTION,
+            IncludeFields.ALL,
             "name, name->ip_description, name->ip_input_value, name->ip_input_quality",
         ),
     ],
@@ -194,7 +196,7 @@ def test_search_by_description(sent, tag, limit, rows, name_filter):
     assert sent("aspy21_search") == (
         attributes("aspy21_search", rows, response="Original"),
         (
-            "Select name width 256, name->ip_description d, name->ip_input_value "
+            "Select name width 256, name->ip_description d "
             f"from all_records where d like '%flow%'{name_filter}"
         ),
     )
