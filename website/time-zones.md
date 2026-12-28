@@ -71,8 +71,10 @@ one twice in autumn. The examples are for `Europe/Berlin`.
 On 2026-03-29, clocks go from 02:00 to 03:00. IP.21 reads a time in between one hour too early.
 
 - With `server_timezone`, a naive `start` or `end` in the skipped hour becomes the first time after
-  it: 02:30 is sent as 03:00. A range from 02:00 to 03:00, or a part of it, did not exist: the read
-  returns no data and logs a warning. Nothing is read at 03:00 either, which belongs to the next hour
+  it: 02:30 is sent as 03:00. The end is part of a read, so a RAW or
+  INT read from 02:00 to 03:00 returns a value at exactly 03:00, if there is one. A range that also
+  ends before 03:00, such as 02:15 to 02:45, did not exist: the read returns no data and logs a
+  warning. So does an aggregate read from 02:00 to 03:00, as there is no time to aggregate
 - Without it, the time is sent as it is: a read from 01:00 to 02:00 returns nothing, and one from
   02:00 to 02:59 returns the values from 01:00 to 02:00. Use 03:00 instead
 

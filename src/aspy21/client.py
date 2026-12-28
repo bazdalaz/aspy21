@@ -1218,7 +1218,13 @@ class AspenClient:
 
         if range_start is not None and range_end is not None and start is not None:
             begin, finish = pd.Timestamp(range_start), pd.Timestamp(range_end)
-            if begin == finish and server_time_given(start, self.server_timezone) < begin:
+            tz = self.server_timezone
+            # The end is part of a read, so a value at the end of the gap counts if it was
+            # asked for. An aggregate has no period in either case
+            skipped = begin == finish and server_time_given(start, tz) < begin
+            if skipped and (
+                is_aggregate or (end is not None and server_time_given(end, tz) < finish)
+            ):
                 logger.warning(
                     f"No data: clocks skipped the time from start to end and went on at {begin}"
                 )

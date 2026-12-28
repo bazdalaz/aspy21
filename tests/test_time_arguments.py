@@ -452,7 +452,10 @@ def test_daily_interval_from_a_skipped_time(mock_api, caplog, zone, start, end, 
 def test_range_that_clocks_skipped_is_empty(mock_api, caplog, read_type, interval, output):
     kwargs: dict[str, Any] = {"interval": interval, "read_type": read_type, "output": output}
     with client() as c:
-        for start, end in (("02:00", "03:00"), ("02:15", "02:45")):
+        ranges = [("02:15", "02:45"), ("02:00", "02:59:59")]
+        if read_type not in (ReaderType.RAW, ReaderType.INT):
+            ranges.append(("02:00", "03:00"))
+        for start, end in ranges:
             caplog.clear()
             result = c.read(["T1"], start=f"2026-03-29 {start}", end=f"2026-03-29 {end}", **kwargs)
             assert len(result) == 0
@@ -464,6 +467,25 @@ def test_range_that_clocks_skipped_is_empty(mock_api, caplog, read_type, interva
             c.read(["T1"], start="2026-03-29 02:45", end="2026-03-29 02:15", **kwargs)
 
     assert not mock_api.calls
+
+
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize("read_type", [ReaderType.RAW, ReaderType.INT])
+@pytest.mark.parametrize("interval", [None, 3600])
+@pytest.mark.parametrize("end", ["2026-03-29 03:00", "2026-03-29T01:00Z"])
+def test_value_at_the_end_of_the_skipped_hour(mock_api, caplog, read_type, interval, end):
+    """The end is part of a read, so 02:00 to 03:00 asks for a value at 03:00."""
+    row = {"ts": "2026-03-29T03:00:00.000000Z", "name": "T1", "value": 1.0}
+    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[row]))
+
+    with client() as c:
+        for start in ("2026-03-29 02:00", "2026-03-29 02:30"):
+            caplog.clear()
+            (record,) = c.read(["T1"], start=start, end=end, read_type=read_type, interval=interval)
+            assert record["timestamp"] == "2026-03-29T03:00:00+02:00"
+            sql = route.calls.last.request.content.decode()
+            assert "'29-Mar-26 03:00:00' and '29-Mar-26 03:00:00'" in sql
+            assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_interval_longer_than_a_range_up_to_now(mock_api, monkeypatch, caplog):
