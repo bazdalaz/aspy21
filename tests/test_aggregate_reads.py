@@ -432,15 +432,14 @@ class TestPeriodAcrossFallBack:
     @pytest.mark.parametrize(
         "end",
         [
-            pytest.param("2025-10-26T02:30:00+02:00", id="aware-first"),
-            pytest.param("2025-10-26T02:30:00+01:00", id="aware-second"),
-            pytest.param("2025-10-26T00:30:00+00:00", id="aware-utc"),
-            pytest.param("2025-10-26T02:30:00", id="naive"),
+            pytest.param("2025-10-26T03:00:00+01:00", id="aware"),
+            pytest.param("2025-10-26T02:00:00+00:00", id="aware-utc"),
+            pytest.param("2025-10-26T03:00:00", id="naive"),
         ],
     )
     def test_aware_ends_are_converted_first(self, mock_api, end):
-        """All four are 02:30 server time: the period is 2.5 h for each."""
-        assert period_sent(mock_api, self.START, end, "Europe/Berlin") == 25 * 3600
+        """All are 03:00 server time: the period is 3 h for each."""
+        assert period_sent(mock_api, self.START, end, "Europe/Berlin") == 30 * 3600
 
     def test_end_after_the_change_uses_wall_clock(self, mock_api):
         """00:00 +02:00 to 04:00 +01:00 is 5 h elapsed but 4 h on the clock."""
@@ -451,19 +450,6 @@ class TestPeriodAcrossFallBack:
     def test_without_server_timezone_wall_clock(self, mock_api):
         period = period_sent(mock_api, "2025-10-26T00:00:00", "2025-10-26T02:30:00", None)
         assert period == 25 * 3600
-
-    def test_both_repeated_hours_share_one_query(self, mock_api):
-        """Both ends are 02:30 server time: the same query, so one cache entry."""
-        rows = [{"ts": "2025-10-26T02:30:00Z", "name": "T1", "avg": 1.0}]
-        route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=rows))
-
-        with AspenClient(
-            BASE_URL, datasource="IP21", server_timezone="Europe/Berlin", cache=True
-        ) as client:
-            for end in ("2025-10-26T02:30:00+02:00", "2025-10-26T02:30:00+01:00"):
-                client.read(["T1"], start=self.START, end=end, read_type=ReaderType.AVG)
-
-        assert route.call_count == 1
 
 
 class TestPeriodAroundSkippedHour:
@@ -477,14 +463,9 @@ class TestPeriodAroundSkippedHour:
         """00:00-05:00 is 4 h elapsed but 5 h on the clock."""
         assert self.period("2026-03-29 00:00:00", "2026-03-29 05:00:00") == 50 * 3600
 
-    def test_start_in_skipped_hour_uses_wall_clock(self):
-        assert self.period("2026-03-29 02:30:00", "2026-03-29 05:00:00") == 25 * 3600
-
-    def test_range_inside_skipped_hour_is_sent(self, mock_api):
-        """02:00-02:15 is 15 minutes on the clock, which is what IP.21 counts."""
-        assert period_sent(
-            mock_api, "2026-03-29T02:00:00", "2026-03-29T02:15:00", "Europe/Berlin"
-        ) == (15 * 60 * 10)
+    def test_start_in_skipped_hour_is_the_end_of_it(self):
+        """02:30 did not exist: the range starts at 03:00."""
+        assert self.period("2026-03-29 02:30:00", "2026-03-29 05:00:00") == 20 * 3600
 
 
 class TestPeriodUnderOneSecond:
@@ -494,9 +475,8 @@ class TestPeriodUnderOneSecond:
         ("start", "end"),
         [
             pytest.param("2025-10-26T02:00:00", "2025-10-26T02:00:00", id="zero"),
-            pytest.param("2025-10-26T01:59:59.500", "2025-10-26T02:00:00", id="half-second"),
-            # 02:30 +01:00 is after 02:00 +02:00, but 30 minutes before it on the clock
-            pytest.param("2025-10-26T02:30:00+02:00", "2025-10-26T02:00:00+01:00", id="negative"),
+            pytest.param("2025-10-26T02:00:00.100", "2025-10-26T02:00:00.900", id="same-second"),
+            pytest.param("2025-10-26T02:30:00", "2025-10-26T02:00:00", id="negative"),
         ],
     )
     def test_read_raises_before_any_request(self, mock_api, start, end):
@@ -513,24 +493,56 @@ class TestPeriodUnderOneSecond:
         with pytest.raises(ValueError, match="at least 1 second"):
             build_xml(start="2025-10-26 02:00:00", end="2025-10-26 02:00:00")
 
-    def test_read_with_interval_is_allowed(self, mock_api):
-        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
-
+    @pytest.mark.parametrize("read_type", [ReaderType.AVG, ReaderType.RNG])
+    def test_interval_longer_than_the_range_raises(self, mock_api, read_type):
+        """IP.21 returns no value for such a period, and no error."""
         with AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as client:
-            result = client.read(
+            for start, end, interval, seconds in (
+                ("2026-06-01T08:00:00", "2026-06-01T09:00:00", 3601, 3600),
+                ("2026-06-01T08:00:00", "2026-06-01T08:00:00.500", 60, 0),
+                # Longer than on the clock, in real time and with the skipped hour
+                ("2026-03-29T02:00:00", "2026-03-29T04:00:00", 7201, 7200),
+                ("2026-10-24T23:00:00Z", "2026-10-25T03:00:00Z", 14401, 10800),
+            ):
+                arguments = {"start": start, "end": end, "read_type": read_type}
+                message = rf"interval \({interval} s\) is longer .* \({seconds} s\).*leave out"
+                with pytest.raises(ValueError, match=message):
+                    client.read(["T1"], interval=interval, **arguments)
+                with pytest.raises(ValueError, match=message):
+                    client.search("T*", interval=interval, **arguments)
+
+        assert not mock_api.calls
+
+    @pytest.mark.parametrize("interval", [1500, 3600])
+    def test_interval_up_to_the_range_is_sent(self, mock_api, interval):
+        route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+
+        with AspenClient(BASE_URL, datasource="IP21") as client:
+            client.read(
                 ["T1"],
-                start="2026-03-29T02:00:00",
-                end="2026-03-29T02:00:00.500",
-                interval=60,
+                start="2026-06-01T08:00:00",
+                end="2026-06-01T09:00:00",
+                interval=interval,
                 read_type=ReaderType.AVG,
             )
-        assert result == []
+
+        sql = ET.fromstring(route.calls[0].request.content.decode()).text or ""
+        assert period_of(sql) == interval * 10
+
+    def test_interpolated_values_can_have_a_longer_interval(self, mock_api):
+        """They begin at the start of the range."""
+        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+
+        with AspenClient(BASE_URL, datasource="IP21") as client:
+            assert (
+                client.read(["T1"], start="2026-06-01", end="2026-06-01T00:10", interval=3600) == []
+            )
 
 
 def test_hybrid_search_period_matches_the_range_read(mock_api, monkeypatch):
     """An omitted end is the time of the read, not of the check before the search."""
     times = iter([pd.Timestamp("2025-01-01 01:00:00"), pd.Timestamp("2025-01-01 01:01:00")])
-    monkeypatch.setattr("aspy21.client.server_now", lambda tz: next(times))
+    monkeypatch.setattr("aspy21.client.current_time", lambda tz: next(times))
     mock_api.get(f"{BASE_URL}/Browse").mock(
         return_value=httpx.Response(200, json={"data": {"tags": [{"t": "T1", "n": "d"}]}})
     )

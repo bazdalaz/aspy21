@@ -417,7 +417,7 @@ def test_json_integers_stay_int():
 
 def test_snapshot(monkeypatch):
     frozen = pd.Timestamp("2025-06-20 09:00:00")
-    monkeypatch.setattr("aspy21.readers.snapshot_reader.server_now", lambda tz: frozen)
+    monkeypatch.setattr("aspy21.readers.snapshot_reader.current_time", lambda tz: frozen)
     records = [
         {"name": "FIC101.PV", "name->ip_input_value": "    52.8", "name->ip_input_quality": 0},
         {"name": "VALVE1.PHASE", "name->ip_input_value": " HOLD  ", "name->ip_input_quality": 0},

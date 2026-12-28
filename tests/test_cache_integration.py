@@ -1040,7 +1040,7 @@ class TestInvalidateCache:
         """Not taken as "any time", which would remove more than asked for."""
         with (
             _client(cache=cache) as client,
-            pytest.raises(ValueError, match="Invalid timestamp: ''"),
+            pytest.raises(ValueError, match=f"^{argument} must be ISO 8601 text.*got ''"),
         ):
             client.invalidate_cache(tags=["TAG1"], **{argument: ""})
 

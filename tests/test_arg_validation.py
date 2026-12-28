@@ -101,7 +101,7 @@ class TestReadTimeRange:
 
     def test_future_start_without_end(self, routes):
         with _client() as client, pytest.raises(ValueError, match="before start"):
-            client.read(["TAG1"], start="2999-01-01 00:00:00")
+            client.read(["TAG1"], start="2035-12-31 00:00:00")
         _assert_no_request(routes)
 
     @pytest.mark.parametrize("end", [START, "2025-01-01 00:00:00.500"])
@@ -110,11 +110,6 @@ class TestReadTimeRange:
         with _client() as client, pytest.raises(ValueError, match="1 second"):
             client.read(["TAG1"], start=START, end=end, read_type=read_type)
         _assert_no_request(routes)
-
-    def test_aggregate_with_interval_and_equal_times_allowed(self, routes):
-        with _client() as client:
-            client.read(["TAG1"], start=START, end=START, interval=60, read_type=ReaderType.AVG)
-        assert routes[0].called
 
     def test_aggregate_without_interval_one_second_allowed(self, routes):
         with _client() as client:

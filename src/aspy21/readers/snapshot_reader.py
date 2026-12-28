@@ -9,7 +9,7 @@ import pandas as pd
 
 from ..errors import is_no_data_result, sql_response_json
 from ..query_builder import SqlSnapshotQueryBuilder
-from ..utils import server_now
+from ..utils import current_time
 from .base_reader import BaseReader
 from .response_parser import SqlSnapshotResponseParser
 
@@ -102,8 +102,9 @@ class SnapshotReader(BaseReader):
 
         response = self._post_sql(xml_query, auth)
 
-        # Server local time, matching the timestamps of history reads
-        snapshot_time = server_now(self.server_timezone)
+        # In the zone of the server like the times of history reads, and aware: a wall-clock
+        # time would not tell the two passes of the repeated autumn hour apart
+        snapshot_time = current_time(self.server_timezone)
 
         sql_response = sql_response_json(response)
         # IP.21 returns an empty body when none of the requested tags exist

@@ -764,8 +764,9 @@ def section_timezones(ctx: Context) -> None:
         if day is None:
             r.skip("aggregate over a DST change", f"no DST change in the last 400 days in {tz}")
             return
-        start = day.tz_localize(None).normalize()
-        end = start + pd.Timedelta(days=1)
+        start = day.tz_localize(None)  # 01:00 if clocks skipped midnight
+        end = start.normalize() + pd.Timedelta(days=1)
+        wall = int((end - start).total_seconds())
         hours = (day_start(end, tz) - day).total_seconds() / 3600
         with ctx.log.capture() as sent:
             df = ctx.read([ctx.agg_tag], start=str(start), end=str(end), read_type=ReaderType.AVG)
@@ -777,7 +778,7 @@ def section_timezones(ctx: Context) -> None:
         )
         if ctx.features[WALL_CLOCK]:
             # IP.21 computes periods on wall-clock time: 24 h even on a 23 or 25 hour day
-            r.check("period sent is the wall-clock 24 h", periods == [str(24 * 3600)], periods)
+            r.check(f"period sent is the wall-clock {wall} s", periods == [str(wall)], periods)
             ok = len(df) == 1 and wall_clock(df.index)[0] == end
             r.check(f"one value stamped at {end}", ok, stamps)
         else:

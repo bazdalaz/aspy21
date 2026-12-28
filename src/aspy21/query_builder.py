@@ -15,7 +15,7 @@ from xml.sax.saxutils import quoteattr
 import pandas as pd
 
 from .models import ReaderType
-from .utils import to_server_time
+from .utils import check_year, parse_time, to_server_time
 
 if TYPE_CHECKING:
     from datetime import tzinfo
@@ -182,12 +182,16 @@ def sql_timestamp(value: str) -> str:
     fractional seconds are dropped because IP.21 rejects them.
 
     Args:
-        value: Timestamp string in any format pandas can parse (e.g. ISO 8601)
+        value: Time in ISO 8601 format (see parse_time())
 
     Returns:
         Timestamp formatted for SQLplus, e.g. 21-Oct-26 13:35:59
+
+    Raises:
+        ValueError: If two digits do not tell the year (see check_year())
     """
-    dt = pd.to_datetime(value)
+    dt = parse_time(value)
+    check_year(dt, "time")
     return f"{dt.day:02d}-{_MONTHS[dt.month - 1]}-{dt:%y %H:%M:%S}"
 
 
@@ -590,7 +594,11 @@ def wall_clock_period(
     Raises:
         ValueError: If the period is under 1 second, so a period of 0 never reaches IP.21
     """
-    period = to_server_time(end, server_timezone) - to_server_time(start, server_timezone)
+    first, last = to_server_time(start, server_timezone), to_server_time(end, server_timezone)
+    period = last - first
     if period < pd.Timedelta(seconds=1):
-        raise ValueError("Aggregate reads without interval need end at least 1 second after start")
+        raise ValueError(
+            "Aggregate reads without interval need end at least 1 second after start, "
+            f"got {first} to {last} in server time"
+        )
     return period

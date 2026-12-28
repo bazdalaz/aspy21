@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `configure_logging()` accepts a number such as `logging.INFO`
 
 ### Changed
+- **Breaking:** `start` and `end` must be ISO 8601 text (`"2025-01-31 08:00:00"`), a `datetime`, a
+  pandas `Timestamp`, a `date` or a numpy `datetime64`; anything else raises `ValueError`. Before,
+  `"03.04.2025"` was read as 4 March, a number as nanoseconds since 1970, and pandas 2 ignored a
+  zone such as `EST`. Also rejected: `"2025/01/31"`, `"2025-1-31"`, `"2025-01"` and `"... UTC"`;
+  write `Z` for UTC
+- **Breaking:** a `start` or `end` outside 1936 to 2035 raises `ValueError`. Queries carry two digits
+  of the year, so 2100 was read as 2000. Leave out `end` to read up to now
+- **Breaking:** with `server_timezone`, a timezone-aware `start` or `end` in the hour that is
+  repeated when clocks go back raises `ValueError`, as a query can only mean the first of the
+  two. Before, part of the range could be missing without a warning. Start before that hour or
+  end after it
+- **Breaking:** an aggregate read with `start`, `end` and an `interval` longer than the range raises
+  `ValueError`. IP.21 returns no value for it, which looked like a range without data. If the range
+  is shorter only because of a clock change, one value for the whole range is returned
+- With `server_timezone`, a naive `start` or `end` in the hour that clocks skip in spring is sent as
+  the end of that hour. IP.21 reads such a time one hour too early. A range that starts and
+  ends in the skipped hour returns no data and logs a warning, as does an aggregate read of exactly
+  that hour
 - `base_url` must be a string with `http://` or `https://` and a host, also when it is changed
   later; anything else raises `ValueError`. So does a URL with an unencoded `/`, `?` or `#` in its
   credentials: percent-encode them or use `auth`. Write an `@` in the path as `%40`
@@ -55,6 +73,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Storing many new tag definitions is faster when the process already remembers 100,000 tags
 
 ### Fixed
+- With `server_timezone`, values of the hour that is repeated when clocks go back get the right
+  offset and order also when a tag has two values at one time or the range has more than one such
+  hour. A warning names the tags whose offsets are a guess, also when the result comes from the cache
+- With `server_timezone`, a read without `end` while clocks go through an hour for the second time
+  returns the values up to now. IP.21 takes the current time as the one an hour ago, so the last hour
+  was missing. An aggregate read without `interval` still leaves it out and logs a warning
+- With `server_timezone`, a snapshot in the first pass of that hour was stamped one hour late
+- An aggregate read without `interval` covers its whole range when `start` or `end` has a fraction of
+  a second. Fractions are cut off once, so ranges equal in whole seconds share a cached result
+- With `server_timezone`, a clock change no longer shifts the time after which a read is cached
 - Clients share cached results and tag definitions only if `verify_ssl` and the default headers and
   parameters of their HTTP clients are the same as well, and the cookies that a provided
   `http_client` sends to the server (for tag definitions only if the client has no credentials).

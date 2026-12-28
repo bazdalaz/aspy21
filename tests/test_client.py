@@ -139,7 +139,7 @@ def test_snapshot_read_uses_sql(mock_api, monkeypatch):
     )
 
     frozen_time = pd.Timestamp("2025-06-20 09:00:00")
-    monkeypatch.setattr("aspy21.readers.snapshot_reader.server_now", lambda tz: frozen_time)
+    monkeypatch.setattr("aspy21.readers.snapshot_reader.current_time", lambda tz: frozen_time)
 
     c = AspenClient(
         base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
@@ -189,7 +189,7 @@ def test_read_without_range_defaults_to_snapshot(mock_api, monkeypatch):
     )
 
     frozen_time = pd.Timestamp("2025-06-20 10:15:30")
-    monkeypatch.setattr("aspy21.readers.snapshot_reader.server_now", lambda tz: frozen_time)
+    monkeypatch.setattr("aspy21.readers.snapshot_reader.current_time", lambda tz: frozen_time)
 
     c = AspenClient(
         base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
@@ -226,7 +226,7 @@ def test_read_without_range_snapshot_disallows_status(mock_api, monkeypatch):
     )
 
     frozen_time = pd.Timestamp("2025-06-20 11:00:00")
-    monkeypatch.setattr("aspy21.readers.snapshot_reader.server_now", lambda tz: frozen_time)
+    monkeypatch.setattr("aspy21.readers.snapshot_reader.current_time", lambda tz: frozen_time)
 
     c = AspenClient(
         base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
