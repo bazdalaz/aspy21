@@ -123,6 +123,9 @@ def send(
 
     def attempt() -> httpx.Response:
         response = client.request(method, url, **kwargs)
+        # The body has been read, but the response and its used network stream refer to each
+        # other: without this line, large replies stay in memory until the garbage collector runs
+        response.stream = httpx.ByteStream(b"")
         response.raise_for_status()
         return response
 

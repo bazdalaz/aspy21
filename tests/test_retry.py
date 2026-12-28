@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import logging
+import weakref
 
 import httpx
 import pytest
@@ -371,6 +373,25 @@ class TestClientRetries:
     def test_invalid_retries_rejected(self, value):
         with pytest.raises(ValueError, match="retries must be a non-negative integer"):
             AspenClient(BASE_URL, retries=value)
+
+
+class TestMemory:
+    def test_reply_is_freed_without_the_garbage_collector(self):
+        replies = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            response = httpx.Response(200, content=b"[1, 2]")
+            replies.append(weakref.ref(response))
+            return response
+
+        gc.collect()
+        gc.disable()
+        try:
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                assert send(client, "GET", URL, retries=0).json() == [1, 2]
+            assert [reply() for reply in replies] == [None]
+        finally:
+            gc.enable()
 
 
 class TestReaderDefaults:
