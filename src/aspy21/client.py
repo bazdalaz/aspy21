@@ -43,8 +43,10 @@ from .retry import RETRY_STATUS_CODES, send
 from .search import SEARCH_TAG_CAP, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
+    check_bound,
     check_timezone,
     localize_server_index,
+    repeated_hour,
     server_now,
     tag_key,
     timezone_identity,
@@ -758,8 +760,8 @@ class AspenClient:
         Args:
             tags: Tag names to invalidate, in any letter case (a list, not a single
                 string). If None, entries for any tags match.
-            start: Start timestamp to match. If None, any start matches.
-            end: End timestamp to match. If None, any end matches.
+            start: Start to match, given as in read(). If None, any start matches.
+            end: End to match, given as in read(). If None, any end matches.
 
         Returns:
             Number of entries invalidated
@@ -840,6 +842,9 @@ class AspenClient:
             return ReaderType.SNAPSHOT, None, None, interval, limit
 
         tz = self.server_timezone
+        check_bound(start, tz, "start")
+        if end is not None:
+            check_bound(end, tz, "end")
         # IP.21 interprets query times as server local time
         start_ts = to_server_time(start, tz, "start")
         if end is None:
@@ -849,7 +854,9 @@ class AspenClient:
             end_ts = to_server_time(end, tz, "end")
 
         if end_ts < start_ts:
-            raise ValueError(f"end ({end_ts}) is before start ({start_ts})")
+            repeated = repeated_hour(end_ts, tz) if end is None else None
+            hint = f"; clocks went back, start before {repeated[0]}" if repeated else ""
+            raise ValueError(f"end ({end_ts}) is before start ({start_ts}){hint}")
         if read_type in _AGGREGATE_TYPES and interval is None:
             # Raises before any request if the period sent would be under 1 second
             wall_clock_period(start_ts.isoformat(), end_ts.isoformat())
@@ -924,7 +931,10 @@ class AspenClient:
                 both omitted, the current values are read (SNAPSHOT). Naive values are server
                 local time; timezone-aware values are converted (see server_timezone).
                 Fractions of a second are cut off. The year must be 1949 to 2035: queries
-                carry two digits of it.
+                carry two digits of it. With server_timezone, a naive time that clocks
+                skipped in spring becomes the first time after the gap, and a timezone-aware
+                time in the hour that is repeated in autumn raises ValueError: a query cannot
+                say which of the two it means. Start before that hour or end after it.
             end: End of the range, given like start. Defaults to the current time when only
                 start is given.
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;
@@ -1020,12 +1030,13 @@ class AspenClient:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
                 non-empty strings of at most 256 characters; if datasource is not set; if read_type,
                 include or output is not a value of its enum (plain strings such as "RAW"
-                are accepted); if start or end is not a time or not in the years
-                1949 to 2035 (see start); if end is given without start, or start or end with
-                read_type=SNAPSHOT; if end is before start, or an aggregate read without
-                interval covers less than 1 second; if interval is not a positive whole
-                number or limit is not a whole number of at least 1; with output=DATAFRAME,
-                if a status or description column would have the name of another requested tag
+                are accepted); if start or end is not a time, not in the years 1949 to 2035,
+                or timezone-aware and in the repeated autumn hour (see start); if end is given
+                without start, or start or end with read_type=SNAPSHOT; if end is before
+                start, or an aggregate read without interval covers less than 1 second; if
+                interval is not a positive whole number or limit is not a whole number of at
+                least 1; with output=DATAFRAME, if a status or description column would have
+                the name of another requested tag
             AspenSqlError: If IP.21 rejects the query or returns an unexpected response (an
                 AspenError, which is a ValueError)
             httpx.HTTPStatusError: For an HTTP error response, after any retries

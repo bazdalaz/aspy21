@@ -191,6 +191,48 @@ def _after_skipped_hour(time: pd.Timestamp, server_tz: str | tzinfo) -> pd.Times
     return end.tz_convert(server_tz).replace(tzinfo=None)
 
 
+def repeated_hour(
+    time: pd.Timestamp, server_tz: str | tzinfo | None
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """Return start and end of the hour that clocks went through twice, if time is in it.
+
+    Args:
+        time: Naive server time, not one that clocks skipped
+        server_tz: Server time zone; None if it is not known, and with it no clock change
+
+    Returns:
+        Naive server times; the end is the first time that is not repeated
+    """
+    if server_tz is None:
+        return None
+    first = time.tz_localize(server_tz, ambiguous=True)
+    second = time.tz_localize(server_tz, ambiguous=False)
+    if first == second:
+        return None
+    change = _change_between(first, second, lambda t: t.utcoffset() != first.utcoffset())
+    start = change.replace(tzinfo=None)
+    return start, start + (second - first)
+
+
+def check_bound(value: str | date, server_tz: str | tzinfo | None, name: str) -> None:
+    """Raise ValueError for a timezone-aware bound of a read in the repeated autumn hour.
+
+    The value says which of the two times it means, but a query cannot: it has wall-clock
+    times only. A naive value does not say it either and is sent as it is.
+    """
+    if server_tz is None or parse_time(value, name).tzinfo is None:
+        return
+    time = to_server_time(value, server_tz, name)
+    repeated = repeated_hour(time, server_tz)
+    if repeated is not None:
+        start, end = repeated
+        raise ValueError(
+            f"{name} is {time} in server time, which occurs twice: clocks go back, and "
+            f"{start} to {end} is repeated. A query cannot say which of the two it means; "
+            f"start before {start} or end at {end} or later"
+        )
+
+
 def to_server_time(
     value: str | date, server_tz: str | tzinfo | None, name: str = "time"
 ) -> pd.Timestamp:

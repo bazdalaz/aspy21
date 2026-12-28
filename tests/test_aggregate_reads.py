@@ -432,15 +432,14 @@ class TestPeriodAcrossFallBack:
     @pytest.mark.parametrize(
         "end",
         [
-            pytest.param("2025-10-26T02:30:00+02:00", id="aware-first"),
-            pytest.param("2025-10-26T02:30:00+01:00", id="aware-second"),
-            pytest.param("2025-10-26T00:30:00+00:00", id="aware-utc"),
-            pytest.param("2025-10-26T02:30:00", id="naive"),
+            pytest.param("2025-10-26T03:00:00+01:00", id="aware"),
+            pytest.param("2025-10-26T02:00:00+00:00", id="aware-utc"),
+            pytest.param("2025-10-26T03:00:00", id="naive"),
         ],
     )
     def test_aware_ends_are_converted_first(self, mock_api, end):
-        """All four are 02:30 server time: the period is 2.5 h for each."""
-        assert period_sent(mock_api, self.START, end, "Europe/Berlin") == 25 * 3600
+        """All are 03:00 server time: the period is 3 h for each."""
+        assert period_sent(mock_api, self.START, end, "Europe/Berlin") == 30 * 3600
 
     def test_end_after_the_change_uses_wall_clock(self, mock_api):
         """00:00 +02:00 to 04:00 +01:00 is 5 h elapsed but 4 h on the clock."""
@@ -451,19 +450,6 @@ class TestPeriodAcrossFallBack:
     def test_without_server_timezone_wall_clock(self, mock_api):
         period = period_sent(mock_api, "2025-10-26T00:00:00", "2025-10-26T02:30:00", None)
         assert period == 25 * 3600
-
-    def test_both_repeated_hours_share_one_query(self, mock_api):
-        """Both ends are 02:30 server time: the same query, so one cache entry."""
-        rows = [{"ts": "2025-10-26T02:30:00Z", "name": "T1", "avg": 1.0}]
-        route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=rows))
-
-        with AspenClient(
-            BASE_URL, datasource="IP21", server_timezone="Europe/Berlin", cache=True
-        ) as client:
-            for end in ("2025-10-26T02:30:00+02:00", "2025-10-26T02:30:00+01:00"):
-                client.read(["T1"], start=self.START, end=end, read_type=ReaderType.AVG)
-
-        assert route.call_count == 1
 
 
 class TestPeriodAroundSkippedHour:
@@ -505,8 +491,7 @@ class TestPeriodUnderOneSecond:
         [
             pytest.param("2025-10-26T02:00:00", "2025-10-26T02:00:00", id="zero"),
             pytest.param("2025-10-26T02:00:00.100", "2025-10-26T02:00:00.900", id="same-second"),
-            # 02:30 +01:00 is after 02:00 +02:00, but 30 minutes before it on the clock
-            pytest.param("2025-10-26T02:30:00+02:00", "2025-10-26T02:00:00+01:00", id="negative"),
+            pytest.param("2025-10-26T02:30:00", "2025-10-26T02:00:00", id="negative"),
         ],
     )
     def test_read_raises_before_any_request(self, mock_api, start, end):

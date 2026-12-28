@@ -299,3 +299,94 @@ def test_skipped_and_first_time_share_a_cached_result(mock_api):
             c.read(["T1"], start=start, end="2026-03-29 04:00", read_type=ReaderType.RAW)
         assert route.call_count == 1
         assert c.invalidate_cache(start="2026-03-29 02:10") == 1
+
+
+AUTUMN = [
+    # zone, a time in the hour that occurs twice (as UTC, in both passes), start and end of it
+    pytest.param(BERLIN, "2026-10-25T00:30Z", "2026-10-25T01:30Z", "02:00:00", "03:00:00", id="DE"),
+    pytest.param(BERLIN, "2026-10-25T00:00Z", "2026-10-25T01:00Z", "02:00:00", "03:00:00", id="0"),
+    pytest.param(
+        "Asia/Jerusalem", "2026-10-24T22:59:59Z", "2026-10-24T23:59:59Z", "01:00:00", "02:00:00"
+    ),
+    pytest.param(
+        ZoneInfo("Australia/Lord_Howe"),
+        *("2026-04-04T14:45Z", "2026-04-04T15:15Z", "01:30:00", "02:00:00"),
+    ),
+]
+ALL_TYPES = [t for t in ReaderType if t != ReaderType.SNAPSHOT]
+
+
+@pytest.mark.parametrize(("zone", "first", "second", "begin", "finish"), AUTUMN)
+@pytest.mark.parametrize("read_type", ALL_TYPES)
+def test_aware_time_in_the_repeated_hour_raises(
+    mock_api, zone, first, second, begin, finish, read_type
+):
+    day = f"{pd.Timestamp(first).tz_convert(zone):%Y-%m-%d}"
+    says = (
+        rf"^{{}} is {day} .* occurs twice: clocks go back, and {day} {begin} to {day} {finish} is "
+        rf"repeated.*start before {day} {begin} or end at {day} {finish} or later$"
+    )
+
+    values: list[Any] = [first, second, pd.Timestamp(first).tz_convert(zone).to_pydatetime()]
+    with client(zone) as c:
+        for value in values:
+            with pytest.raises(ValueError, match=says.format("start")):
+                c.read(["T1"], start=value, end="2027-01-01", read_type=read_type)
+            with pytest.raises(ValueError, match=says.format("end")):
+                c.read(["T1"], start="2026-01-01", end=value, read_type=read_type)
+            with pytest.raises(ValueError, match=says.format("end")):
+                c.search("T*", start="2026-01-01", end=value, read_type=read_type)
+
+    assert not mock_api.calls
+
+
+@pytest.mark.parametrize(("zone", "first", "second", "begin", "finish"), AUTUMN)
+def test_aware_times_around_the_repeated_hour(mock_api, zone, first, second, begin, finish):
+    """The advice of the error: a start before the hour and an end after it."""
+    day = pd.Timestamp(first).tz_convert(zone)
+    start = pd.Timestamp(f"{day:%Y-%m-%d} {begin}") - pd.Timedelta(seconds=1)
+    end = pd.Timestamp(f"{day:%Y-%m-%d} {finish}")
+
+    sent = sent_range(mock_api, start.tz_localize(zone), end.tz_localize(zone), zone)
+
+    assert sent == [f"{start:%d-%b-%y %X}", f"{day:%d-%b-%y} {finish}"]
+
+
+def test_naive_time_in_the_repeated_hour_is_sent(mock_api):
+    sent = sent_range(mock_api, "2026-10-25 02:10", datetime(2026, 10, 25, 2, 50))
+
+    assert sent == ["25-Oct-26 02:10:00", "25-Oct-26 02:50:00"]
+
+
+@pytest.mark.parametrize("zone", [None, "UTC", "Europe/Moscow"])
+def test_aware_time_in_a_zone_without_that_change(mock_api, zone):
+    assert len(sent_range(mock_api, "2026-10-25T00:30Z", "2026-10-25T01:30Z", zone)) == 2
+
+
+@pytest.mark.parametrize("now", ["2026-10-25T00:20:30.5Z", "2026-10-25T01:20:30.5Z"])
+@pytest.mark.parametrize("read_type", ALL_TYPES)
+def test_omitted_end_in_the_repeated_hour(mock_api, monkeypatch, now, read_type):
+    wall = pd.Timestamp(now).tz_convert(BERLIN).tz_localize(None)
+    monkeypatch.setattr("aspy21.client.server_now", lambda tz: wall)
+
+    for start in ("2026-10-25 01:00", "2026-10-24T23:00Z"):
+        sent = sent_range(mock_api, start, None, read_type=read_type)
+        assert sent[:2] == ["25-Oct-26 01:00:00", "25-Oct-26 02:20:30"]
+
+    with (
+        client() as c,
+        pytest.raises(ValueError, match=r"clocks went back, start before 2026-10-25 02:0"),
+    ):
+        c.read(["T1"], start="2026-10-25 02:45", read_type=read_type)
+
+
+@pytest.mark.usefixtures("definitions_known")
+def test_invalidate_with_a_time_in_the_repeated_hour(mock_api):
+    """Both passes are the server time of the cached range."""
+    row = {"ts": "2025-10-26T02:30:00.000000Z", "name": "T1", "value": 1.0}
+    mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[row]))
+
+    with client(cache=True) as c:
+        for start in ("2025-10-26T00:10Z", "2025-10-26T01:10Z", "2025-10-26 02:10"):
+            c.read(["T1"], start="2025-10-26 02:10", end="2025-10-26 04:00")
+            assert c.invalidate_cache(start=start) == 1
