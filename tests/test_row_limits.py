@@ -15,7 +15,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from aspy21 import AspenClient, OutputFormat, ReaderType
+from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 
@@ -454,3 +454,20 @@ def test_re_reads_keep_the_starting_auth(mock_api, rows, limits, read_type):
     ALICE.auth_flow(alice).__next__()
     for call in route.calls:
         assert call.request.headers["Authorization"] == alice.headers["Authorization"]
+
+
+@pytest.mark.usefixtures("definitions_known")
+def test_rows_after_the_limit_do_not_change_the_result(mock_api):
+    """A null status after the limit would turn the others into floats."""
+    rows = [
+        {"ts": f"2025-01-01T00:0{i}:00Z", "name": tag, "value": 1.5, "status": status}
+        for tag in ("A", "B")
+        for i, status in enumerate([8, 0, None])
+    ]
+    mock_api.post(f"{BASE_URL}/SQL").mock(return_value=httpx.Response(200, json=rows))
+    with AspenClient(BASE_URL, datasource="IP21") as client:
+        data = client.read(
+            ["A", "B"], start="2025-01-01", end="2025-01-02", limit=2, include=IncludeFields.STATUS
+        )
+
+    assert [repr(record["status"]) for record in data] == ["8", "8", "0", "0"]

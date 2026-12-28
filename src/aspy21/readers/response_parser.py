@@ -248,6 +248,9 @@ class SqlHistoryResponseParser(ResponseParser):
         }
         for tag_name in tag_names:
             records = tag_records.get(tag_key(tag_name), [])
+            if max_rows > 0:
+                # The first max_rows records, as a query for this tag alone returns them
+                records = records[:max_rows]
 
             if not records:
                 if warn_missing:
@@ -276,8 +279,6 @@ class SqlHistoryResponseParser(ResponseParser):
             if index is None or tag_times != times:
                 times, index = tag_times, _time_index(tag_times)
             df = pd.DataFrame(columns, index=index)
-            if 0 < max_rows < len(df):
-                df = df.iloc[:max_rows]
             frames.append(df)
             logger.debug(f"Parsed {len(df)} data points for tag {tag_name}")
 
