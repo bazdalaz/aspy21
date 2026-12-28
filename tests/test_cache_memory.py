@@ -161,15 +161,31 @@ class TestByteTotal:
         assert cache.get_stats()["bytes"] == 0
 
     @pytest.mark.parametrize("found_by", ["get", "set"])
-    def test_expiry(self, found_by):
+    def test_expiry(self, found_by, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr("aspy21.cache.time.monotonic", lambda: now[0])
         cache = AspenCache()
         cache.set("read", text(MIB), n=0)
-        cache._cache[next(iter(cache._cache))].expires_at = 0
-        if found_by == "get":
-            assert cache.get("read", n=0) is None
+        now[0] += 24 * 3600
+        if found_by == "get":  # of any entry
+            assert cache.get("read", n=2) is None
         else:
             cache.set("read", text(10), n=1)
         assert cache.get_stats()["bytes"] == total(cache) < MIB
+
+    def test_each_entry_leaves_at_its_time(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr("aspy21.cache.time.monotonic", lambda: now[0])
+        cache = AspenCache()
+        for ttl in (30, 10, 20, 0):
+            cache.set("read", ttl, ttl_seconds=ttl, n=ttl)
+        for seconds, left in [(0, 3), (10, 2), (15, 2), (20, 1), (29, 1), (30, 0)]:
+            now[0] = 1000.0 + seconds
+            cache.get("read", n="other")
+            assert cache.get_stats()["size"] == left
+        cache.set("read", 1, ttl_seconds=5, n=1)
+        now[0] += 5
+        assert cache.get("read", n=1) is None
 
     def test_stats_keep_their_keys(self):
         assert set(AspenCache().get_stats()) == {
@@ -318,6 +334,38 @@ class TestEstimate:
         # Per value: a pointer and the string object (49 bytes in Python 3.11, 41 from 3.12)
         expected = strings + 3 * rows * (8 + 45) + 8 * rows
         assert _estimate_size(frame) == pytest.approx(expected, rel=0.15)
+
+    @pytest.mark.parametrize("position", [0, 777, 4999])
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda values: [{"tag": "A", "value": value} for value in values],
+            lambda values: values,
+            lambda values: pd.DataFrame({"A": pd.Series(values, dtype=object)}),
+            lambda values: pd.DataFrame({"A": pd.Series(values, dtype="string[python]")}),
+            lambda values: pd.DataFrame(
+                [values[i : i + 1000] for i in range(0, 5000, 1000)], dtype=object
+            ),
+        ],
+        ids=["records", "list", "object frame", "string frame", "wide frame"],
+    )
+    def test_one_large_text_is_found_anywhere(self, make, position):
+        values = [f"value {n}" for n in range(5000)]
+        plain = _estimate_size(make(list(values)))
+        values[position] = text(20 * MIB)
+        assert _estimate_size(make(values)) - plain == pytest.approx(20 * MIB, rel=0.01)
+
+    def test_large_texts_count_once_each(self):
+        shared = text(2000)
+        records = [{"value": shared if n % 2 else text(2000) + str(n)} for n in range(5000)]
+        assert _estimate_size(records) == pytest.approx(2500 * 2050 + 5000 * 190, rel=0.15)
+
+    def test_large_text_is_not_cached_above_the_limit(self):
+        cache = AspenCache(CacheConfig(max_bytes=MIB))
+        records = [{"value": float(n)} for n in range(1100)]
+        records[611]["value"] = text(20 * MIB)  # type: ignore[assignment]
+        cache.set("read", records, n=0)
+        assert cache.get_stats()["size"] == 0
 
     def test_shared_text_counts_once(self):
         """A description column holds the same string in every row."""

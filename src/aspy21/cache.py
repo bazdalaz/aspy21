@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import random
 import sys
 import threading
@@ -14,7 +15,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
-from itertools import chain
+from itertools import chain, repeat
 from typing import Any
 
 import numpy as np
@@ -66,6 +67,10 @@ _SAMPLE_SIZE = 500
 # Record fields whose text is shared by all records of a tag
 _SHARED_FIELDS = frozenset({"tag", "description"})
 
+# Text above this size, in bytes, is not left to the sample but counted: a few such values
+# can take more memory than everything else
+_LARGE_TEXT = 1000
+
 # Measured memory of the objects around the data, in bytes: a cache entry, a DataFrame, and a
 # DataFrame column that is stored on its own, as text is in pandas 3
 _ENTRY_OVERHEAD = 1000
@@ -85,6 +90,14 @@ def _sample(items: list, size: int) -> tuple[list, float]:
     return random.Random(0).sample(items, size), count / size
 
 
+def _add_large(values: list, large: dict[int, int]) -> None:
+    """Add the sizes of the values above _LARGE_TEXT to large, by id."""
+    # Most results have none, and max() finds that out several times faster than a loop
+    if max(map(sys.getsizeof, values, repeat(0)), default=0) > _LARGE_TEXT:
+        sizes = ((id(value), sys.getsizeof(value, 0)) for value in values)
+        large.update((key, size) for key, size in sizes if size > _LARGE_TEXT)
+
+
 @dataclass(slots=True)
 class _Found:
     """An object found by _estimate_size()."""
@@ -95,10 +108,11 @@ class _Found:
     times: int = 1
 
 
-def _frame_size(frame: pd.DataFrame) -> tuple[int, list[tuple[list, float]]]:
+def _frame_size(frame: pd.DataFrame, large: dict[int, int]) -> tuple[int, list[tuple[list, float]]]:
     """Return the size of a DataFrame without its Python objects, and a sample of those.
 
-    The sample holds, for each column looked at, values and their weight.
+    The sample holds, for each column looked at, values and their weight. The sizes of all
+    large values are added to large.
     """
     rows = len(frame)
     # A new frame without attrs, which pandas copies for each column taken from a frame
@@ -120,8 +134,12 @@ def _frame_size(frame: pd.DataFrame) -> tuple[int, list[tuple[list, float]]]:
 
     samples = []
     positions, column_weight = _sample(with_objects, _SAMPLE_SIZE // 5)
-    for position in positions:
+    sampled = set(positions)
+    for position in with_objects:
         values = frame.iloc[:, position].tolist()
+        _add_large(values, large)
+        if position not in sampled:
+            continue
         values, weight = _sample(values, max(_SAMPLE_SIZE // len(positions), 20))
         samples.append((values, weight * column_weight))
     return int(size), samples
@@ -132,9 +150,10 @@ def _estimate_size(value: Any) -> int:
 
     Long lists are measured from a sample. An object found more than once, such as the tag
     name in every record, is shared and counts once. An object found once stands for others
-    that are not in the sample.
+    that are not in the sample. Large text in the values is counted, wherever it is.
     """
     found: dict[int, _Found] = {}  # by id
+    large: dict[int, int] = {}  # sizes by id
     stack: list[tuple[Any, float, Any]] = [(value, 1.0, None)]
     while stack:
         item, weight, field = stack.pop()
@@ -143,7 +162,7 @@ def _estimate_size(value: Any) -> int:
             known.times += 1
             continue
         if isinstance(item, pd.DataFrame):
-            size, columns = _frame_size(item)
+            size, columns = _frame_size(item, large)
             stack.append((item.attrs, weight, None))
             for values, value_weight in columns:
                 stack.extend((child, weight * value_weight, None) for child in values)
@@ -154,6 +173,8 @@ def _estimate_size(value: Any) -> int:
                 stack.extend((child, weight, key) for key, child in item.items())
             elif isinstance(item, (list, tuple, set, frozenset)):
                 children, child_weight = _sample(list(item), _SAMPLE_SIZE)
+                if child_weight > 1:
+                    _add_large([i.get("value") if isinstance(i, dict) else i for i in item], large)
                 stack.extend((child, weight * child_weight, field) for child in children)
         found[id(item)] = _Found(size, weight, field)
 
@@ -162,8 +183,10 @@ def _estimate_size(value: Any) -> int:
     # used for values: a few shared ones among long unique text would hide most of the text
     once = Counter(item.field for item in found.values() if item.times == 1)
     twice = Counter(item.field for item in found.values() if item.times == 2)
-    total = 0.0
-    for item in found.values():
+    total = float(sum(large.values()))
+    for key, item in found.items():
+        if key in large:
+            continue
         weight = item.weight if item.times == 1 else 1.0
         if weight > 1 and item.field in _SHARED_FIELDS and twice[item.field]:
             weight = min(weight, 1 + once[item.field] / (2 * twice[item.field]))
@@ -222,7 +245,8 @@ class CacheConfig:
         max_bytes: Memory limit for all entries together, in bytes (default: 512 MiB), or
             None for no limit. The least recently used entries are evicted to stay within
             it, and a result larger than the limit is not cached. Sizes are estimates:
-            large results are measured from a sample
+            large results are measured from a sample, to which text values over 1 kB are
+            added
 
     Raises:
         ValueError: If a size or time is not an int or is too small
@@ -291,7 +315,7 @@ class CacheEntry:
 
     def is_expired(self) -> bool:
         """Check if entry has expired."""
-        return time.monotonic() > self.expires_at
+        return time.monotonic() >= self.expires_at
 
     def __repr__(self) -> str:
         """String representation."""
@@ -313,6 +337,7 @@ class AspenCache:
         self.config = config or CacheConfig()
         self._cache: dict[str, CacheEntry] = {}
         self._bytes = 0  # sum of the entries' sizes
+        self._next_expiry = math.inf  # no entry expires before this time
         self._generation = 0  # number of invalidate() and invalidate_where() calls
         self._lock = threading.Lock()
         self._hits = 0
@@ -376,9 +401,12 @@ class AspenCache:
 
     def _cleanup_expired(self) -> None:
         """Remove expired entries from cache."""
+        if time.monotonic() < self._next_expiry:
+            return  # looking at every entry would slow down each hit
         expired_keys = [k for k, v in self._cache.items() if v.is_expired()]
         for key in expired_keys:
             self._remove(key)
+        self._next_expiry = min((v.expires_at for v in self._cache.values()), default=math.inf)
         if expired_keys:
             logger.debug(f"Cleaned up {len(expired_keys)} expired cache entries")
 
@@ -398,17 +426,13 @@ class AspenCache:
         key = self._generate_key(operation, **params)
 
         with self._lock:
+            # All of them, so that old results do not wait in memory for the next set()
+            self._cleanup_expired()
             entry = self._cache.get(key)
 
             if entry is None:
                 self._misses += 1
                 logger.debug(f"Cache miss: {operation} (key={key})")
-                return None
-
-            if entry.is_expired():
-                self._remove(key)
-                self._misses += 1
-                logger.debug(f"Cache expired: {operation} (key={key})")
                 return None
 
             self._hits += 1
@@ -472,6 +496,7 @@ class AspenCache:
                 return
             self._evict_for(size)
             self._cache[key] = entry
+            self._next_expiry = min(self._next_expiry, entry.expires_at)
             self._bytes += size
             logger.debug(
                 f"Cache set: {operation} (key={key}, ttl={ttl_seconds}s, about {size} bytes)"
