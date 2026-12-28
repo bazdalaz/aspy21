@@ -100,7 +100,7 @@ NOT_A_TIME = [
     True,
     timedelta(hours=1),
     pd.NaT,
-    np.datetime64("NaT"),
+    np.datetime64("NaT", "s"),
     ["2025-01-02"],
 ]
 
@@ -126,3 +126,64 @@ def test_other_values_raise_before_any_request(mock_api, value):
                 call()
 
     assert not mock_api.calls
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "sent", "seconds"),
+    [
+        ("08:00:00.9", "08:00:02.1", ("08:00:00", "08:00:02"), 2),
+        ("08:00:00.9", "09:00:00.1", ("08:00:00", "09:00:00"), 3600),
+        ("08:00:00.1", "08:00:02.9", ("08:00:00", "08:00:02"), 2),
+        ("08:00:00.999999999", "08:00:01", ("08:00:00", "08:00:01"), 1),
+    ],
+)
+def test_period_covers_the_range_sent(mock_api, start, end, sent, seconds):
+    """Fractions are cut off before the period is computed."""
+    day = "2025-01-02T"
+    expected = [*(f"02-Jan-25 {time}" for time in sent), str(seconds * 10)]
+
+    assert sent_range(mock_api, day + start, day + end, read_type=ReaderType.AVG) == expected
+
+
+def test_period_of_a_range_that_ends_now(mock_api, monkeypatch):
+    now = pd.Timestamp("2025-01-02 09:00:00.1")
+    monkeypatch.setattr("aspy21.client.server_now", lambda tz: now)
+
+    sent = sent_range(mock_api, "2025-01-02T08:00:00.9", None, read_type=ReaderType.AVG)
+
+    assert sent == ["02-Jan-25 08:00:00", "02-Jan-25 09:00:00", "36000"]
+
+
+def test_range_within_one_second_is_read(mock_api):
+    """The end is not before the start in whole seconds."""
+    sent = sent_range(mock_api, "2025-01-02T08:00:00.9", "2025-01-02T08:00:00.1")
+
+    assert sent == ["02-Jan-25 08:00:00"] * 2
+
+
+@pytest.mark.usefixtures("definitions_known")
+def test_equal_ranges_share_a_cached_result(mock_api):
+    row = {"ts": "2025-01-02T08:00:00.000000Z", "name": "T1", "value": 1.0}
+    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[row]))
+    starts = [
+        "2025-01-02 08:00:00",
+        "2025-01-02T08:00",
+        "2025-01-02T08:00:00.123456789",
+        "2025-01-02T07:00:00Z",
+        "2025-01-02T09:00:00.5+02:00",
+        datetime(2025, 1, 2, 8, 0, 0, 999),
+        pd.Timestamp("2025-01-02 08:00:00.999999999"),
+        pd.Timestamp("2025-01-02 07:00", tz="UTC").as_unit("ns"),
+        np.datetime64("2025-01-02T08"),
+    ]
+
+    with client(cache=True) as c:
+        results = [
+            c.read(["T1"], start=start, end=date(2025, 1, 3), read_type=ReaderType.RAW)
+            for start in starts
+        ]
+        assert route.call_count == 1
+        assert all(result == results[0] for result in results)
+        for start in starts:
+            c.read(["T1"], start=starts[0], end="2025-01-03", read_type=ReaderType.RAW)
+            assert c.invalidate_cache(start=start, end="2025-01-03 00:00:00.7") == 1

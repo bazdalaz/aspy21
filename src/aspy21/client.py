@@ -819,8 +819,9 @@ class AspenClient:
         cache or IP.21.
 
         Returns:
-            The effective read type, start/end as ISO server-local times (end is the
-            current time when only start is given), and interval and limit as ints
+            The effective read type, start/end as ISO server-local times in whole
+            seconds (end is the current time when only start is given), and interval and
+            limit as ints
 
         Raises:
             ValueError: If an argument is invalid (see read())
@@ -842,7 +843,7 @@ class AspenClient:
         # IP.21 interprets query times as server local time
         start_ts = to_server_time(start, tz, "start")
         if end is None:
-            end_ts = server_now(tz)
+            end_ts = server_now(tz).replace(microsecond=0, nanosecond=0)
             logger.debug(f"End time not provided, using current time: {end_ts}")
         else:
             end_ts = to_server_time(end, tz, "end")
@@ -922,6 +923,7 @@ class AspenClient:
                 midnight). Any other text or type raises ValueError. If start and end are
                 both omitted, the current values are read (SNAPSHOT). Naive values are server
                 local time; timezone-aware values are converted (see server_timezone).
+                Fractions of a second are cut off.
             end: End of the range, given like start. Defaults to the current time when only
                 start is given.
             interval: Interval in seconds. For INT reads, the spacing of interpolated values;

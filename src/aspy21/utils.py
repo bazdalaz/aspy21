@@ -94,6 +94,9 @@ _ISO_TIME = re.compile(r"(?:\d{4}-\d\d-\d\d|\d{8})(?:[Tt ]\d.*)?")
 def parse_time(value: object, name: str = "time") -> pd.Timestamp:
     """Return a time argument as a Timestamp, timezone-aware if the value has an offset.
 
+    Fractions of a second are cut off, as IP.21 takes whole seconds. This is done here, before
+    anything uses the time, so the query, the period of an aggregate and the cache key agree.
+
     The only place that decides which times the client accepts: ISO 8601 text with a whole
     date (a time and an offset are optional), datetime, pandas Timestamp, date (its midnight)
     and numpy datetime64. pandas would also read "03.04.2025" as 4 March, a number as
@@ -115,6 +118,8 @@ def parse_time(value: object, name: str = "time") -> pd.Timestamp:
     elif isinstance(value, (date, np.datetime64)):
         time = pd.Timestamp(value)
     if isinstance(time, pd.Timestamp):  # not NaT
+        if time.microsecond or time.nanosecond:
+            time = time.replace(microsecond=0, nanosecond=0)
         return time
     raise ValueError(
         f'{name} must be ISO 8601 text such as "2025-01-31 08:00:00" or '
@@ -136,7 +141,7 @@ def to_server_time(
         name: Name of the argument, for the messages of errors
 
     Returns:
-        Naive pandas Timestamp in server local time
+        Naive pandas Timestamp in server local time, in whole seconds
 
     Raises:
         ValueError: If value is not a time (see parse_time())

@@ -494,7 +494,7 @@ class TestPeriodUnderOneSecond:
         ("start", "end"),
         [
             pytest.param("2025-10-26T02:00:00", "2025-10-26T02:00:00", id="zero"),
-            pytest.param("2025-10-26T01:59:59.500", "2025-10-26T02:00:00", id="half-second"),
+            pytest.param("2025-10-26T02:00:00.100", "2025-10-26T02:00:00.900", id="same-second"),
             # 02:30 +01:00 is after 02:00 +02:00, but 30 minutes before it on the clock
             pytest.param("2025-10-26T02:30:00+02:00", "2025-10-26T02:00:00+01:00", id="negative"),
         ],
