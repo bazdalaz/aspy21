@@ -94,6 +94,7 @@ class SnapshotReader(BaseReader):
             tags=tags,
             datasource=self.datasource,
             with_description=with_description,
+            include_status=include_status,
         )
 
         sql_url = f"{self.base_url}/SQL"

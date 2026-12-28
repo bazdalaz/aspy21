@@ -116,6 +116,14 @@ The [tag definitions](reading.md#value-types) are shared in the same way, but co
 only if the client has no `auth` and no credentials in `base_url`. In that case, a cookie renewed in
 every reply also repeats the request for the definitions on every read.
 
+If your program makes a client for each call, two things decide whether anything is remembered:
+
+- Pass the same `auth` each time: an equal `(user, password)` tuple, or one `httpx.Auth` object kept
+  for all clients. With a new Auth object, or a new `http_client`, for each client, every client
+  counts as another user: it finds nothing in the cache and asks for the tag definitions again
+- Keep one `AspenCache` and pass it to every client. The cache made by `cache=True` ends with its
+  client
+
 Use one client for each user when event hooks, or an Auth object that signs for changing users, add
 the login to a request: the cache cannot see what they send. It cannot see either how a provided
 `http_client` checks certificates.
@@ -206,6 +214,8 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 
 - All cache operations are thread-safe
 - Can be safely used in multi-threaded applications
+- Equal reads that run at the same time are all sent to the server: a result is found in the cache
+  only after the first of them has finished
 
 ### Memory
 

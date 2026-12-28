@@ -76,6 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The index of a DataFrame never has a `freq`. Some aggregate reads had one by accident
 - With pandas 2, a `ZoneInfo` as `server_timezone` is as fast as the name of the zone: 116,400 rows
   take 0.20 s in the client instead of 0.58 s, if clocks do not change between them
+- Reads of many tags that reach the row limit send fewer requests or move fewer rows: 500 tags with
+  27 values each and `limit=5` take 2 requests instead of 408, and 100 tags with 30,000 values each
+  and `limit=10_000` return 1.7 million rows instead of 2.9 million
+- Current values are read without the status unless `include` asks for it, which makes the reply about
+  30% smaller. A search by description no longer asks for the current value of each tag
 
 ### Fixed
 - With `server_timezone`, values of the hour that is repeated when clocks go back get the right
@@ -110,6 +115,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tag named `self` no longer raises `TypeError` when its values are converted
 - An empty DataFrame has a time index with a name and the zone of `server_timezone`, like any other
   result, so `df.resample()` works on it. It had an index of integers
+- Default parameters of a provided `http_client` no longer replace the query of a search by tag name.
+  With httpx 0.28 or newer, the data source, the pattern and the limit were lost. The parameters are
+  still sent, except those named like one of the query
+- When many tags reach the row limit and the server does not return them in the order of the query, no
+  tag with data is reported as having none
+- The status of a tag in RAW and INT reads no longer changes from `8` to `8.0` because of a null status
+  after the row limit
+- A search pattern with thousands of `*` in a row is as fast as one with a single `*`
 
 ## [0.6.0] - 2026-12-26
 

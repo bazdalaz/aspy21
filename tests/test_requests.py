@@ -124,9 +124,11 @@ def test_history_of_one_tag_with_interval(sent):
 @pytest.mark.parametrize(
     ("include", "columns"),
     [
-        (IncludeFields.NONE, "name, name->ip_input_value, name->ip_input_quality"),
+        (IncludeFields.NONE, "name, name->ip_input_value"),
+        (IncludeFields.STATUS, "name, name->ip_input_value, name->ip_input_quality"),
+        (IncludeFields.DESCRIPTION, "name, name->ip_description, name->ip_input_value"),
         (
-            IncludeFields.DESCRIPTION,
+            IncludeFields.ALL,
             "name, name->ip_description, name->ip_input_value, name->ip_input_quality",
         ),
     ],
@@ -194,7 +196,7 @@ def test_search_by_description(sent, tag, limit, rows, name_filter):
     assert sent("aspy21_search") == (
         attributes("aspy21_search", rows, response="Original"),
         (
-            "Select name width 256, name->ip_description d, name->ip_input_value "
+            "Select name width 256, name->ip_description d "
             f"from all_records where d like '%flow%'{name_filter}"
         ),
     )
@@ -222,3 +224,81 @@ def test_descriptions_of_tags_found_by_name(sent, mock_api):
         "getTrendable": "0",
     }
     assert browse.headers["Authorization"] == AUTHORIZATION
+
+
+@pytest.mark.parametrize(
+    ("defaults", "others"),
+    [
+        ({"key": "a b&c"}, [("key", "a b&c")]),
+        ({"dataSource": "OTHER", "tag": "X*", "max": "1", "getTrendable": "1"}, []),
+        ([("role", "a"), ("tag", "X*"), ("role", "b")], [("role", "a"), ("role", "b")]),
+    ],
+)
+def test_browse_with_default_params_of_the_http_client(mock_api, defaults, others):
+    """They are sent, but do not replace the query."""
+    mock_api.route().mock(side_effect=answer)
+    with httpx.Client(params=defaults) as http:
+        client = AspenClient(BASE_URL, datasource="A B", http_client=http)
+        assert client.search("T?x*", limit=7) == []
+        client.read(["T1"])
+
+    browse, *posts = [call.request for call in mock_api.calls]
+    assert sorted(browse.url.params.multi_items()) == sorted(
+        [("dataSource", "A B"), ("tag", "T*x*"), ("max", "10000"), ("getTrendable", "0"), *others]
+    )
+    for post in posts:
+        assert httpx.QueryParams(defaults) == post.url.params
+
+
+@pytest.mark.parametrize(
+    ("pattern", "browse", "like"),
+    [
+        ("T***1", "T*1", "T%1"),
+        ("***", "*", None),
+        ("", "*", None),
+        ("T**?*??1", "T*1", "T%_%__1"),
+        ("*T_**", "*T_*", "%T!_%"),
+    ],
+)
+def test_a_run_of_stars_is_sent_as_one(sent, mock_api, pattern, browse, like):
+    with client() as c:
+        c.search(pattern)
+        c.search(pattern, description="a**b")
+
+    assert mock_api.calls[0].request.url.params["tag"] == browse
+    sql = sent("aspy21_search")[1]
+    assert "d like 'a%b'" in sql
+    assert f"name like '{like}'" in sql if like else "name like" not in sql
+
+
+@pytest.mark.parametrize(
+    ("defaults", "others"),
+    [
+        ({}, b""),
+        ({"key": "a&b=c *", "tag": "X"}, b"&key=a%26b%3Dc%20*"),
+        ({"k y": "\u00e9+#%2A"}, b"&k%20y=%C3%A9%2B%23%252A"),
+    ],
+)
+def test_raw_browse_query_with_retry_auth_and_hooks(mock_api, defaults, others):
+    """IP.21 needs the * itself. Everything else is as in any other request."""
+    route = mock_api.get(url__startswith=f"{BASE_URL}/Browse")
+    route.mock(side_effect=[httpx.Response(503), httpx.Response(200, json={"data": {"tags": []}})])
+    hooked: list[bytes] = []
+    hooks = {"request": [lambda request: hooked.append(request.url.query)]}
+    with httpx.Client(params=defaults, auth=AUTH, event_hooks=hooks) as http:
+        AspenClient(BASE_URL, datasource="A B", http_client=http).search("T #?1*", limit=7)
+
+    query = b"dataSource=A%20B&tag=T%20%23*1*&max=10000&getTrendable=0" + others
+    assert hooked == [query, query]
+    for call in mock_api.calls:
+        assert call.request.url.query == query
+        assert call.request.headers["Authorization"] == AUTHORIZATION
+
+
+def test_browse_without_default_params_keeps_the_star(sent, mock_api):
+    with client() as c:
+        c.search("T #*", limit=7)
+
+    assert mock_api.calls[0].request.url.query == (
+        b"dataSource=PLANT_B&tag=T%20%23*&max=7&getTrendable=0"
+    )

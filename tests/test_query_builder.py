@@ -17,7 +17,7 @@ def test_build_snapshot_sql_query_multiple_tags():
     assert 'ds="IP21"' in xml
     assert 'm="2"' in xml
     expected_query = (
-        "Select name, name->ip_input_value, name->ip_input_quality from all_records "
+        "Select name, name->ip_input_value from all_records "
         "where name in ('VALVE_1.PV', 'PRESS_1.PV')"
     )
     assert expected_query in xml
@@ -29,6 +29,7 @@ def test_build_snapshot_sql_query_with_description_single_tag():
         tags="REACTOR_1.PHASE",
         datasource="PLANT",
         with_description=True,
+        include_status=True,
     )
 
     expected_query = (
@@ -259,13 +260,18 @@ def test_search_query_without_literal_wildcards_is_unchanged(description, tag_pa
         '<SQL g="aspy21_search" t="SQLplus" ds="IP21" '
         'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
         'm="7" to="30" response="Original" s="1"><![CDATA['
-        "Select name width 256, name->ip_description d, name->ip_input_value "
+        "Select name width 256, name->ip_description d "
         f"from all_records where {where}]]></SQL>"
     )
 
 
 def test_search_query_omits_name_filter_for_star():
     assert "name like" not in _search_sql("pump")
+
+
+@pytest.mark.parametrize("tag_pattern", ["***", ""])
+def test_search_query_omits_name_filter_for_a_pattern_that_matches_all(tag_pattern):
+    assert _search_sql("pump", tag_pattern) == _search_sql("pump")
 
 
 @pytest.mark.parametrize(
@@ -285,6 +291,11 @@ def test_search_query_omits_name_filter_for_star():
         ("[AB]", "A", False),
         ("*", "", True),
         ("", "anything", True),
+        ("***", "", True),
+        ("a**b***", "AxxBx", True),
+        ("a**b***", "xAxxB", False),
+        ("a*?*b", "AB", False),  # ? still needs its character
+        ("a*?*b", "AxB", True),
     ],
 )
 def test_pattern_matcher(pattern, value, matches):
@@ -308,6 +319,17 @@ def test_pattern_matcher_is_fast_on_many_stars():
 
     started = time.perf_counter()
     assert not pattern_matcher("*a" * 14 + "b")("a" * 28)
+    assert time.perf_counter() - started < 0.1
+
+
+def test_pattern_matcher_is_fast_on_a_long_run_of_stars():
+    import time
+
+    from aspy21.query_builder import pattern_matcher
+
+    matches = pattern_matcher("T" + "*" * 10_000 + "x")
+    started = time.perf_counter()
+    assert not any(matches(f"T{i}") for i in range(1000))
     assert time.perf_counter() - started < 0.1
 
 

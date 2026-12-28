@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import urllib.parse
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +39,11 @@ DESCRIPTION_CHUNK = 500
 FoundTag = tuple[str, str]
 
 
+def _encode(params: Iterable[tuple[str, str | int]]) -> str:
+    """Encode a query. The * of a pattern stays: the server does not read %2A as one."""
+    return urllib.parse.urlencode(list(params), safe="*", quote_via=urllib.parse.quote)
+
+
 @dataclass(frozen=True)
 class SearchServer:
     """The server a search asks, and how its requests are sent."""
@@ -53,9 +59,23 @@ class SearchServer:
         """URL of the SQL endpoint."""
         return f"{self.base_url}/SQL"
 
-    def get(self, url: str) -> httpx.Response:
-        """Send a GET request, repeating it after transient failures."""
-        return send(self.http_client, "GET", url, retries=self.retries, auth=self.auth)
+    def browse(self, params: dict[str, str | int]) -> httpx.Response:
+        """Send a query to the Browse endpoint, repeating it after transient failures."""
+        url = f"{self.base_url}/Browse"
+        logger.info(f"Browse request: GET {url}?{_encode(params.items())}")
+        logger.debug(f"Query params: {params}")
+        # httpx would replace the query with the default params of the client, or encode the *
+        defaults = self.http_client.params.multi_items()
+        others = [(name, value) for name, value in defaults if name not in params]
+        query = _encode([*params.items(), *others]).encode("ascii")
+        return send(
+            self.http_client,
+            "GET",
+            url,
+            retries=self.retries,
+            auth=self.auth,
+            raw_query=query,
+        )
 
     def post_sql(self, xml: str) -> httpx.Response:
         """Send a query to the SQL endpoint, repeating it after transient failures."""
@@ -338,23 +358,17 @@ def browse_tags(
     Raises:
         AspenBrowseError: If Browse reports an error or returns an unexpected response
     """
-    params = {
+    params: dict[str, str | int] = {
         "dataSource": server.datasource,
         # Browse matches neither substrings nor ?: send the pattern wrapped in
         # *...* when it has no wildcards, with ? widened to *. The server then
         # returns a superset, and the client filter below keeps the result exact
-        "tag": effective_pattern(tag).replace("?", "*"),
+        "tag": effective_pattern(effective_pattern(tag).replace("?", "*")),
         "max": max_results,
         "getTrendable": 0,
     }
-    # Encoded by hand, to keep the * of the pattern
-    encoded_params = urllib.parse.urlencode(params, safe="*", quote_via=urllib.parse.quote)
-    browse_url = f"{server.base_url}/Browse?{encoded_params}"
-    logger.info(f"Browse request: GET {browse_url}")
-    logger.debug(f"Query params: {params}")
-
     try:
-        response = server.get(browse_url)
+        response = server.browse(params)
         logger.debug(f"Response status: {response.status_code}")
 
         name_matches = pattern_matcher(tag, case_sensitive=case_sensitive)

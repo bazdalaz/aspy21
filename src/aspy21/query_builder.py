@@ -7,6 +7,7 @@ Each builder handles a specific query format (SQL history, snapshot, search, agg
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -65,7 +66,8 @@ def effective_pattern(pattern: str) -> str:
 
     Only ``*`` (any run of characters) and ``?`` (exactly one character) are wildcards. A
     pattern without either matches as a substring, so it is wrapped in ``*...*``; a pattern
-    with wildcards is used as written.
+    with wildcards is used as written, except that a run of ``*`` becomes one: it means the
+    same, and each ``*`` costs time for every name compared.
 
     Args:
         pattern: Search pattern as given by the caller
@@ -73,9 +75,9 @@ def effective_pattern(pattern: str) -> str:
     Returns:
         The pattern that is matched against the whole value
     """
-    if "*" in pattern or "?" in pattern:
-        return pattern
-    return f"*{pattern}*"
+    if "*" not in pattern and "?" not in pattern:
+        pattern = f"*{pattern}*"
+    return re.sub(r"\*{2,}", "*", pattern)
 
 
 # Marks a literal % or _ in a LIKE pattern. IP.21 accepts it in LIKE ... ESCAPE
@@ -341,6 +343,7 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
         tags: list[str] | str,
         datasource: str,
         with_description: bool = False,
+        include_status: bool = False,
     ) -> str:
         """Generate SQL query for current snapshot values.
 
@@ -348,6 +351,7 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
             tags: One or more tag names to fetch.
             datasource: Aspen datasource name.
             with_description: Include ip_description field in response.
+            include_status: Include ip_input_quality field in response.
 
         Returns:
             XML query string for SQL snapshot endpoint.
@@ -360,7 +364,8 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
         if with_description:
             select_fields.append("name->ip_description")
         select_fields.append("name->ip_input_value")
-        select_fields.append("name->ip_input_quality")
+        if include_status:
+            select_fields.append("name->ip_input_quality")
 
         select_clause = ", ".join(select_fields)
         tag_list_str = ", ".join(sql_literal(tag) for tag in tag_list)
@@ -394,22 +399,23 @@ class SqlSearchQueryBuilder(QueryBuilder):
             datasource: Aspen datasource name
             description: Description pattern (``*`` and ``?`` wildcards; substring match
                 when it has neither)
-            tag_pattern: Tag name pattern, same rule; "*" adds no name filter
+            tag_pattern: Tag name pattern, same rule; one that matches every name, such as "*",
+                adds no name filter
             max_results: Maximum number of results
 
         Returns:
-            XML query string for SQL endpoint
+            XML query string for SQL endpoint; rows are name, description
         """
         # The caller still filters the rows with pattern_matcher(), which is the exact rule
         where_clauses = [like_condition("d", description)]
-        if tag_pattern != "*":
+        if effective_pattern(tag_pattern) != "*":
             where_clauses.append(like_condition("name", tag_pattern))
 
         where_clause = " and ".join(where_clauses)
 
         # The names are not known before, so they always get the width
         sql_query = (
-            f"Select {_WIDE_NAME_COLUMN}, name->ip_description d, name->ip_input_value "
+            f"Select {_WIDE_NAME_COLUMN}, name->ip_description d "
             f"from all_records where {where_clause}"
         )
 

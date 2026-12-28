@@ -92,7 +92,9 @@ These rules hold for `tag` and `description`:
   `search("FIC101", limit=1)` returns `FIC101` when it exists. Such a search asks the
   server for at least 10,000 tags even when `limit` is small, and the server cuts its
   answer at the larger of 10,000 and `limit` (or `max_tags`) before the exact match is
-  moved first: with more matches than that, the exact tag can be missing
+  moved first: with more matches than that, the exact tag can be missing. It stays a single
+  request, but the server prepares up to 10,000 names for it. With many tags, a pattern with
+  a wildcard, such as `"FIC101*"`, and a small `limit` is cheaper
 - The substring rule holds in hybrid mode too: `search("FIC101", start=...)` reads every
   tag containing `FIC101`. To read one known tag, use `read()`, or pass `max_tags=1` (the
   exact match comes first)

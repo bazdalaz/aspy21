@@ -167,7 +167,9 @@ def detect_features() -> dict[str, bool]:
         "aggregate row limit, response=Record": has_param(
             query_builder.SqlAggregatesQueryBuilder.build, "max_rows"
         ),
-        "re-reads in rounds": hasattr(base_reader, "_round_row_limit"),
+        "re-reads in rounds": any(
+            hasattr(base_reader, name) for name in ("_REQUEST_ROWS", "_round_row_limit")
+        ),
         "wall-clock aggregate periods": hasattr(query_builder, "wall_clock_period"),
         "empty-body handling": hasattr(errors, "sql_response_json"),
         "value types by definition": hasattr(query_builder, "SqlDefinitionQueryBuilder"),
