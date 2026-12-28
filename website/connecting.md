@@ -66,7 +66,8 @@ The [time zone](time-zones.md) of the server, [retries](errors.md#retries) and t
 
 Pass an `httpx.Client` as `http_client` for settings such as a proxy or a client certificate.
 `auth`, `timeout` and `verify_ssl` are not applied to it: set them on the `httpx.Client`. Closing
-the `AspenClient` does not close it.
+the `AspenClient` does not close it. With a cache, see also what
+[clients share](caching.md#share-a-cache-across-clients).
 
 For example, to trust the certificate file of a company:
 

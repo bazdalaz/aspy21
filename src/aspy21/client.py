@@ -216,10 +216,11 @@ class AspenClient:
 
     Thread safety: one client can serve several threads, and each read() or search()
     call sends all its requests with the auth it started with, even if another thread
-    replaces the auth of a shared http_client meanwhile. Changing base_url, datasource
-    or server_timezone while other threads use the client is not supported. As a
-    best-effort guard, a call skips caching its result when it sees such a change, but
-    it misses a change that is reverted before the call ends.
+    replaces the auth of a shared http_client meanwhile. A result is not cached when the
+    default headers, default params or cookies of a shared http_client change during the
+    call. Changing base_url, datasource or server_timezone while other threads use the
+    client is not supported. As a best-effort guard, a call skips caching its result when
+    it sees such a change. A change that is reverted before the call ends is missed.
 
     A client cannot be copied or pickled: copy.copy(), copy.deepcopy() and pickle raise
     TypeError, unless a subclass handles its state itself.
@@ -945,11 +946,11 @@ class AspenClient:
             reads. IP_AnalogDef: numbers. IP_TextDef and IP_DiscreteDef: strings, also when
             the server sends digits or a JSON number (2 becomes "2"). The definitions are read
             with one extra request for all tags not known yet, and remembered until the
-            process ends by all its clients with the same server, datasource and credentials;
-            clear_cache() forgets them. If the server rejects that request, a warning is
-            logged, the types of those tags are decided from their values (see below), the
-            result is not cached, and the request is not sent again for 10 minutes. Aggregates
-            are numbers and need no definitions.
+            process ends by all its clients with the same server, datasource, credentials
+            and HTTP settings; clear_cache() forgets them. If the server rejects that
+            request, a warning is logged, the types of those tags are decided from their
+            values (see below), the result is not cached, and the request is not sent again
+            for 10 minutes. Aggregates are numbers and need no definitions.
 
             Values are stripped, as IP.21 pads them ("    52.8"). Nulls are missing. So are
             "", "nan" (any case) and a run of "?" ("????????", sent for a value IP.21 cannot
@@ -1313,7 +1314,7 @@ class AspenClient:
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
         if current_identity() == identity:
-            # Headers or cookies that changed meanwhile may be those of another user
+            # Otherwise it is not known which headers and cookies the request was sent with
             TAG_TYPES.add(identity, found, generation)
         # A tag without a definition has just returned data, so a later look-up may find it
         return {**types, **found}, len(found) == len(asked)

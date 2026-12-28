@@ -386,7 +386,8 @@ when at least 90% of the values are numbers.
 
 - The definitions are read with one extra request for all tags of a read that are not known yet.
   They are remembered until the process ends by all its clients that use the same server,
-  datasource and credentials, also without a cache. `clear_cache()`, or `invalidate_cache()`
+  datasource, credentials and [settings](caching.md#share-a-cache-across-clients), also without a
+  cache. `clear_cache()`, or `invalidate_cache()`
   without arguments, forgets them. Call one of them if a tag was deleted and made again with
   another definition
 - If the server rejects that request, or its reply has no definition field, a warning is logged,
