@@ -7,6 +7,7 @@ read looks like a number. The definitions are read once per tag and remembered.
 from __future__ import annotations
 
 import logging
+import random
 import re
 import threading
 from collections.abc import Iterator
@@ -511,8 +512,7 @@ class TestLookup:
     def test_tag_name_is_escaped(self, server):
         server.add("O'B&<", "IP_TextDef", ["1"])
         with new_client() as client:
-            auth, credentials = client._call_auth()
-            client._read_tag_types(["O'B&<"], (BASE_URL, "IP21", credentials), auth)
+            client._read_tag_types(["O'B&<"], BASE_URL, "IP21", client._call_auth())
 
         assert b"'O''B&<'" in server.lookup_requests[0].content
 
@@ -774,7 +774,7 @@ def test_row_limit_with_re_reads(server, output, caplog):
     assert values_of(result, "TEMP") == [7.0]
     assert server.data_requests > 1
     assert server.lookups == [["TEMP", "VALVE1", "VALVE2"]]
-    assert "VALVE1: returned 2 rows, the row limit" in caplog.text
+    assert "3 tags returned 2 rows, the row limit; values of VALVE1 after " in caplog.text
 
 
 class TestStore:
@@ -800,6 +800,20 @@ class TestStore:
             "D": TagType.TEXT,
         }
         assert len(store) == 3
+
+    def test_many_new_tags_in_a_full_store(self):
+        """The ones added or renewed last stay, whatever the number of new ones."""
+        store = TagTypeStore(max_size=100)
+        expected: dict[str, None] = {}  # in the order of their last add()
+        rng = random.Random(0)
+        for size in (1, 100, 99, 250, 3, 40, 100, 1):
+            tags = [f"T{rng.randrange(400)}" for _ in range(size)]
+            store.add(self.IDENTITY, dict.fromkeys(tags, TagType.TEXT))
+            for tag in dict.fromkeys(tags):
+                expected.pop(tag, None)
+                expected[tag] = None
+            expected = dict.fromkeys(list(expected)[-100:])
+            assert [key for _, key in store._entries] == list(expected)
 
     def test_threads(self):
         store = TagTypeStore(max_size=50)

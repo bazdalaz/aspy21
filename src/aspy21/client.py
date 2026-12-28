@@ -32,9 +32,10 @@ from .auth import (
     _object_token,
     _origin,
     _parse_base_url,
+    _settings_identity,
     _split_url_credentials,
 )
-from .cache import AspenCache, CacheConfig
+from .cache import AspenCache, CacheConfig, lookup, store
 from .errors import AspenSqlError, is_no_data_result, sql_response_json
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
@@ -46,6 +47,7 @@ from .utils import (
     localize_server_index,
     server_now,
     tag_key,
+    timezone_identity,
     to_server_time,
 )
 
@@ -63,6 +65,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT = 30.0  # seconds
 
 _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
+
+# Longest time, in seconds, to cache a read without a value for one of its tags: the values
+# may arrive late, but a misspelt name must not repeat the request on every read
+_INCOMPLETE_TTL = 3600
 
 _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG)
 
@@ -210,10 +216,11 @@ class AspenClient:
 
     Thread safety: one client can serve several threads, and each read() or search()
     call sends all its requests with the auth it started with, even if another thread
-    replaces the auth of a shared http_client meanwhile. Changing base_url, datasource
-    or server_timezone while other threads use the client is not supported. As a
-    best-effort guard, a call skips caching its result when it sees such a change, but
-    it misses a change that is reverted before the call ends.
+    replaces the auth of a shared http_client meanwhile. A result is not cached when the
+    default headers, default params or cookies of a shared http_client change during the
+    call. Changing base_url, datasource or server_timezone while other threads use the
+    client is not supported. As a best-effort guard, a call skips caching its result when
+    it sees such a change. A change that is reverted before the call ends is missed.
 
     A client cannot be copied or pickled: copy.copy(), copy.deepcopy() and pickle raise
     TypeError, unless a subclass handles its state itself.
@@ -257,6 +264,11 @@ class AspenClient:
                         Useful for dependency injection and testing. When given,
                         timeout, verify_ssl and auth are not applied (a warning is
                         logged if they are passed); configure them on the httpx.Client.
+                        With a cache, use one client per user when event hooks or an
+                        Auth object sign requests for changing users: the cache cannot
+                        see that, nor how the httpx.Client checks certificates. It does
+                        see its auth, default headers, default params and the cookies
+                        it sends to base_url.
             cache: Cache configuration:
 
                   - None: No caching (default)
@@ -358,7 +370,7 @@ class AspenClient:
 
         # Cached results are only shared with clients that send the same credentials.
         # Fixed for an own client; a provided one is checked each time (see
-        # _credentials_identity), as its auth can be replaced
+        # _call_auth), as its auth can be replaced
         self._auth_identity = _auth_identity(auth)
 
         self._fallback_auth = (
@@ -372,10 +384,13 @@ class AspenClient:
             self._client = httpx.Client(
                 timeout=_limit_connecting(timeout), verify=verify, auth=auth
             )
+            # Fixed here: assigning verify_ssl later has no effect on requests
+            self._verifies_ssl: bool | None = verify_ssl
             if not verify_ssl:
                 logger.warning("SSL certificate verification is disabled (verify_ssl=False)")
         else:
             self._client = http_client
+            self._verifies_ssl = None  # httpx does not tell; every http_client counts as its own
             ignored = [
                 name
                 for name, passed in (
@@ -608,25 +623,33 @@ class AspenClient:
         return "read_historical"
 
     def _client_cache_identity(
-        self, call_auth: tuple[Auth, str | None] | None = None
-    ) -> dict[str, str | None]:
-        """Return the server, datasource and credentials that cached results come from.
+        self, call_auth: tuple[Auth, str | None] | None = None, *, with_cookies: bool = True
+    ) -> dict[str, str | bool | None]:
+        """Return the server, datasource, credentials and settings that results come from.
 
-        A cache can be shared across clients, so keys must tell servers, datasources
-        and users apart: results may depend on the user's permissions. Credentials are
+        The only place that says what sets clients apart: the keys of cached results,
+        invalidate_cache() and the remembered tag types all use it. A cache can be
+        shared across clients, so keys must tell servers, datasources and users apart:
+        results may depend on the user's permissions. Credentials are
         a keyed digest of a (user, password) tuple, or a token for an Auth object or
         provided http_client (shared only by clients using the same object), never the
         password itself.
+
+        The default headers and query parameters of the HTTP client can name a user as
+        well: a keyed digest of them is included, with the cookies that a provided
+        http_client sends to base_url, unless with_cookies is False. The cookies of an
+        own client are left out, as only the server sets them, for the credentials it
+        got. ``call_auth`` is the auth a call started with; everything else is read now,
+        so comparing two identities shows a change.
         """
+        cookies_for = self.base_url if with_cookies and not self._owns_client else None
         return {
             "base_url": self.base_url,
             "datasource": self.datasource,
             "credentials": (call_auth or self._call_auth())[1],
+            "settings": _settings_identity(self._client, cookies_for=cookies_for),
+            "verify_ssl": self._verifies_ssl,
         }
-
-    def _credentials_identity(self) -> str | None:
-        """Return the identity of the credentials requests are sent with now."""
-        return self._call_auth()[1]
 
     def _call_auth(self) -> tuple[Auth, str | None]:
         """Return the auth to send with every request of one call, and its identity.
@@ -681,7 +704,7 @@ class AspenClient:
             "limit": limit,
             "as_df": as_df,
             # Read results are localized to the server time zone
-            "server_timezone": str(self.server_timezone) if self.server_timezone else None,
+            "server_timezone": timezone_identity(self.server_timezone),
             **self._client_cache_identity(call_auth),
         }
 
@@ -698,14 +721,20 @@ class AspenClient:
     def clear_cache(self) -> int:
         """Clear all cached entries.
 
+        The result of a read or search that is under way in another thread is not cached.
+
         The tag types that all clients in the process remember are forgotten as well, also
         when the cache is disabled; they are not counted.
 
         Returns:
             Number of entries cleared, or 0 if cache disabled
         """
+        # The types first: a read that starts in between may still use the old ones, and is
+        # then not cached
         TAG_TYPES.clear()
         if self._cache:
+            # Here as well, for a subclass of AspenCache with an invalidate() of its own
+            self._cache._generation = object()
             return self._cache.invalidate()
         return 0
 
@@ -716,10 +745,12 @@ class AspenClient:
 
         With no arguments the whole cache is cleared, and the tag types that all clients in
         the process remember are forgotten (see clear_cache()). Otherwise cached read results
-        from this client's server, datasource and credentials are removed when they
+        from this client's server, datasource and credentials, whatever headers, params
+        and cookies its http_client had, are removed when they
         match every argument given: any of their tags is in ``tags``, and their start
         and end equal ``start`` and ``end``. Start and end are compared as server times, so
-        any string accepted by read() for the same instant matches.
+        any string accepted by read() for the same instant matches. The results of reads and
+        searches that are under way in other threads are not cached.
 
         Args:
             tags: Tag names to invalidate, in any letter case (a list, not a single
@@ -732,20 +763,25 @@ class AspenClient:
 
         Raises:
             ValueError: If tags is a string or not iterable, or an item is not a non-empty
-                string, as in read()
+                string, as in read(); if start or end is not a timestamp
         """
         if tags is not None:
             tags = _tag_list(tags)
         if tags is None and start is None and end is None:
             return self.clear_cache()
+        if start is not None:
+            start = to_server_time(start, self.server_timezone).isoformat()
+        if end is not None:
+            end = to_server_time(end, self.server_timezone).isoformat()
         if not self._cache:
             return 0
 
         identity = self._client_cache_identity()
+        # Entries stored with other headers, params or cookies as well: they would be found
+        # again when the old values come back
+        del identity["settings"]
         # Tag names are case-insensitive, as in read()
         tag_set = {tag_key(tag) for tag in tags} if tags is not None else None
-        start = to_server_time(start, self.server_timezone).isoformat() if start else None
-        end = to_server_time(end, self.server_timezone).isoformat() if end else None
 
         def matches(operation: str, params: dict) -> bool:
             if operation not in _READ_CACHE_OPERATIONS:
@@ -762,6 +798,7 @@ class AspenClient:
                 return False
             return end is None or params.get("end") == end
 
+        self._cache._generation = object()  # see clear_cache()
         return self._cache.invalidate_where(matches)
 
     def _resolve_read_args(
@@ -901,11 +938,11 @@ class AspenClient:
                   warning is logged and no status is added
                 - DESCRIPTION: Include description field
                 - ALL: Include both status and description (see STATUS for aggregates)
-            limit: Maximum number of rows to return per tag (default: 100000). A tag that
-                reaches it logs a warning: its values after the last returned row are not
-                read. For several tags, the tags cut short by the shared query are read
-                again together in further queries. At least 1; a float must be a whole
-                number (100.0).
+            limit: Maximum number of rows to return per tag (default: 100000). A warning
+                names the tags that reach it, also when the result comes from the cache:
+                their values after the last returned row are not read. For several tags,
+                the tags cut short by the shared query are read again together in further
+                queries. At least 1; a float must be a whole number (100.0).
             output: Output format (default: JSON)
 
                 - JSON: Return as list of dictionaries
@@ -919,11 +956,11 @@ class AspenClient:
             reads. IP_AnalogDef: numbers. IP_TextDef and IP_DiscreteDef: strings, also when
             the server sends digits or a JSON number (2 becomes "2"). The definitions are read
             with one extra request for all tags not known yet, and remembered until the
-            process ends by all its clients with the same server, datasource and credentials;
-            clear_cache() forgets them. If the server rejects that request, a warning is
-            logged, the types of those tags are decided from their values (see below), the
-            result is not cached, and the request is not sent again for 10 minutes. Aggregates
-            are numbers and need no definitions.
+            process ends by all its clients with the same server, datasource, credentials
+            and HTTP settings; clear_cache() forgets them. If the server rejects that
+            request, a warning is logged, the types of those tags are decided from their
+            values (see below), the result is not cached, and the request is not sent again
+            for 10 minutes. Aggregates are numbers and need no definitions.
 
             Values are stripped, as IP.21 pads them ("    52.8"). Nulls are missing. So are
             "", "nan" (any case) and a run of "?" ("????????", sent for a value IP.21 cannot
@@ -1054,6 +1091,7 @@ class AspenClient:
         # Convert output enum to boolean for internal use
         as_df = output == OutputFormat.DATAFRAME
 
+        end_given = end is not None
         effective_read_type, start, end, interval, limit = self._resolve_read_args(
             start=start, end=end, interval=interval, limit=limit, read_type=read_type
         )
@@ -1099,12 +1137,18 @@ class AspenClient:
 
         cache_key_params: dict | None = None
         cache_operation = ""
-        if self._cache and self._is_historical_data(end):
+        # Taken before any request: a result is not stored if the cache is cleared meanwhile
+        generation = self._cache._generation if self._cache else None
+        notes: list[str] = []  # warnings about the result, repeated when it is a cache hit
+        # Without an end, the read ends now: the next one has another range and never hits
+        if self._cache and end_given and self._is_historical_data(end):
             cache_operation = self._determine_cache_operation(effective_read_type, start, end)
             cache_key_params = build_cache_key_params()
-            cached_result = self._cache.get(cache_operation, **cache_key_params)
+            cached_result, cached_notes = lookup(self._cache, cache_operation, cache_key_params)
             if cached_result is not None:
                 logger.debug(f"Cache hit for {cache_operation}")
+                for note in cached_notes:
+                    logger.warning(note)
                 return cached_result
 
         # Require datasource for historical reads (RAW, INT, MIN, MAX, AVG, RNG)
@@ -1116,7 +1160,7 @@ class AspenClient:
 
         # Another thread may change the settings during the read: the definitions must come
         # from the server and datasource that the values come from
-        identity = (self.base_url, self.datasource, call_auth[1])
+        base_url, datasource = self.base_url, self.datasource
 
         # Select appropriate reader strategy
         for reader in self._readers:
@@ -1131,6 +1175,7 @@ class AspenClient:
                     max_rows=limit,
                     with_description=with_description,
                     auth=call_auth[0],
+                    notes=notes,
                 )
                 break
         else:
@@ -1143,7 +1188,7 @@ class AspenClient:
         if not is_aggregate:
             with_data = {column for frame in frames for column in frame.columns}
             types, types_complete = self._read_tag_types(
-                [tag for tag in tags if tag in with_data], identity, call_auth[0]
+                [tag for tag in tags if tag in with_data], base_url, datasource, call_auth
             )
         # Numeric tags as numbers, text tags as stripped text (the server pads values)
         frames = numeric_tag_values(
@@ -1165,8 +1210,9 @@ class AspenClient:
 
         # Cache the result if enabled
         # Only cache historical data with long TTL to avoid caching current values.
-        # Empty results are not cached: they may be transient (e.g. data not yet archived).
-        if self._cache and cache_key_params is not None and len(result) > 0:
+        # Reads without rows are not cached: they may be transient (e.g. data not yet
+        # archived). The frames decide, as JSON output leaves out rows without a value.
+        if self._cache and cache_key_params is not None and any(map(len, frames)):
             # Not cached if a setting changed during the read: the requests may have
             # been sent with either value
             if not types_complete:
@@ -1174,17 +1220,39 @@ class AspenClient:
                 logger.debug(f"Not caching {cache_operation} result: tag types unavailable")
             elif build_cache_key_params() != cache_key_params:
                 logger.debug(
-                    f"Not caching {cache_operation} result: base_url, datasource or "
-                    "server_timezone changed during the read"
+                    f"Not caching {cache_operation} result: base_url, datasource, "
+                    "server_timezone, or the headers, parameters or cookies of the "
+                    "http_client changed during the read"
                 )
             else:
-                self._cache.set(cache_operation, result, **cache_key_params)
+                with_values = {
+                    column
+                    for frame in frames
+                    for column in frame.columns.intersection(tags)
+                    if not np.all(frame[column].isna())
+                }
+                ttl = None  # the configured one
+                if len(with_values) < len(tags):
+                    ttl = min(self._cache._ttl(cache_operation), _INCOMPLETE_TTL)
+                store(
+                    self._cache,
+                    cache_operation,
+                    result,
+                    cache_key_params,
+                    generation=generation,
+                    ttl_seconds=ttl,
+                    notes=notes,
+                )
                 logger.debug(f"Cached result for {cache_operation}")
 
         return result
 
     def _read_tag_types(
-        self, tags: list[str], identity: tuple[str, str, str | None], auth: Auth
+        self,
+        tags: list[str],
+        base_url: str,
+        datasource: str,
+        call_auth: tuple[Auth, str | None],
     ) -> tuple[dict[str, TagType], bool]:
         """Return the types of tags by their definition, asking IP.21 for the unknown ones.
 
@@ -1194,8 +1262,9 @@ class AspenClient:
 
         Args:
             tags: Tag names
-            identity: Server URL, datasource and credentials identity the values came from
-            auth: Auth to send (see _call_auth)
+            base_url: Server the values came from
+            datasource: Datasource the values came from
+            call_auth: Auth to send, and its identity (see _call_auth)
 
         Returns:
             Types by ``tag_key(name)``, without the tags the server does not know, and
@@ -1208,7 +1277,22 @@ class AspenClient:
                 error status counts as a rejection, as the data request has worked
             httpx.RequestError: For a connection failure or timeout, after any retries
         """
-        base_url, datasource, _ = identity
+        origin = {"base_url": base_url, "datasource": datasource}
+
+        # A login tells users apart: a cookie that the server renews in every reply must not
+        # repeat the look-up on every read. Without one, the cookie may be the login
+        with_cookies = call_auth[0] is _NO_AUTH
+
+        def current_identity() -> tuple[str | bool | None, ...]:
+            return tuple(
+                {
+                    **self._client_cache_identity(call_auth, with_cookies=with_cookies),
+                    **origin,
+                }.values()
+            )
+
+        # Not the identity of the data request: its reply may have set a cookie
+        identity = current_identity()
         types = TAG_TYPES.get(identity, map(tag_key, tags))
         unknown = [tag for tag in tags if tag_key(tag) not in types]
         if not unknown:
@@ -1227,7 +1311,7 @@ class AspenClient:
                 "POST",
                 f"{base_url}/SQL",
                 retries=self.retries,
-                auth=auth,
+                auth=call_auth[0],
                 content=xml,
                 headers={"Content-Type": "text/xml"},
             )
@@ -1241,14 +1325,17 @@ class AspenClient:
                 and e.response.status_code in RETRY_STATUS_CODES
             ):
                 raise
-            if TAG_TYPES.reject(identity):
+            # After a change it is not known what was sent (see below): only warn
+            if current_identity() != identity or TAG_TYPES.reject(identity, generation):
                 logger.warning(
                     f"Tag definitions unavailable, types of tags are decided from their values: {e}"
                 )
             return types, False
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
-        TAG_TYPES.add(identity, found, generation)
+        if current_identity() == identity:
+            # Otherwise it is not known which headers and cookies the request was sent with
+            TAG_TYPES.add(identity, found, generation)
         # A tag without a definition has just returned data, so a later look-up may find it
         return {**types, **found}, len(found) == len(asked)
 
@@ -1319,6 +1406,30 @@ class AspenClient:
             )
         return limit, max_tags
 
+    @overload
+    def _list_tags(
+        self,
+        tag: str,
+        description: str | None,
+        *,
+        case_sensitive: bool,
+        limit: int,
+        with_descriptions: Literal[False],
+        call_auth: tuple[Auth, str | None],
+    ) -> list[str]: ...
+
+    @overload
+    def _list_tags(
+        self,
+        tag: str,
+        description: str | None,
+        *,
+        case_sensitive: bool,
+        limit: int,
+        with_descriptions: bool,
+        call_auth: tuple[Auth, str | None],
+    ) -> list[dict] | list[str]: ...
+
     def _list_tags(
         self,
         tag: str,
@@ -1329,7 +1440,7 @@ class AspenClient:
         with_descriptions: bool,
         call_auth: tuple[Auth, str | None],
     ) -> list[dict] | list[str]:
-        """search() without start: the tags found, from the cache if they are in it."""
+        """Return the tags that a search finds, from the cache if they are in it."""
 
         # The key params are built once and used for the lookup and the store (see read())
         def build_cache_key_params() -> dict:
@@ -1343,9 +1454,10 @@ class AspenClient:
             }
 
         cache_key_params: dict | None = None
+        generation = self._cache._generation if self._cache else None  # see read()
         if self._cache:
             cache_key_params = build_cache_key_params()
-            cached_result = self._cache.get("search", **cache_key_params)
+            cached_result, _ = lookup(self._cache, "search", cache_key_params)
             if cached_result is not None:
                 logger.debug("Cache hit for search")
                 return cached_result
@@ -1375,10 +1487,11 @@ class AspenClient:
                 logger.debug("Not caching search results: tag descriptions unavailable")
             elif build_cache_key_params() != cache_key_params:
                 logger.debug(
-                    "Not caching search results: base_url or datasource changed during the search"
+                    "Not caching search results: base_url, datasource, or the headers, "
+                    "parameters or cookies of the http_client changed during the search"
                 )
             else:
-                self._cache.set("search", result, **cache_key_params)
+                store(self._cache, "search", result, cache_key_params, generation=generation)
                 logger.debug("Cached search results")
         return result
 
@@ -1509,6 +1622,10 @@ class AspenClient:
 
         2. **Hybrid mode** (start parameter provided):
            Searches for tags, then reads their data for the specified time range.
+
+        With a cache, the tags found are remembered for ``CacheConfig.ttl_search`` seconds (an
+        hour by default) in both modes: a tag created meanwhile is found after that, or after
+        clear_cache().
 
         Pattern rule (tag and description):
 
@@ -1669,14 +1786,16 @@ class AspenClient:
                 call_auth=call_auth,
             )
 
-        # Hybrid mode: limit is rows per tag; max_tags caps the tags read. read() caches
-        # the data and gets the descriptions
-        found = find_tags(
-            self._search_server(call_auth[0]),
+        # Hybrid mode: limit is rows per tag; max_tags caps the tags read. The names come from
+        # the cache like those of a search without start. read() caches the data and gets the
+        # descriptions
+        found = self._list_tags(
             tag,
             description,
-            limit=max_tags or SEARCH_TAG_CAP,
             case_sensitive=case_sensitive,
+            limit=max_tags or SEARCH_TAG_CAP,
+            with_descriptions=False,
+            call_auth=call_auth,
         )
         if not found:
             logger.info("No tags found, returning empty result")
@@ -1687,7 +1806,7 @@ class AspenClient:
         # Read the found tags with the same auth as the search, so the rows come from
         # the user whose search found the tags
         return self._read_impl(
-            tags=[name for name, _ in found],
+            tags=found,
             start=start,
             end=end,
             interval=interval,

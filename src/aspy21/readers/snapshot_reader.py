@@ -79,6 +79,7 @@ class SnapshotReader(BaseReader):
         max_rows: int,
         with_description: bool,
         auth: httpx.Auth | None = None,
+        notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read snapshot values for all tags."""
         if not self.datasource:

@@ -1,14 +1,17 @@
 """Tests for caching functionality."""
 
 import copy
+import threading
 import time
 from collections import OrderedDict
+from datetime import date
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from aspy21 import AspenCache, CacheConfig
+from aspy21 import AspenCache, CacheConfig, ReaderType
 
 
 class TestCacheConfig:
@@ -204,6 +207,35 @@ class TestAspenCache:
         assert cache.get("read", tags=["TAG1"]) is None
         assert cache.get("read", tags=["TAG2"]) == "value2"
 
+    @pytest.mark.parametrize(
+        ("operation", "params", "left"),
+        [
+            ("search", {}, ["r1", "r2"]),
+            ("read", {}, ["s1", "s2"]),
+            ("read", {"n": 1}, ["r2", "s1", "s2"]),
+            (None, {"n": 1}, ["r2", "s2"]),
+            ("read", {"tags": ["B", "A"]}, ["r2", "s1", "s2"]),
+            ("read", {"tags": ["A", "B"]}, ["r1", "r2", "s1", "s2"]),
+            ("read", {"n": 1, "tags": ["C"]}, ["r1", "r2", "s1", "s2"]),
+            ("read", {"other": None}, ["r1", "r2", "s1", "s2"]),
+            ("other", {}, ["r1", "r2", "s1", "s2"]),
+        ],
+    )
+    def test_invalidate_filters(self, operation, params, left):
+        """Entries of the operation that have the given parameters, whatever others they have."""
+        cache = AspenCache()
+        entries: dict[str, tuple[str, dict]] = {
+            "r1": ("read", {"n": 1, "tags": ["B", "A"]}),
+            "r2": ("read", {"n": 2, "tags": ["C"]}),
+            "s1": ("search", {"n": 1}),
+            "s2": ("search", {"n": 2}),
+        }
+        for value, (entry_operation, entry_params) in entries.items():
+            cache.set(entry_operation, value, **entry_params)
+
+        assert cache.invalidate(operation, **params) == 4 - len(left)
+        assert [v for v, (op, p) in entries.items() if cache.get(op, **p) == v] == left
+
     def test_cache_stats(self):
         """Test cache statistics."""
         cache = AspenCache()
@@ -231,16 +263,54 @@ class TestAspenCache:
         assert stats["hit_rate_percent"] == 66.67
 
     def test_cache_key_generation_consistency(self):
-        """Test that cache keys are generated consistently."""
+        """The order of the parameters does not matter, the order within a list does."""
         cache = AspenCache()
-
-        # Set with one order
         cache.set("read", "value", tags=["TAG2", "TAG1"], start="2025-01-01")
 
-        # Get with different order (should still match due to sorting)
-        result = cache.get("read", tags=["TAG1", "TAG2"], start="2025-01-01")
+        assert cache.get("read", start="2025-01-01", tags=["TAG2", "TAG1"]) == "value"
+        assert cache.get("read", tags=["TAG1", "TAG2"], start="2025-01-01") is None
 
-        assert result == "value"
+    @pytest.mark.parametrize(
+        ("one", "other"),
+        [
+            pytest.param([1], ["1"], id="number-and-text"),
+            pytest.param([["A", "B"]], ["['A', 'B']"], id="list-and-text"),
+            pytest.param(date(2025, 1, 1), "2025-01-01", id="date-and-text"),
+            pytest.param(None, "None", id="none-and-text"),
+        ],
+    )
+    def test_different_values_with_the_same_text(self, one, other):
+        cache = AspenCache()
+        cache.set("read", "value", key=one)
+        assert cache.get("read", key=one) == "value"
+        assert cache.get("read", key=other) is None
+
+    def test_enum_and_its_value_are_the_same(self):
+        cache = AspenCache()
+        cache.set("read", "value", types=[ReaderType.RAW], one=ReaderType.RAW)
+        assert cache.get("read", types=["RAW"], one="RAW") == "value"
+
+    def test_parameter_named_like_the_operation(self):
+        cache = AspenCache()
+        cache.set("one", "value", op="two")
+        assert cache.get("two", op="two") is None
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "data",
+        [pd.DataFrame({"a": [1]}), pd.Series([1]), pd.Index([1]), np.array([1])],
+        ids=lambda data: type(data).__name__,
+    )
+    def test_data_as_parameter_is_refused(self, data, nested):
+        cache = AspenCache()
+        value = [data] if nested else data
+        for call in (
+            lambda: cache.set("read", "value", data=value),
+            lambda: cache.get("read", data=value),
+            lambda: cache.invalidate("read", data=value),
+        ):
+            with pytest.raises(TypeError, match=f"A {type(data).__name__} cannot be a cache"):
+                call()
 
     def test_cache_with_different_parameters(self):
         """Test that different parameters create different cache entries."""
@@ -481,6 +551,26 @@ class TestInvalidateWhere:
 
         assert cache.invalidate_where(lambda op, params: op == "b") == 1
         assert cache.get("a", tag="X") == 1
+
+    def test_predicate_may_use_the_cache(self):
+        cache = AspenCache()
+        for n in range(3):
+            cache.set("read", f"value{n}", n=n)
+
+        def matches(operation: str, params: dict) -> bool:
+            if params["n"] == 0:
+                cache.set("read", "newer", n=0)  # stored after the call began: stays
+            return cache.get(operation, **params) != "value1"
+
+        # In a daemon thread, so that a deadlock fails the test and does not hang it
+        counts: list[int] = []
+        thread = threading.Thread(
+            target=lambda: counts.append(cache.invalidate_where(matches)), daemon=True
+        )
+        thread.start()
+        thread.join(10)
+        assert counts == [1]
+        assert [cache.get("read", n=n) for n in range(3)] == ["newer", "value1", None]
 
     def test_no_match_returns_zero(self):
         cache = AspenCache()

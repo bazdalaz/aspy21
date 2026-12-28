@@ -191,7 +191,8 @@ def check_row_limit(client, tags, start, end, limit) -> None:
     got = {tag: int(df[tag].count()) if tag in df.columns else 0 for tag in tags[:2]}
     r.check(f"read(limit={limit}) gives every tag {limit} rows", set(got.values()) == {limit}, got)
     limit_warnings = [m for m in warnings.messages if "the row limit" in m]
-    r.check("row-limit warning per tag", len(limit_warnings) == 2, limit_warnings)
+    named = len(limit_warnings) == 1 and all(tag in limit_warnings[0] for tag in tags[:2])
+    r.check("one row-limit warning names both tags", named, limit_warnings)
 
 
 def check_dst_period(client, tags, tz) -> None:

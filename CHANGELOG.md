@@ -46,6 +46,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a missing file is an error
 - The examples show an error by its type and HTTP status, and exit with 1. `.env.example` sets the
   log level to `WARNING`
+- With a cache, a search that also reads data takes the tag names from the cache: a repeated one
+  sends no request. A new tag can take an hour (`ttl_search`) to appear in it
+- One warning for all tags of a read that reach the row limit instead of one for each. It names up
+  to three of them and says how many there are
+- `AspenCache` used directly: lists in a different order are different parameters, and a DataFrame,
+  Series, Index or array as a parameter raises `TypeError`
+- Storing many new tag definitions is faster when the process already remembers 100,000 tags
+
+### Fixed
+- Clients share cached results and tag definitions only if `verify_ssl` and the default headers and
+  parameters of their HTTP clients are the same as well, and the cookies that a provided
+  `http_client` sends to the server (for tag definitions only if the client has no credentials).
+  Use one client per user when event hooks or an Auth object sign requests for changing users
+- Cached reads are kept apart for two `server_timezone` values that have the same name and different
+  offsets
+- The result of a read or search that is under way during `clear_cache()` or `invalidate_cache()` is
+  not cached
+- A read without a value for one of its tags is cached for at most an hour, so values that arrive
+  late appear. A read with only missing values is cached the same way in both output formats
+- The row limit warning is logged again when the result comes from the cache
+- `invalidate_cache()` with an empty `start` or `end` raises `ValueError` instead of ignoring it
+- `AspenCache.invalidate()` with an operation or some parameters removes all entries that match
+  them. The function passed to `invalidate_where()` may use the cache
+- Text values over 1 kB always count for `max_bytes`. Expired entries leave the cache with the next
+  read or search, and entries with a lifetime of 0 seconds are never returned
+- A read without `end` is not stored with `historical_after=0`: no later read could use the result
 
 ## [0.6.0] - 2026-12-26
 

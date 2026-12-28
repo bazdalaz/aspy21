@@ -123,6 +123,21 @@ def test_warning_when_tag_reaches_limit(mock_api, caplog):
     assert "B: returned" not in caplog.text
 
 
+@pytest.mark.usefixtures("definitions_known")
+def test_one_warning_for_many_tags_at_the_limit(mock_api, caplog):
+    """It names a few tags and says how many more there are."""
+    tags = [f"T{i}" for i in range(50)]
+    with caplog.at_level(logging.WARNING):
+        read(mock_api, dict.fromkeys(tags, 40), tags, limit=10)
+
+    last = "after 2025-01-01 00:09:00"
+    (warning,) = caplog.messages
+    assert warning == (
+        f"50 tags returned 10 rows, the row limit; values of T0 {last}, T1 {last}, T2 {last} "
+        "and 47 more may be missing (raise limit to read them)"
+    )
+
+
 def test_no_missing_data_warning_for_tags_read_again(mock_api, caplog):
     """Tags cut short by the batch are not reported as having no data."""
     with caplog.at_level(logging.WARNING):

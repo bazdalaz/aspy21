@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 
     from ..models import ReaderType
 
+# How many tags the row limit warning names
+_NAMED_TAGS = 3
+
 # What a reader's parse step returns: frames, tag descriptions, and the number of records
 # the server returned per requested tag (before rows without a value are skipped)
 ParsedRead = tuple[list[pd.DataFrame], dict[str, str], dict[str, int]]
@@ -93,6 +96,30 @@ def _tags_in_result_order(names: list[object], tags: list[str]) -> list[int] | N
 _ROUND_DENSITY = 4
 # Upper bound of the row limit of a re-read round
 _MAX_ROUND_ROWS = 100_000
+
+
+def _row_limit_warning(cut: list[str], max_rows: int, by_tag: dict[str, pd.DataFrame]) -> str:
+    """Return one warning for all tags that reached the row limit; it names a few of them."""
+
+    def after(tag: str) -> str:
+        if tag not in by_tag or not len(by_tag[tag]):
+            return ""
+        last_time = pd.DatetimeIndex(by_tag[tag].index[-1:])
+        # Server local time: drop the "Z" (UTC) label the server attaches
+        if last_time.tz is not None:
+            last_time = last_time.tz_localize(None)
+        return f" after {last_time[0]}"
+
+    if len(cut) == 1:
+        found, values = f"{cut[0]}: returned", f"values{after(cut[0])}"
+    else:
+        named = ", ".join(f"{tag}{after(tag)}" for tag in cut[:_NAMED_TAGS])
+        more = f" and {len(cut) - _NAMED_TAGS} more" if len(cut) > _NAMED_TAGS else ""
+        found, values = f"{len(cut)} tags returned", f"values of {named}{more}"
+    return (
+        f"{found} {max_rows} rows, the row limit; {values} may be missing "
+        "(raise limit to read them)"
+    )
 
 
 def _round_row_limit(per_tag: float, n_tags: int, max_rows: int) -> int:
@@ -200,6 +227,7 @@ class BaseReader(ABC):
         max_rows: int,
         query: Callable[[list[str], int], object],
         parse: Callable[[object, list[str], bool], ParsedRead],
+        notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read all tags in one query, re-reading the tags a shared row limit cut short.
 
@@ -216,7 +244,7 @@ class BaseReader(ABC):
         left, and a result not grouped in query order read the remaining (short) tags one
         per query with max_rows.
 
-        Tags that reach max_rows log a warning. Both decisions use the records the server
+        One warning names the tags that reach max_rows. Both decisions use the records the server
         returned per tag, which can be more than the rows parsed (e.g. aggregates without
         a value are skipped).
 
@@ -226,6 +254,7 @@ class BaseReader(ABC):
             query: Sends one query for (tags, row_limit) and returns its records
             parse: Parses (records, tags, warn_missing) into (frames, descriptions,
                 records per tag)
+            notes: Gets that warning as well (see read())
 
         Returns:
             Tuple of (list of DataFrames in tag order, tag descriptions)
@@ -328,20 +357,12 @@ class BaseReader(ABC):
             remaining = next_tags
 
         if max_rows > 0:
-            for tag in tags:
-                if counts.get(tag, 0) < max_rows:
-                    continue
-                after = ""
-                if tag in by_tag and len(by_tag[tag]):
-                    last_time = pd.DatetimeIndex(by_tag[tag].index[-1:])
-                    # Server local time: drop the "Z" (UTC) label the server attaches
-                    if last_time.tz is not None:
-                        last_time = last_time.tz_localize(None)
-                    after = f" after {last_time[0]}"
-                logger.warning(
-                    f"{tag}: returned {max_rows} rows, the row limit; values{after} "
-                    "may be missing (raise limit to read them)"
-                )
+            cut = [tag for tag in tags if counts.get(tag, 0) >= max_rows]
+            if cut:
+                warning = _row_limit_warning(cut, max_rows, by_tag)
+                logger.warning(warning)
+                if notes is not None:
+                    notes.append(warning)
 
         return [by_tag[tag] for tag in tags if tag in by_tag], tag_descriptions
 
@@ -357,6 +378,7 @@ class BaseReader(ABC):
         max_rows: int,
         with_description: bool,
         auth: httpx.Auth | None = None,
+        notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read data for the given tags.
 
@@ -371,6 +393,8 @@ class BaseReader(ABC):
             with_description: Include tag descriptions in response
             auth: Auth sent with every request of this read in place of the client's,
                 so they all use the same credentials; None for the client's own auth
+            notes: Gets the logged warnings that hold for the result wherever it is used,
+                also when it comes from the cache later
 
         Returns:
             Tuple of (list of DataFrames, dict of tag descriptions)

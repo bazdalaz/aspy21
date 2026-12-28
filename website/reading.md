@@ -353,8 +353,9 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 further queries, so each tag gets up to `limit` values. Reads below the limit take a
 single query.
 
-The default is 100,000 rows per tag. A tag that reaches the limit logs a warning, since later
-values in the range are not read. In a search that also reads data, the default is
+The default is 100,000 rows per tag. When tags reach the limit, a warning names some of them and
+says how many there are, since later values in the range are not read. A repeated read that comes
+from the [cache](caching.md) logs it again. In a search that also reads data, the default is
 [10,000](searching.md#limits).
 
 ## Value types
@@ -385,7 +386,8 @@ when at least 90% of the values are numbers.
 
 - The definitions are read with one extra request for all tags of a read that are not known yet.
   They are remembered until the process ends by all its clients that use the same server,
-  datasource and credentials, also without a cache. `clear_cache()`, or `invalidate_cache()`
+  datasource, credentials and [settings](caching.md#share-a-cache-across-clients), also without a
+  cache. `clear_cache()`, or `invalidate_cache()`
   without arguments, forgets them. Call one of them if a tag was deleted and made again with
   another definition
 - If the server rejects that request, or its reply has no definition field, a warning is logged,

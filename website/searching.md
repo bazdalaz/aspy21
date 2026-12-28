@@ -66,7 +66,9 @@ with AspenClient(
 
 `end` defaults to the current time. `interval`, `read_type`, `include` and `output` work as in
 [`read()`](reading.md), except that `read_type=ReaderType.SNAPSHOT` raises `ValueError`: for
-current values, pass the tags of a search without `start` to `read()`. Without `start`, giving
+current values, pass the tags of a search without `start` to `read()`. With a
+[cache](caching.md#what-is-cached), the tags found are remembered for an hour, so a new tag can
+appear later. Without `start`, giving
 `end`, `max_tags`, `interval`, or another `read_type` or `output` than the default raises
 `ValueError`.
 

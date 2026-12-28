@@ -204,8 +204,10 @@ class TestRowLimit:
         assert counts(df, ["A", "B"]) == {"A": 7, "B": 10}
         assert limits == [20, 10]  # only B is read again
         assert calls == 2
-        assert "A: returned 10 rows, the row limit" in caplog.text
-        assert "B: returned 10 rows, the row limit" in caplog.text
+        assert (
+            "2 tags returned 10 rows, the row limit; values of A after 2025-01-01 00:09:00, "
+            "B after 2025-01-01 00:09:00 may be missing (raise limit to read them)" in caplog.text
+        )
 
     def test_only_null_values_at_the_limit(self, mock_api, caplog):
         with caplog.at_level(logging.WARNING):

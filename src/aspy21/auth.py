@@ -59,10 +59,53 @@ def _object_token(obj: object) -> str:
         return token
 
 
-def _basic_identity(user: str, password: str) -> str:
-    """Return a keyed SHA-256 digest of basic auth credentials, never the password."""
-    data = json.dumps([str(user), str(password)]).encode()
-    return "basic:" + hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
+def _digest(data: bytes) -> str:
+    """Return a keyed SHA-256 digest: tells values apart, but does not show them."""
+    return hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
+
+
+def _basic_identity(user: str | bytes, password: str | bytes) -> str:
+    """Return a keyed digest of basic auth credentials, never the password."""
+    # The bytes that httpx.BasicAuth signs with. Not str(): a subclass may hide its text there
+    login = (part.encode() if isinstance(part, str) else part for part in (user, password))
+    return "basic:" + _digest(b":".join(login))
+
+
+# Each request sets these itself: the defaults of the client do not matter
+_REQUEST_HEADERS = frozenset({b"content-type", b"content-length"})
+
+
+def _cookie_headers(http_client: httpx.Client, base_url: str) -> list[str | None]:
+    """Return the Cookie headers a client sends to the endpoints of base_url, [] if none."""
+    # Most clients have none; a reply to another thread may add one during this look
+    with contextlib.suppress(RuntimeError):
+        if not http_client.cookies:
+            return []
+    headers = []
+    for endpoint in ("SQL", "Browse"):  # a cookie can be limited to a path
+        request = httpx.Request("GET", f"{base_url}/{endpoint}")
+        # Decides by domain, path, scheme and expiry, and holds the lock of the cookies
+        http_client.cookies.set_cookie_header(request)
+        headers.append(request.headers.get("Cookie"))
+    return headers if any(headers) else []
+
+
+def _settings_identity(http_client: httpx.Client, *, cookies_for: str | None) -> str:
+    """Return a keyed digest of what a client adds to every request, which can name a user.
+
+    These are its default headers and query parameters and, with ``cookies_for``, the cookies it
+    sends to that base_url.
+    """
+    headers = [
+        (name.lower().decode("latin-1"), value.decode("latin-1"))
+        for name, value in http_client.headers.raw
+        if name.lower() not in _REQUEST_HEADERS
+    ]
+    cookies = _cookie_headers(http_client, cookies_for) if cookies_for else []
+    # Stable sort: headers with the same name keep their order
+    headers.sort(key=lambda header: header[0])
+    data = json.dumps([headers, http_client.params.multi_items(), cookies])
+    return "settings:" + _digest(data.encode())
 
 
 def _check_auth(auth: object) -> None:

@@ -884,7 +884,7 @@ class TestReadCacheKeyParams:
         with _client() as client:
             params = client._read_cache_key_params(**self.BASE_PARAMS)
         assert set(self.BASE_PARAMS) <= set(params)
-        assert {"base_url", "datasource", "credentials", "server_timezone"} <= set(params)
+        assert set(client._client_cache_identity()) | {"server_timezone"} <= set(params)
 
     def test_credentials_digest_never_password(self):
         """Credentials are part of the key as a digest, never as the password itself."""
@@ -1033,6 +1033,16 @@ class TestInvalidateCache:
             self._fill(client, ["TAG1"], end="2025-01-01 03:00:00")
             self._fill(client, ["TAG1"], start="2025-01-01 01:00:00")
             assert client.invalidate_cache(start=START) == 2
+
+    @pytest.mark.parametrize("cache", [True, None])
+    @pytest.mark.parametrize("argument", ["start", "end"])
+    def test_empty_time_raises(self, argument, cache):
+        """Not taken as "any time", which would remove more than asked for."""
+        with (
+            _client(cache=cache) as client,
+            pytest.raises(ValueError, match="Invalid timestamp: ''"),
+        ):
+            client.invalidate_cache(tags=["TAG1"], **{argument: ""})
 
     @respx.mock
     @pytest.mark.usefixtures("definitions_known")
