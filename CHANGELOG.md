@@ -108,6 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Large replies no longer stay in memory after a read until Python's garbage collector runs. A process
   that read much data as DataFrames could keep hundreds of MB
 - A tag named `self` no longer raises `TypeError` when its values are converted
+- An empty DataFrame has a time index with a name and the zone of `server_timezone`, like any other
+  result, so `df.resample()` works on it. It had an index of integers
 
 ## [0.6.0] - 2026-12-26
 

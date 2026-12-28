@@ -1073,7 +1073,8 @@ class AspenClient:
             - description: Tag description (when include=DESCRIPTION or ALL)
             - status: Status code (when include=STATUS or ALL)
 
-            An empty DataFrame or list when no tag returned data.
+            An empty DataFrame or list when no tag returned data. The DataFrame has no
+            columns and an empty time index, with the zone of server_timezone if it is set.
 
         Raises:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
@@ -1140,7 +1141,7 @@ class AspenClient:
     ) -> pd.DataFrame | list[dict]:
         """read(), with the auth snapshot of the calling search() (see _call_auth)."""
         from .readers import DataFormatter
-        from .readers.formatter import numeric_tag_values
+        from .readers.formatter import empty_result, numeric_tag_values
 
         # Plain strings such as "RAW" are accepted; unknown values raise ValueError
         read_type = ReaderType(read_type)
@@ -1242,7 +1243,7 @@ class AspenClient:
                 logger.warning(
                     f"No data: clocks skipped the time from start to end and went on at {begin}"
                 )
-                return pd.DataFrame() if as_df else []
+                return empty_result(tz) if as_df else []
             if second_pass is not None and is_aggregate and interval is None:
                 logger.warning(
                     f"The values of the last hour are left out: clocks went back, and IP.21 takes "
@@ -1323,6 +1324,7 @@ class AspenClient:
             as_df=as_df,
             include_status=include_status,
             with_description=with_description,
+            server_timezone=self.server_timezone,
         )
 
         # Cache the result if enabled
@@ -1915,8 +1917,10 @@ class AspenClient:
             call_auth=call_auth,
         )
         if not found:
+            from .readers.formatter import empty_result
+
             logger.info("No tags found, returning empty result")
-            return pd.DataFrame() if output == OutputFormat.DATAFRAME else []
+            return empty_result(self.server_timezone) if output == OutputFormat.DATAFRAME else []
 
         logger.info(f"Reading data for {len(found)} tags")
 

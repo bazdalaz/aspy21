@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from abc import ABC, abstractmethod
+from datetime import tzinfo
 from itertools import accumulate, pairwise
 from typing import Any, cast
 
@@ -13,7 +14,8 @@ import pandas as pd
 
 from ..tag_descriptions import TagDescriptions
 from ..tag_types import TagType
-from .response_parser import StatusKey
+from ..utils import localize_server_index
+from .response_parser import StatusKey, _time_index
 
 logger = logging.getLogger(__name__)
 
@@ -509,6 +511,12 @@ def _time_order(
     return sorted(range(len(keys)), key=keys.__getitem__)
 
 
+def empty_result(server_tz: str | tzinfo | None) -> pd.DataFrame:
+    """Return a DataFrame without data, with a time index like that of any other result."""
+    index = _time_index(["2025-01-01T00:00:00.000000Z"])[:0]  # pandas picks the unit
+    return localize_server_index(pd.DataFrame(index=index), server_tz)
+
+
 class OutputFormatter(ABC):
     """Abstract base class for output formatting strategies.
 
@@ -748,6 +756,7 @@ class DataFormatter:
         as_df: bool,
         include_status: bool,
         with_description: bool,
+        server_timezone: str | tzinfo | None = None,
     ) -> pd.DataFrame | list[dict]:
         """Format frames into final output (DataFrame or JSON list).
 
@@ -758,6 +767,7 @@ class DataFormatter:
             as_df: Return as DataFrame if True, JSON list if False
             include_status: Whether status columns are included
             with_description: Whether descriptions should be included
+            server_timezone: Time zone of an empty DataFrame; the frames have theirs already
 
         Returns:
             Formatted output as DataFrame or list of dictionaries
@@ -767,7 +777,7 @@ class DataFormatter:
             logger.warning("No data returned from API")
             if not as_df:
                 return []
-            return pd.DataFrame()
+            return empty_result(server_timezone)
 
         # Select appropriate formatting strategy
         result: pd.DataFrame | list[dict]
