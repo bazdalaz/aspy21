@@ -358,9 +358,9 @@ Type checkers and editors infer the exact type from `output`: `pd.DataFrame` for
 ## Row limits
 
 `limit` applies to each tag. All tags are read in one query; if a tag has more than
-`limit` values in the range, the tags that query cut short are read again in
-further queries, together where that is faster, so each tag gets up to `limit` values. Reads below the limit take a
-single query.
+`limit` values in the range, the tags that query cut short are read again in further queries,
+together where that is faster, so each tag gets up to `limit` values. Reads below the limit
+take a single query.
 
 The default is 100,000 rows per tag. When tags reach the limit, a warning names some of them and
 says how many there are, since later values in the range are not read. A repeated read that comes
@@ -401,7 +401,9 @@ when at least 90% of the values are numbers.
   another definition
 - If the server rejects that request, or its reply has no definition field, a warning is logged,
   the types of the unknown tags are decided from the values, and the result is not cached. The
-  request is sent again after 10 minutes. A result is also not cached when the server returns no
+  request is sent again after 10 minutes. Until then, one such error, also a single HTTP 500, can
+  change the types for all these clients: a text tag with the value `"1"` returns `1.0`.
+  `clear_cache()` makes the next read ask again. A result is also not cached when the server returns no
   definition for one of its tags.
   A connection failure, a timeout, or HTTP 429, 502, 503 or 504 after the retries raises an
   exception, as for the data
