@@ -65,6 +65,25 @@ def _basic_identity(user: str, password: str) -> str:
     return "basic:" + hmac.new(_CREDENTIALS_KEY, data, hashlib.sha256).hexdigest()
 
 
+def _check_auth(auth: object) -> None:
+    """Raise TypeError unless auth is None, a (username, password) tuple or an httpx.Auth.
+
+    The message names types only: the value holds a password. Empty strings are valid, and so
+    are bytes, which httpx sends as they are.
+    """
+    if auth is None or isinstance(auth, httpx.Auth):
+        return
+    got = type(auth).__name__
+    if isinstance(auth, tuple):
+        if len(auth) == 2 and all(isinstance(item, (str, bytes)) for item in auth):
+            return
+        got = f"a tuple of ({', '.join(type(item).__name__ for item in auth)})"
+    raise TypeError(
+        "auth must be None, a tuple of two strings (username, password) or an httpx.Auth "
+        f"object, got {got}"
+    )
+
+
 def _auth_identity(auth: Auth | tuple[str, str] | None) -> str | None:
     """Return the cache identity of an auth argument: a digest or an object token."""
     if auth is None:

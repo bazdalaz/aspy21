@@ -25,6 +25,7 @@ from .auth import (
     _NO_AUTH,
     _auth_identity,
     _basic_identity,
+    _check_auth,
     _object_token,
     _origin,
     _parse_base_url,
@@ -149,7 +150,8 @@ class AspenClient:
             base_url: URL of the ProcessData REST API, ending in AtProcessDataREST.dll,
                 e.g. "https://server/ProcessData/AtProcessDataREST.dll". Must start with
                 http:// or https://
-            auth: Authentication as (username, password) tuple or httpx Auth object.
+            auth: Authentication as (username, password) tuple of two strings, which may
+                  be empty, or httpx Auth object.
                   If None, no authentication is used. Credentials in base_url
                   (http://user:password@server/..., with special characters such as
                   / ? # percent-encoded) are removed from the URL, so they
@@ -198,7 +200,8 @@ class AspenClient:
             ValueError: If base_url is not an http or https URL with a host, or has
                 credentials with special characters that are not percent-encoded; if
                 retries is negative or server_timezone is not a known zone
-            TypeError: If cache is not None, a bool, a CacheConfig or an AspenCache
+            TypeError: If auth is not None, a tuple of two strings or an httpx.Auth
+                object; if cache is not None, a bool, a CacheConfig or an AspenCache
 
         Examples:
             Using context manager with authentication:
@@ -229,6 +232,7 @@ class AspenClient:
             ...     http_client=http,
             ... )
         """
+        _check_auth(auth)
         base_url, url_credentials = _split_url_credentials(base_url)
         # Sent by a provided http_client that has no auth of its own, as httpx would
         self._url_credentials: tuple[str, str] | None = None

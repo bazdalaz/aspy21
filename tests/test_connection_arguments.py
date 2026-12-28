@@ -170,3 +170,55 @@ def test_base_url_that_is_not_text(url):
     assert message == f"base_url must be a string, got {type(url).__name__}"
     with AspenClient(BASE_URL) as client:
         assert message == error_of(ValueError, setattr, client, "base_url", url)
+
+
+# --- auth
+
+
+@pytest.mark.parametrize(
+    ("auth", "header"),
+    [
+        (None, None),
+        (("", ""), "Basic Og=="),
+        (("user", ""), "Basic dXNlcjo="),
+        (("user", "pass"), "Basic dXNlcjpwYXNz"),
+        ((b"user", b"pass"), "Basic dXNlcjpwYXNz"),
+        (("user", b"pass"), "Basic dXNlcjpwYXNz"),
+        (httpx.BasicAuth("user", "pass"), "Basic dXNlcjpwYXNz"),
+    ],
+)
+def test_valid_auth_is_sent(mock_api, auth, header):
+    mock_api.get(f"{BASE_URL}/Browse").mock(
+        return_value=httpx.Response(200, json={"data": {"tags": [{"t": "T1"}]}})
+    )
+    with AspenClient(BASE_URL, auth=auth, datasource="IP21") as client:
+        assert client.auth is auth
+        assert client.search("T1") == ["T1"]
+    assert mock_api.calls[0].request.headers.get("Authorization") == header
+
+
+@pytest.mark.parametrize(
+    ("auth", "got"),
+    [
+        (["svc", PASSWORD], "list"),
+        (f"svc:{PASSWORD}", "str"),
+        ({"svc": PASSWORD}, "dict"),
+        ((PASSWORD,), "a tuple of (str)"),
+        (("svc", PASSWORD, "x"), "a tuple of (str, str, str)"),
+        ((PASSWORD, None), "a tuple of (str, NoneType)"),
+        ((None, PASSWORD), "a tuple of (NoneType, str)"),
+        ((), "a tuple of ()"),
+        (("svc", 12345), "a tuple of (str, int)"),
+        (False, "bool"),
+        ("", "str"),
+        (httpx.BasicAuth, "type"),
+    ],
+)
+def test_auth_of_a_wrong_type(auth, got):
+    message = error_of(TypeError, AspenClient, BASE_URL, auth=auth, datasource="IP21")
+    assert message == (
+        "auth must be None, a tuple of two strings (username, password) or an httpx.Auth "
+        f"object, got {got}"
+    )
+    with httpx.Client() as http:
+        assert message == error_of(TypeError, AspenClient, BASE_URL, auth=auth, http_client=http)
