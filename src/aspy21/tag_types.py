@@ -70,20 +70,24 @@ class TagTypeStore:
     Types do not expire, as the definition of a tag does not change. When the store is full,
     the ones added first leave first.
 
-    A look-up that a server rejected is remembered as well, for ``rejection_ttl`` seconds,
-    so that a server without the needed rights is not asked again on every read.
+    Names without a definition, such as a misspelt one, are remembered for ``retry_after``
+    seconds, and so is a look-up that a server rejected, so that the server is not asked again
+    on every read.
     """
 
-    def __init__(self, max_size: int, rejection_ttl: float = 600):
+    def __init__(self, max_size: int, retry_after: float = 600):
         """Initialize an empty store.
 
         Args:
-            max_size: Maximum number of tags, of all servers and users together
-            rejection_ttl: Seconds a rejected look-up is kept
+            max_size: Maximum number of tags, of all servers and users together, and of names
+                without a definition
+            retry_after: Seconds until a name without a definition is looked up again, or any
+                name after a rejected look-up
         """
         self.max_size = max_size
-        self.rejection_ttl = rejection_ttl
+        self.retry_after = retry_after
         self._entries: dict[tuple[Identity, str], TagType] = {}  # by tag key; oldest first
+        self._undefined: dict[tuple[Identity, str], float] = {}  # expiry; oldest first
         self._rejected: dict[Identity, float] = {}  # expiry of each rejection
         self._generation = 0  # number of clear() calls
         self._lock = threading.Lock()
@@ -108,24 +112,41 @@ class TagTypeStore:
                     found[key] = tag_type
         return found
 
-    def add(
-        self, identity: Identity, types: dict[str, TagType], generation: int | None = None
-    ) -> None:
-        """Remember tag types, by tag key.
+    def undefined(self, identity: Identity, keys: Iterable[str]) -> set[str]:
+        """Return the tag keys that are remembered as names without a definition."""
+        now = time.monotonic()
+        with self._lock:
+            return {key for key in keys if now < self._undefined.get((identity, key), now)}
 
-        With a generation, types looked up before the last clear() are not added: they may be
-        the ones it was meant to forget.
+    def add(
+        self,
+        identity: Identity,
+        types: dict[str, TagType],
+        generation: int | None = None,
+        *,
+        undefined: Iterable[str] = (),
+    ) -> None:
+        """Remember the result of a look-up: tag types by tag key, and names without one.
+
+        With a generation, the result of a look-up from before the last clear() is not added:
+        it may be the one that was meant to be forgotten.
         """
+        expires_at = time.monotonic() + self.retry_after
         with self._lock:
             if generation is not None and generation != self._generation:
                 return
             for key, tag_type in types.items():
                 self._entries.pop((identity, key), None)  # moves a known tag to the end
                 self._entries[(identity, key)] = tag_type
-            # In one walk: next(iter()) for each would step over all that were deleted before
-            excess = max(len(self._entries) - self.max_size, 0)
-            for oldest in list(islice(self._entries, excess)):
-                del self._entries[oldest]
+                self._undefined.pop((identity, key), None)
+            for key in undefined:
+                self._undefined.pop((identity, key), None)
+                self._undefined[(identity, key)] = expires_at
+            for entries in (self._entries, self._undefined):
+                # In one walk: next(iter()) for each would step over all deleted before
+                excess = max(len(entries) - self.max_size, 0)
+                for oldest in list(islice(entries, excess)):
+                    del entries[oldest]
 
     def reject(self, identity: Identity, generation: int | None = None) -> bool:
         """Remember that a look-up was rejected; return False if that was known already.
@@ -139,7 +160,7 @@ class TagTypeStore:
             self._rejected = {key: end for key, end in self._rejected.items() if now < end}
             if identity in self._rejected:
                 return False
-            self._rejected[identity] = now + self.rejection_ttl
+            self._rejected[identity] = now + self.retry_after
             return True
 
     def is_rejected(self, identity: Identity) -> bool:
@@ -149,10 +170,11 @@ class TagTypeStore:
         return expires_at is not None and time.monotonic() < expires_at
 
     def clear(self) -> None:
-        """Forget every tag and every rejected look-up."""
+        """Forget every tag, name without a definition and rejected look-up."""
         with self._lock:
             self._generation += 1
             self._entries.clear()
+            self._undefined.clear()
             self._rejected.clear()
 
 

@@ -478,13 +478,28 @@ class TestLookup:
 
         assert b'ds="IP21"' in server.lookup_requests[0].content
 
-    def test_unknown_tags_are_not_remembered(self, server):
-        server.add("T", None, ["1"])
-        assert values_of(read(["T"], ReaderType.RAW, JSON), "T") == [1.0]
+    def test_a_name_without_a_definition_is_asked_for_again_after_10_minutes(
+        self, server, monkeypatch
+    ):
+        now = 1000.0
+        monkeypatch.setattr(tag_types.time, "monotonic", lambda: now)
+        server.add("OLD", "IP_TextDef", ["1"])
+        assert values_of(read(["OLD", "NEW"], ReaderType.RAW, JSON), "NEW") == []
 
-        server.add("T", "IP_TextDef", ["1"])
-        assert values_of(read(["T"], ReaderType.RAW, JSON), "T") == ["1"]
-        assert len(server.lookups) == 2
+        server.add("NEW", "IP_TextDef", ["1"])
+        now += 599
+        assert values_of(read(["OLD", "new"], ReaderType.RAW, JSON), "new") == [1.0]
+        assert server.lookups == [["NEW", "OLD"]]
+        now += 1
+        assert values_of(read(["OLD", "new"], ReaderType.RAW, JSON), "new") == ["1"]
+        assert server.lookups == [["NEW", "OLD"], ["NEW"]]
+
+    def test_clear_cache_forgets_names_without_a_definition(self, server):
+        with new_client() as client:
+            client.read(["T"], **RANGE)
+            server.add("T", "IP_TextDef", ["1"])
+            client.clear_cache()
+            assert values_of(client.read(["T"], **RANGE), "T") == ["1"]
 
     def test_custom_definition_is_remembered(self, server):
         server.add("T", "MyOwnDef", ["1"])
@@ -493,12 +508,22 @@ class TestLookup:
 
         assert len(server.lookups) == 1
 
-    def test_only_tags_with_data_are_looked_up(self, server):
+    @each_read
+    def test_definitions_are_looked_up_before_the_values(self, server, read_type):
+        """A server that does not answer is noticed before the values are read."""
         server.add("T", "IP_TextDef", ["1"])
-        read(["T", "NONE"], ReaderType.RAW, JSON)
-        read(["NONE"], ReaderType.RAW, JSON)
+        server.definition_reply = httpx.Response(503)
+        with pytest.raises(httpx.HTTPStatusError):
+            read(["T"], read_type, JSON)
+        assert server.data_requests == 0
 
-        assert server.lookups == [["T"]]
+    def test_a_misspelt_name_is_looked_up_once(self, server):
+        server.add("T", "IP_TextDef", ["1"])
+        for _ in range(3):
+            read(["T", "NONE"], ReaderType.RAW, JSON)
+            read(["none"], ReaderType.RAW, JSON)
+
+        assert server.lookups == [["NONE", "T"]]
 
     @each_output
     def test_aggregates_need_no_lookup(self, server, output):
@@ -512,7 +537,7 @@ class TestLookup:
     def test_tag_name_is_escaped(self, server):
         server.add("O'B&<", "IP_TextDef", ["1"])
         with new_client() as client:
-            client._read_tag_types(["O'B&<"], BASE_URL, "IP21", client._call_auth())
+            client.read(["O'B&<"], **RANGE)
 
         assert b"'O''B&<'" in server.lookup_requests[0].content
 
@@ -605,9 +630,38 @@ class TestLookupFailures:
         )
         assert values_of(read(["A"], ReaderType.RAW, JSON), "A") == [1.0]
         assert not [r for r in caplog.records if r.levelname == "WARNING"]
-        server.definition_reply = None
+        assert read(["A"], ReaderType.RAW, JSON)
+        assert len(server.lookups) == 1
+
+    @pytest.mark.parametrize(
+        ("reply", "error"),
+        [
+            (httpx.Response(403), httpx.HTTPStatusError),
+            (httpx.Response(500), httpx.HTTPStatusError),
+            (httpx.Response(200, json=SQL_ERROR), AspenSqlError),
+        ],
+    )
+    def test_a_server_that_refuses_the_values_as_well(
+        self, server, monkeypatch, caplog, reply, error
+    ):
+        """It did not refuse the definitions: they are asked for again with the next read."""
+        server.add("A", "IP_TextDef", ["1"])
+        respx.mock.clear()
+        route = respx.route(host="aspen.local").mock(return_value=reply)
+        with pytest.raises(error):
+            read(["A"], ReaderType.RAW, JSON)
+        assert route.call_count == 2
+        assert "definitions unavailable" not in caplog.text
+        route.mock(side_effect=server)
 
         assert values_of(read(["A"], ReaderType.RAW, JSON), "A") == ["1"]
+
+    def test_a_wrong_password_is_sent_once(self, server):
+        server.definition_reply = httpx.Response(401)
+        with pytest.raises(httpx.HTTPStatusError, match="401"):
+            read(["A"], ReaderType.RAW, JSON, client={"auth": ("a", "wrong")})
+
+        assert (len(server.lookups), server.data_requests) == (1, 0)
 
     def test_rejected_lookup_keeps_the_types_already_known(self, server):
         server.add("A", "IP_TextDef", ["1"])
@@ -734,14 +788,29 @@ class TestResultCache:
             httpx.Response(200, json=[{"name": "valve", "DEFINITION": None}]),
         ],
     )
-    def test_not_cached_when_the_reply_lacks_a_tag(self, server, reply):
+    def test_not_cached_when_the_reply_lacks_a_tag_with_data(self, server, monkeypatch, reply):
         """The tag has just returned data, so a later look-up may well find it."""
+        now = 1000.0
+        monkeypatch.setattr(tag_types.time, "monotonic", lambda: now)
         server.add("VALVE", "IP_DiscreteDef", ["2"])
         with new_client(cache=True) as client:
             server.definition_reply = reply
-            assert values_of(client.read(["VALVE"], **RANGE), "VALVE") == [2.0]
+            for _ in range(2):
+                assert values_of(client.read(["VALVE"], **RANGE), "VALVE") == [2.0]
+            assert (server.data_requests, len(server.lookups)) == (2, 1)
             server.definition_reply = None
+            now += 600
             assert values_of(client.read(["VALVE"], **RANGE), "VALVE") == ["2"]
+
+    @each_output
+    def test_cached_with_a_misspelt_name(self, server, output):
+        server.add("VALVE", "IP_DiscreteDef", ["2"])
+        with new_client(cache=True) as client:
+            for _ in range(5):
+                result = client.read(["VALVE", "VLAVE"], output=output, **RANGE)
+                assert values_of(result, "VALVE") == ["2"]
+
+        assert (server.data_requests, len(server.lookups)) == (1, 1)
 
     def test_custom_definition_is_cached(self, server):
         server.add("X", "MyOwnDef", ["2"])
@@ -800,6 +869,24 @@ class TestStore:
             "D": TagType.TEXT,
         }
         assert len(store) == 3
+
+    def test_names_without_a_definition(self, monkeypatch):
+        now = 1000.0
+        monkeypatch.setattr(tag_types.time, "monotonic", lambda: now)
+        store = TagTypeStore(max_size=3)
+        store.add(self.IDENTITY, {"A": TagType.TEXT}, undefined=["B", "C", "D", "E"])
+        assert store.undefined(self.IDENTITY, "ABCDE") == {"C", "D", "E"}
+        assert store.undefined(("other",), "ABCDE") == set()
+        assert store.get(self.IDENTITY, "ABCDE") == {"A": TagType.TEXT}
+        now += 300
+        store.add(self.IDENTITY, {"C": TagType.TEXT}, undefined=["D"])
+        assert store.undefined(self.IDENTITY, "ABCDE") == {"D", "E"}
+        now += 300
+        assert store.undefined(self.IDENTITY, "ABCDE") == {"D"}
+        generation = store.generation
+        store.clear()
+        store.add(self.IDENTITY, {}, generation, undefined=["D"])
+        assert store.undefined(self.IDENTITY, "ABCDE") == set()
 
     def test_many_new_tags_in_a_full_store(self):
         """The ones added or renewed last stay, whatever the number of new ones."""

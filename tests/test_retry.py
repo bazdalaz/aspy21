@@ -325,6 +325,7 @@ class TestClientRetries:
 
         assert route.call_count == 5
 
+    @pytest.mark.usefixtures("definitions_known")
     @respx.mock
     def test_sql_error_not_retried(self):
         route = respx.post(SQL_URL).mock(return_value=httpx.Response(200, json=SQL_ERROR))

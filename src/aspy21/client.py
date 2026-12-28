@@ -8,6 +8,7 @@ import logging
 import numbers
 import os
 import ssl
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import httpx
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from httpx import Auth
 
     from .readers.base_reader import BaseReader
+    from .tag_types import Identity
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,15 @@ _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.R
 # Longest wait for a connection, in seconds. Connecting takes milliseconds, so a server that
 # does not answer is noticed early, also with a long timeout for slow queries
 _CONNECT_TIMEOUT = 10.0
+
+
+@dataclass(frozen=True)
+class _Refusal:
+    """A look-up of tag definitions that the server rejected."""
+
+    error: Exception
+    identity: Identity | None  # None if the settings changed during the look-up
+    generation: int  # of TAG_TYPES, from before the look-up
 
 
 def _guessed_offset_warning(tags: list[str]) -> str:
@@ -1022,12 +1033,13 @@ class AspenClient:
             The definition of a tag decides the type of its values in RAW, INT and SNAPSHOT
             reads. IP_AnalogDef: numbers. IP_TextDef and IP_DiscreteDef: strings, also when
             the server sends digits or a JSON number (2 becomes "2"). The definitions are read
-            with one extra request for all tags not known yet, and remembered until the
-            process ends by all its clients with the same server, datasource, credentials
-            and HTTP settings; clear_cache() forgets them. If the server rejects that
-            request, a warning is logged, the types of those tags are decided from their
-            values (see below), the result is not cached, and the request is not sent again
-            for 10 minutes. Aggregates are numbers and need no definitions.
+            before the values, with one extra request for all tags not known yet, and
+            remembered until the process ends by all its clients with the same server,
+            datasource, credentials and HTTP settings; clear_cache() forgets them. A name
+            without a definition is looked up again after 10 minutes. If the server rejects
+            that request, a warning is logged, the types of those tags are decided from their
+            values (see below), a result with values of them is not cached, and the request is
+            not sent again for 10 minutes. Aggregates are numbers and need no definitions.
 
             Values are stripped, as IP.21 pads them ("    52.8"). Nulls are missing. So are
             "", "nan" (any case) and a run of "?" ("????????", sent for a value IP.21 cannot
@@ -1251,9 +1263,13 @@ class AspenClient:
                     "after the repeated hour"
                 )
 
-        # Another thread may change the settings during the read: the definitions must come
-        # from the server and datasource that the values come from
-        base_url, datasource = self.base_url, self.datasource
+        # The definition of each tag tells its type. Asked for before the values, so that a
+        # server that does not answer is noticed before they are read. Aggregates are numbers
+        # for every tag, and without a datasource the reader raises an error
+        types: dict[str, TagType] = {}
+        refusal: _Refusal | None = None
+        if not is_aggregate and self.datasource:
+            types, refusal = self._read_tag_types(tags, call_auth)
 
         # Select appropriate reader strategy
         for reader in self._readers:
@@ -1273,6 +1289,9 @@ class AspenClient:
                 break
         else:
             raise ValueError(f"No reader available for read_type={effective_read_type}")
+
+        if refusal is not None:
+            self._warn_of_refusal(refusal)
 
         guessed: list[str] = []
         if range_start is not None:  # a snapshot has its time zone already
@@ -1300,14 +1319,6 @@ class AspenClient:
             note = _guessed_offset_warning(guessed)
             logger.warning(note)
             notes.append(note)
-        # The definition of each tag tells its type. Aggregates are numbers for every tag
-        types: dict[str, TagType] = {}
-        types_complete = True
-        if not is_aggregate:
-            with_data = {column for frame in frames for column in frame.columns}
-            types, types_complete = self._read_tag_types(
-                [tag for tag in tags if tag in with_data], base_url, datasource, call_auth
-            )
         # Numeric tags as numbers, text tags as stripped text (the server pads values)
         frames = numeric_tag_values(
             frames,
@@ -1332,9 +1343,12 @@ class AspenClient:
         # Reads without rows are not cached: they may be transient (e.g. data not yet
         # archived). The frames decide, as JSON output leaves out rows without a value.
         if self._cache and cache_key_params is not None and any(map(len, frames)):
+            with_data = {column for frame in frames for column in frame.columns}
             # Not cached if a setting changed during the read: the requests may have
             # been sent with either value
-            if not types_complete:
+            if not is_aggregate and any(
+                tag in with_data and tag_key(tag) not in types for tag in tags
+            ):
                 # A later read may get the definitions, and other types with them
                 logger.debug(f"Not caching {cache_operation} result: tag types unavailable")
             elif build_cache_key_params() != cache_key_params:
@@ -1367,68 +1381,59 @@ class AspenClient:
         return result
 
     def _read_tag_types(
-        self,
-        tags: list[str],
-        base_url: str,
-        datasource: str,
-        call_auth: tuple[Auth, str | None],
-    ) -> tuple[dict[str, TagType], bool]:
+        self, tags: list[str], call_auth: tuple[Auth, str | None]
+    ) -> tuple[dict[str, TagType], _Refusal | None]:
         """Return the types of tags by their definition, asking IP.21 for the unknown ones.
 
         The types are remembered for all clients in the process that use the same server,
         datasource and credentials (see tag_types), so a tag is asked for once, not on every
-        read. All unknown tags go into one request.
+        read, and a name without a definition once in 10 minutes. All unknown tags go into one
+        request.
 
         Args:
             tags: Tag names
-            base_url: Server the values came from
-            datasource: Datasource the values came from
             call_auth: Auth to send, and its identity (see _call_auth)
 
         Returns:
-            Types by ``tag_key(name)``, without the tags the server does not know, and
-            whether every tag has one. If the server rejects the look-up, or its reply has
-            rows without any definition field, a warning is logged and it is not sent again
-            for 10 minutes
+            Types by ``tag_key(name)``, without the tags that have no known one, and the
+            refusal if the server rejects the look-up, or its reply has rows without any
+            definition field. The caller passes it to _warn_of_refusal() when the values have
+            been read: a server that refuses these as well has not refused the definitions
 
         Raises:
-            httpx.HTTPStatusError: For HTTP 429, 502, 503 or 504 after any retries; any other
-                error status counts as a rejection, as the data request has worked
+            httpx.HTTPStatusError: For HTTP 429, 502, 503 or 504 after any retries, and for
+                401: the values would be refused as well, and a wrong password sent twice as
+                often may lock the account. Any other error status counts as a rejection
             httpx.RequestError: For a connection failure or timeout, after any retries
         """
-        origin = {"base_url": base_url, "datasource": datasource}
-
         # A login tells users apart: a cookie that the server renews in every reply must not
         # repeat the look-up on every read. Without one, the cookie may be the login
         with_cookies = call_auth[0] is _NO_AUTH
 
         def current_identity() -> tuple[str | bool | None, ...]:
-            return tuple(
-                {
-                    **self._client_cache_identity(call_auth, with_cookies=with_cookies),
-                    **origin,
-                }.values()
-            )
+            identity = self._client_cache_identity(call_auth, with_cookies=with_cookies)
+            return tuple(identity.values())
 
-        # Not the identity of the data request: its reply may have set a cookie
         identity = current_identity()
         types = TAG_TYPES.get(identity, map(tag_key, tags))
         unknown = [tag for tag in tags if tag_key(tag) not in types]
+        undefined = TAG_TYPES.undefined(identity, map(tag_key, unknown))
+        unknown = [tag for tag in unknown if tag_key(tag) not in undefined]
         if not unknown:
-            return types, True
+            return types, None
         if TAG_TYPES.is_rejected(identity):
             logger.debug(f"Tag definitions unavailable: {len(unknown)} tag(s) not looked up")
-            return types, False
+            return types, None
 
-        xml = SqlDefinitionQueryBuilder().build(tags=unknown, datasource=datasource)
-        logger.debug(f"POST {base_url}/SQL (definitions of {len(unknown)} tags)")
+        xml = SqlDefinitionQueryBuilder().build(tags=unknown, datasource=self.datasource)
+        logger.debug(f"POST {self.base_url}/SQL (definitions of {len(unknown)} tags)")
         logger.debug(f"SQL query XML: {xml}")
         generation = TAG_TYPES.generation
         try:
             response = send(
                 self._client,
                 "POST",
-                f"{base_url}/SQL",
+                f"{self.base_url}/SQL",
                 retries=self.retries,
                 auth=call_auth[0],
                 content=xml,
@@ -1439,24 +1444,27 @@ class AspenClient:
             no_rows = records is None or is_no_data_result(records)
             found = {} if no_rows else parse_definitions(records)
         except (AspenSqlError, httpx.HTTPStatusError) as e:
-            if (
-                isinstance(e, httpx.HTTPStatusError)
-                and e.response.status_code in RETRY_STATUS_CODES
+            if isinstance(e, httpx.HTTPStatusError) and (
+                e.response.status_code == 401 or e.response.status_code in RETRY_STATUS_CODES
             ):
                 raise
-            # After a change it is not known what was sent (see below): only warn
-            if current_identity() != identity or TAG_TYPES.reject(identity, generation):
-                logger.warning(
-                    f"Tag definitions unavailable, types of tags are decided from their values: {e}"
-                )
-            return types, False
+            unchanged = current_identity() == identity
+            return types, _Refusal(e, identity if unchanged else None, generation)
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
         if current_identity() == identity:
             # Otherwise it is not known which headers and cookies the request was sent with
-            TAG_TYPES.add(identity, found, generation)
-        # A tag without a definition has just returned data, so a later look-up may find it
-        return {**types, **found}, len(found) == len(asked)
+            TAG_TYPES.add(identity, found, generation, undefined=asked - found.keys())
+        return {**types, **found}, None
+
+    def _warn_of_refusal(self, refusal: _Refusal) -> None:
+        """Log that the definitions are unavailable, and do not ask again for 10 minutes."""
+        # After a change of the settings it is not known what was sent: only warn
+        if refusal.identity is None or TAG_TYPES.reject(refusal.identity, refusal.generation):
+            logger.warning(
+                "Tag definitions unavailable, types of tags are decided from their values: "
+                f"{refusal.error}"
+            )
 
     def _search_server(self, auth: Auth) -> SearchServer:
         """Return where search() sends a request now, with the auth of the call."""

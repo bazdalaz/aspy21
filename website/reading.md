@@ -393,18 +393,23 @@ run of `>` or `<` for an analog value it cannot show. If an analog tag returns a
 values in that read are text, also the numbers; missing values stay missing. A warning is logged
 when at least 90% of the values are numbers.
 
-- The definitions are read with one extra request for all tags of a read that are not known yet.
+- The definitions are read before the values, with one extra request for all tags of a read that are
+  not known yet.
   They are remembered until the process ends by all its clients that use the same server,
   datasource, credentials and [settings](caching.md#share-a-cache-across-clients), also without a
   cache. `clear_cache()`, or `invalidate_cache()`
   without arguments, forgets them. Call one of them if a tag was deleted and made again with
   another definition
-- If the server rejects that request, or its reply has no definition field, a warning is logged,
-  the types of the unknown tags are decided from the values, and the result is not cached. The
-  request is sent again after 10 minutes. A result is also not cached when the server returns no
-  definition for one of its tags.
-  A connection failure, a timeout, or HTTP 429, 502, 503 or 504 after the retries raises an
-  exception, as for the data
+- A name without a definition, such as a misspelt one, is looked up again after 10 minutes, so the
+  definition of a tag created meanwhile can be missed for that long
+- If the server rejects that request, or its reply has no definition field, a warning is logged and
+  the types of the unknown tags are decided from the values. The request is sent again after 10
+  minutes. Until then, one such error, also a single HTTP 500, changes the types for all these
+  clients: a text tag with the value `"01"` stays text, but one with `"1"` returns `1.0`.
+  `clear_cache()` makes the next read ask again
+- A result with values of a tag without a known definition is not cached
+- A connection failure, a timeout, HTTP 401, or HTTP 429, 502, 503 or 504 after the retries raises an
+  exception before the values are read
 - AVG, MIN, MAX and RNG values are numbers for every tag; no definitions are read
 - Status and description values are never converted
 
