@@ -217,7 +217,7 @@ def test_module_messages_use_configured_format(capsys):
     assert " - aspy21.readers.snapshot_reader - WARNING - no data" in err
 
 
-@pytest.mark.usefixtures("package_logger", "definitions_known")
+@pytest.mark.usefixtures("package_logger")
 @respx.mock
 def test_retry_warnings_follow_configured_level(capsys):
     """With level ERROR, retry warnings are not printed."""
@@ -231,7 +231,7 @@ def test_retry_warnings_follow_configured_level(capsys):
     assert "Request failed" not in capsys.readouterr().err
 
 
-@pytest.mark.usefixtures("package_logger", "definitions_known")
+@pytest.mark.usefixtures("package_logger")
 @respx.mock
 def test_retry_warnings_shown_at_warning_level(capsys):
     bare_root()

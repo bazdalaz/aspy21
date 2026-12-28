@@ -431,7 +431,6 @@ class TestReaderEdgeCases:
 
         client.close()
 
-    @pytest.mark.usefixtures("definitions_known")
     @pytest.mark.parametrize(
         ("read_args", "kind"),
         [

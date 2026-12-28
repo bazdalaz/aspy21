@@ -175,7 +175,7 @@ def test_rejected_look_up_from_before_is_not_remembered(server, http, caplog):
     assert "Tag definitions unavailable" in caplog.text
     assert not TAG_TYPES._rejected
     read()
-    assert server.requests == ["definition", "values"] * 2
+    assert server.requests == ["values", "definition"] * 2
     read()  # from the cache
     assert len(server.requests) == 4
 

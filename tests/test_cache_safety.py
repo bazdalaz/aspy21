@@ -434,7 +434,6 @@ class TestHttpClientSettings:
     @respx.mock
     def test_session_cookie_set_by_the_server(self):
         """The cookie of the first reply starts a new identity, which then stays."""
-        # It comes with the definition, which is asked for again with the cookie
 
         def reply(request: httpx.Request) -> httpx.Response:
             headers = {} if "Cookie" in request.headers else {"Set-Cookie": "SID=abc; Path=/"}
@@ -443,7 +442,7 @@ class TestHttpClientSettings:
 
         route = respx.post(f"{BASE_URL}/SQL").mock(side_effect=reply)
         with httpx.Client() as http, _client(http_client=http) as client:
-            for requests in (2, 4, 4, 4):  # definition and values twice, then hits
+            for requests in (2, 3, 3, 3):  # values and definition, values, then hits
                 client.read(["TAG1"], start=START, end=END)
                 assert route.call_count == requests
 

@@ -351,11 +351,11 @@ def test_datasource_parameter(mock_api):
         output=OutputFormat.DATAFRAME,
     )
 
-    # The look-up of the tag's definition and the history request both name the datasource
+    # The history request and the look-up of the tag's definition both name the datasource
     queries = [ET.fromstring(call.request.content.decode()) for call in route.calls]
     assert [(query.get("g"), query.get("ds")) for query in queries] == [
-        ("aspy21_definitions", "MY_DATASOURCE"),
         ("aspy21_history", "MY_DATASOURCE"),
+        ("aspy21_definitions", "MY_DATASOURCE"),
     ]
     assert isinstance(df, pd.DataFrame)
     c.close()

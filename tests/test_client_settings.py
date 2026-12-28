@@ -39,19 +39,17 @@ def test_timeout_applies_to_every_request(mock_api, settings, seconds):
         c.read(["T1"], start="2025-01-01", read_type=ReaderType.AVG)
         c.search("T1", include=IncludeFields.DESCRIPTION)
 
-    # Three reads with one look-up of the definition, Browse and the descriptions
     expected = dict.fromkeys(("connect", "read", "write", "pool"), seconds)
     # Connecting has a limit of its own, unless the caller decides about every part
     if isinstance(settings.get("timeout", 30.0), (int, float, np.integer)):
         expected["connect"] = min(seconds, 10)
-    assert [call.request.extensions["timeout"] for call in mock_api.calls] == [expected] * 6
+    assert [call.request.extensions["timeout"] for call in mock_api.calls] == [expected] * 5
 
 
 # 20:30:40 in UTC, which the patched clock takes as the time of this machine
 NOW = pd.Timestamp("2025-06-30T20:30:40.7Z")
 
 
-@pytest.mark.usefixtures("definitions_known")
 @pytest.mark.parametrize(
     ("server_timezone", "start", "end"),
     [

@@ -67,7 +67,6 @@ class TestReadParameterValidation:
 
         client.close()
 
-    @pytest.mark.usefixtures("definitions_known")
     def test_no_reader_available_for_read_type(self, mock_api, monkeypatch):
         """Test ValueError when no reader can handle the read type."""
         client = AspenClient(

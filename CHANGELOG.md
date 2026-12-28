@@ -81,10 +81,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `limit=10_000` return 1.7 million rows instead of 2.9 million
 - Current values are read without the status unless `include` asks for it, which makes the reply about
   30% smaller. A search by description no longer asks for the current value of each tag
-- The definitions of tags, which decide the types of their values, are read before the values instead
-  of after them, so a server that does not answer is noticed before much data is read. A name without
-  a definition, such as a misspelt one, is looked up again after 10 minutes instead of with every
-  read, and `clear_cache()` forgets it
 
 ### Fixed
 - With `server_timezone`, values of the hour that is repeated when clocks go back get the right
