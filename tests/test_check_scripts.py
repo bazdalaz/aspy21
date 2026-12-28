@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from datetime import datetime
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
@@ -271,6 +272,43 @@ def test_row_limits_and_aggregates_fail_when_nothing_came_back(server):
     server.empty = True
     assert check_row_limits.main([]) == 1
     assert check_aggregates.main([]) == 1
+
+
+@pytest.fixture
+def row_limit_ranges(server, monkeypatch):
+    """Tags with one value per 20 minutes; returns the time ranges read, in hours."""
+    ranges: list[float] = []
+
+    def counts(client, tags, span, limit=100_000, interval=None):
+        start, end = map(datetime.fromisoformat, span)
+        hours = (end - start).total_seconds() / 3600
+        if hours not in ranges:
+            ranges.append(hours)
+        return {tag: min(int(hours * 3), limit) for tag in tags}
+
+    monkeypatch.setattr(check_row_limits, "counts", counts)
+    return ranges
+
+
+@pytest.mark.parametrize(
+    ("arguments", "ranges", "code"),
+    [
+        (["--limit", "2"], [1], 0),
+        ([], [1, 6], 0),
+        (["--limit", "20"], [1, 6, 24], 0),
+        (["--limit", "100"], [1, 6, 24], 1),
+        # A range that was asked for is not changed
+        (["--hours", "2"], [2], 1),
+        (["--hours", "1"], [1], 1),
+        (["--hours", "5"], [5], 0),
+    ],
+)
+def test_row_limits_look_for_enough_values(row_limit_ranges, capsys, arguments, ranges, code):
+    assert check_row_limits.main(arguments) == code
+    assert row_limit_ranges == ranges
+    out = capsys.readouterr().out
+    assert ("*** NOT CHECKED: 2 tags with more than" in out) == (code == 1)
+    assert ("FAILED: nothing was checked" in out) == (code == 1)
 
 
 def test_a_failed_script_fails_the_release_check(monkeypatch, capsys):

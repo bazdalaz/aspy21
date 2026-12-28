@@ -6,10 +6,11 @@ multi-tag query cut short. This script checks that every tag gets its N rows, an
 the server ignores the period the client sends when a RAW read has an interval.
 
 Reads connection settings from .env in the project root (see .env.example) and uses the
-tags in ASPEN_TEST_TAGS that have more than --limit values in the time range.
+tags in ASPEN_TEST_TAGS that have more than --limit values in the time range: the last hour,
+or the last 6 or 24 hours if fewer than two tags have enough values, unless --hours is given.
 
 Usage:
-    python scripts/check_row_limits.py [--hours 1] [--limit 10]
+    python scripts/check_row_limits.py [--hours HOURS] [--limit 10]
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ from live_checks import Report, load_settings
 
 from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
 from aspy21.utils import server_now
+
+# Time ranges tried until two tags have enough values, in hours
+HOURS = (1.0, 6.0, 24.0)
 
 
 def counts(
@@ -56,7 +60,9 @@ def counts(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check row limits and intervals of RAW reads")
-    parser.add_argument("--hours", type=float, default=1.0, help="time range (default 1)")
+    parser.add_argument(
+        "--hours", type=float, help="time range (default 1, then 6 and 24 if values are too few)"
+    )
     parser.add_argument("--limit", type=int, default=10, help="rows per tag (default 10)")
     args = parser.parse_args(argv)
 
@@ -67,26 +73,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     r, tags = Report(settings), settings.tags
     r.start_logging(default="ERROR")
     end = server_now(settings.server_timezone).replace(microsecond=0)
-    start = end - timedelta(hours=args.hours)
-    span = (str(start), str(end))
     limit = args.limit
 
     r.emit(f"Server host: {settings.host}")
-    r.emit(f"Range: {start} to {end}, limit={limit}")
 
     with r.run(), settings.client() as client:
         r.emit("\n=== 1. Values per tag, one tag per read, no limit (reference)")
-        reference = {tag: counts(client, [tag], span)[tag] for tag in tags}
-        for tag, n in reference.items():
-            r.emit(f"  [INFO] {tag}: {n} values")
-
-        dense = [tag for tag in tags if reference[tag] > limit]
-        if len(dense) < 2:
+        span, dense = ("", ""), []
+        for hours in HOURS if args.hours is None else (args.hours,):
+            start = end - timedelta(hours=hours)
+            span = (str(start), str(end))
+            r.emit(f"Range: {start} to {end} ({hours:g} h), limit={limit}")
+            reference = {tag: counts(client, [tag], span)[tag] for tag in tags}
+            for tag, n in reference.items():
+                r.emit(f"  [INFO] {tag}: {n} values")
+            dense = [tag for tag in tags if reference[tag] > limit]
+            if len(dense) >= 2:
+                break
+        else:
             r.emit(
-                f"\nNeed 2 tags with more than {limit} values; found {len(dense)}. "
-                "Use a longer --hours, a smaller --limit, or more ASPEN_TEST_TAGS."
+                f"\n*** NOT CHECKED: 2 tags with more than {limit} values are needed, found "
+                f"{len(dense)}. Use a longer --hours, a smaller --limit, or more ASPEN_TEST_TAGS."
             )
-            return 1
+            return r.finish()
 
         r.emit(f"\n=== 2. limit={limit} per tag, several tags in one read")
         for order in (dense, dense[::-1]):
