@@ -713,12 +713,16 @@ class AspenClient:
     def clear_cache(self) -> int:
         """Clear all cached entries.
 
+        The result of a read or search that is under way in another thread is not cached.
+
         The tag types that all clients in the process remember are forgotten as well, also
         when the cache is disabled; they are not counted.
 
         Returns:
             Number of entries cleared, or 0 if cache disabled
         """
+        # The types first: a read that starts in between may still use the old ones, and is
+        # then not cached
         TAG_TYPES.clear()
         if self._cache:
             return self._cache.invalidate()
@@ -734,7 +738,8 @@ class AspenClient:
         from this client's server, datasource and credentials are removed when they
         match every argument given: any of their tags is in ``tags``, and their start
         and end equal ``start`` and ``end``. Start and end are compared as server times, so
-        any string accepted by read() for the same instant matches.
+        any string accepted by read() for the same instant matches. The results of reads and
+        searches that are under way in other threads are not cached.
 
         Args:
             tags: Tag names to invalidate, in any letter case (a list, not a single
@@ -1114,6 +1119,8 @@ class AspenClient:
 
         cache_key_params: dict | None = None
         cache_operation = ""
+        # Taken before any request: a result is not stored if the cache is cleared meanwhile
+        generation = self._cache._current_generation if self._cache else 0
         if self._cache and self._is_historical_data(end):
             cache_operation = self._determine_cache_operation(effective_read_type, start, end)
             cache_key_params = build_cache_key_params()
@@ -1194,7 +1201,7 @@ class AspenClient:
                     "http_client changed during the read"
                 )
             else:
-                self._cache.set(cache_operation, result, **cache_key_params)
+                self._cache.set(cache_operation, result, _generation=generation, **cache_key_params)
                 logger.debug(f"Cached result for {cache_operation}")
 
         return result
@@ -1269,7 +1276,7 @@ class AspenClient:
             ):
                 raise
             # After a change it is not known what was sent (see below): only warn
-            if current_identity() != identity or TAG_TYPES.reject(identity):
+            if current_identity() != identity or TAG_TYPES.reject(identity, generation):
                 logger.warning(
                     f"Tag definitions unavailable, types of tags are decided from their values: {e}"
                 )
@@ -1373,6 +1380,7 @@ class AspenClient:
             }
 
         cache_key_params: dict | None = None
+        generation = self._cache._current_generation if self._cache else 0  # see read()
         if self._cache:
             cache_key_params = build_cache_key_params()
             cached_result = self._cache.get("search", **cache_key_params)
@@ -1409,7 +1417,7 @@ class AspenClient:
                     "parameters or cookies of the http_client changed during the search"
                 )
             else:
-                self._cache.set("search", result, **cache_key_params)
+                self._cache.set("search", result, _generation=generation, **cache_key_params)
                 logger.debug("Cached search results")
         return result
 

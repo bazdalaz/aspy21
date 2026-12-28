@@ -289,6 +289,7 @@ class AspenCache:
         self.config = config or CacheConfig()
         self._cache: dict[str, CacheEntry] = {}
         self._bytes = 0  # sum of the entries' sizes
+        self._generation = 0  # number of invalidate() and invalidate_where() calls
         self._lock = threading.Lock()
         self._hits = 0
         self._misses = 0
@@ -328,6 +329,12 @@ class AspenCache:
         # Generate hash
         key_str = json.dumps(key_data, sort_keys=True, default=str)
         return hashlib.sha256(key_str.encode()).hexdigest()
+
+    @property
+    def _current_generation(self) -> int:
+        """Changes with every invalidation; read it before a request and pass it to set()."""
+        with self._lock:
+            return self._generation
 
     def _remove(self, key: str) -> None:
         """Remove an entry, if present, and its size from the total."""
@@ -393,7 +400,13 @@ class AspenCache:
         return _copy_value(value)
 
     def set(
-        self, operation: str, value: Any, ttl_seconds: int | None = None, **params: Any
+        self,
+        operation: str,
+        value: Any,
+        ttl_seconds: int | None = None,
+        *,
+        _generation: int | None = None,
+        **params: Any,
     ) -> None:
         """Store value in cache with TTL.
 
@@ -428,6 +441,10 @@ class AspenCache:
         entry = CacheEntry(value, ttl_seconds, operation, dict(params), size)
 
         with self._lock:
+            if _generation is not None and _generation != self._generation:
+                # The value may be one that the invalidation was meant to remove
+                logger.debug(f"Not cached: {operation} (key={key}), invalidated meanwhile")
+                return
             self._cleanup_expired()
             # Replacing an entry moves it to the end and must not evict another one
             self._remove(key)
@@ -457,6 +474,7 @@ class AspenCache:
             Number of entries invalidated
         """
         with self._lock:
+            self._generation += 1
             if operation is None and not params:
                 # Clear entire cache
                 count = len(self._cache)
@@ -485,6 +503,7 @@ class AspenCache:
             Number of entries invalidated
         """
         with self._lock:
+            self._generation += 1
             keys = [k for k, v in self._cache.items() if predicate(v.operation, v.params)]
             for key in keys:
                 self._remove(key)

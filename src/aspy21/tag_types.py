@@ -124,10 +124,15 @@ class TagTypeStore:
             while len(self._entries) > self.max_size:
                 del self._entries[next(iter(self._entries))]
 
-    def reject(self, identity: Identity) -> bool:
-        """Remember that a look-up was rejected; return False if that was known already."""
+    def reject(self, identity: Identity, generation: int | None = None) -> bool:
+        """Remember that a look-up was rejected; return False if that was known already.
+
+        With a generation, a look-up sent before the last clear() is not remembered.
+        """
         now = time.monotonic()
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return True
             self._rejected = {key: end for key, end in self._rejected.items() if now < end}
             if identity in self._rejected:
                 return False
