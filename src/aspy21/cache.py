@@ -175,7 +175,9 @@ class CacheConfig:
     """Configuration for caching behavior.
 
     Only reads whose end time is more than ``historical_after`` seconds in the past are
-    cached, and empty read and search results are never cached.
+    cached. Searches that find nothing and reads for which the server returns no rows are
+    never cached. A read without a value for one of its tags is cached for at most an hour,
+    as the values may arrive late.
 
     Sizes and times are ints: at least 1 for ``max_size`` and ``max_bytes``, at least 0 for
     the others. ``max_bytes`` can also be None.
@@ -336,6 +338,17 @@ class AspenCache:
         with self._lock:
             return self._generation
 
+    def _ttl(self, operation: str) -> int:
+        """Return the configured TTL of an operation in seconds."""
+        ttl_map = {
+            "search": self.config.ttl_search,
+            "metadata": self.config.ttl_metadata,
+            "read_historical": self.config.ttl_historical,
+            "read_snapshot": self.config.ttl_snapshot,
+            "read_aggregates": self.config.ttl_aggregates,
+        }
+        return ttl_map.get(operation, 3600)  # Default 1 hour
+
     def _remove(self, key: str) -> None:
         """Remove an entry, if present, and its size from the total."""
         entry = self._cache.pop(key, None)
@@ -422,16 +435,8 @@ class AspenCache:
         if not self.config.enabled:
             return
 
-        # Determine TTL based on operation type
         if ttl_seconds is None:
-            ttl_map = {
-                "search": self.config.ttl_search,
-                "metadata": self.config.ttl_metadata,
-                "read_historical": self.config.ttl_historical,
-                "read_snapshot": self.config.ttl_snapshot,
-                "read_aggregates": self.config.ttl_aggregates,
-            }
-            ttl_seconds = ttl_map.get(operation, 3600)  # Default 1 hour
+            ttl_seconds = self._ttl(operation)
 
         key = self._generate_key(operation, **params)
         # Copied and measured before taking the lock, so other threads are not held up by

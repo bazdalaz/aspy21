@@ -66,6 +66,10 @@ DEFAULT_TIMEOUT = 30.0  # seconds
 
 _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
 
+# Longest time, in seconds, to cache a read without a value for one of its tags: the values
+# may arrive late, but a misspelt name must not repeat the request on every read
+_INCOMPLETE_TTL = 3600
+
 _AGGREGATE_TYPES = (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG)
 
 # Longest wait for a connection, in seconds. Connecting takes milliseconds, so a server that
@@ -1187,8 +1191,9 @@ class AspenClient:
 
         # Cache the result if enabled
         # Only cache historical data with long TTL to avoid caching current values.
-        # Empty results are not cached: they may be transient (e.g. data not yet archived).
-        if self._cache and cache_key_params is not None and len(result) > 0:
+        # Reads without rows are not cached: they may be transient (e.g. data not yet
+        # archived). The frames decide, as JSON output leaves out rows without a value.
+        if self._cache and cache_key_params is not None and any(map(len, frames)):
             # Not cached if a setting changed during the read: the requests may have
             # been sent with either value
             if not types_complete:
@@ -1201,7 +1206,18 @@ class AspenClient:
                     "http_client changed during the read"
                 )
             else:
-                self._cache.set(cache_operation, result, _generation=generation, **cache_key_params)
+                with_values = {
+                    column
+                    for frame in frames
+                    for column in frame.columns.intersection(tags)
+                    if not np.all(frame[column].isna())
+                }
+                ttl = self._cache._ttl(cache_operation)
+                if len(with_values) < len(tags):
+                    ttl = min(ttl, _INCOMPLETE_TTL)
+                self._cache.set(
+                    cache_operation, result, ttl, _generation=generation, **cache_key_params
+                )
                 logger.debug(f"Cached result for {cache_operation}")
 
         return result
