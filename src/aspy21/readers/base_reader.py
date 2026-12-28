@@ -226,8 +226,10 @@ class BaseReader(ABC):
         each further tag it answers. Then the rest are read together, with a row limit
         estimated from the tags returned whole, and the next query may return as many rows in
         vain as this one was worth. Otherwise the tags are dense: 1, 2, 4 ... of them are read
-        one per query before a small query for all the others is tried again. A single tag left
-        and a result not grouped in query order are read one tag per query with max_rows.
+        one per query before a small query for all the others is tried again, a larger one if
+        these tags were below max_rows. A tag without records in a cut result is not taken as
+        empty: all of these are asked for again in one query at the end. A single tag left and
+        a result not grouped in query order are read one tag per query with max_rows.
 
         One warning names the tags that reach max_rows. All decisions use the records the server
         returned per tag, which can be more than the rows parsed (e.g. aggregates without
@@ -273,21 +275,25 @@ class BaseReader(ABC):
             counts.update({tag: round_counts.get(tag, 0) for tag in round_tags})
 
         alone = 1  # tags to read one per query after the next query that does not pay off
+        missing: list[str] = []  # without records in a cut result, but before a tag with some
         remaining = tags
         row_limit = max_rows * len(tags)
         if len(tags) > 1:
             logger.debug(f"Row limit for {len(tags)} tags: {row_limit} ({max_rows} per tag)")
-        while remaining:
+        while remaining or missing:
+            if not remaining:
+                remaining, missing = missing, []
+                row_limit = max_rows * len(remaining)
             records = ask(remaining, row_limit)
             names = _record_names(records)
-            capped = (
-                len(remaining) > 1
-                and max_rows > 0
-                and max(_row_count(records), len(names)) >= row_limit
-            )
-            if not capped:
+            returned = max(_row_count(records), len(names))
+            if len(remaining) == 1 or max_rows == 0 or returned < row_limit:
                 take(records, remaining, True)
-                break
+                if not returned and len(remaining) < len(tags):
+                    for tag in remaining:  # an empty result is reported without the names
+                        logger.warning(f"No data in SQL response for tag {tag}")
+                remaining = []
+                continue
 
             order = _tags_in_result_order(names, remaining)
             if not order:
@@ -298,47 +304,41 @@ class BaseReader(ABC):
                 take(records, remaining, False)
                 for tag in [tag for tag in remaining if counts[tag] < max_rows]:
                     take(ask([tag], max_rows), [tag], True)
-                break
+                remaining = []
+                continue
 
             take(records, remaining, False)
-            last = order[-1]
             # Tags before the last one in the result are complete, with their full record
-            # counts; the last one's count was cut by m. Parsing those without records
-            # again reports them as having no data
+            # counts; the last one's count was cut by m
+            last = order[-1]
             full = [remaining[i] for i in order[:-1]]
             full_counts.extend(counts[tag] for tag in full)
-            present = {remaining[i] for i in order}
-            empty = [tag for tag in remaining[:last] if tag not in present]
-            if empty:
-                take(records, empty, True)
-            last_tag = remaining[last]
-            next_tags = remaining[last + 1 :]
-            if counts[last_tag] < max_rows:
-                next_tags = [last_tag, *next_tags]
+            done = set(full)
+            if counts[remaining[last]] >= max_rows:
+                done.add(remaining[last])
+            missing.extend(tag for tag in remaining[:last] if tag not in done)
+            next_tags = [tag for tag in remaining[last:] if tag not in done]
 
-            if not next_tags:
-                break
-
-            answered = remaining[: len(remaining) - len(next_tags)]
-            kept = sum(min(counts[tag], max_rows) for tag in answered)
-            in_vain = max(_row_count(records), len(names)) - kept
-            worth = (len(answered) - 1) * _REQUEST_ROWS
+            in_vain = returned - sum(min(counts[tag], max_rows) for tag in done)
+            worth = (len(remaining) - len(next_tags) - 1) * _REQUEST_ROWS
             del records, names  # can be large, and are not needed during the re-reads
-            if in_vain > worth:
-                logger.debug(
-                    f"Re-read: {min(alone, len(next_tags))} tag(s) one per query "
-                    f"({in_vain} rows returned in vain)"
-                )
-                for tag in next_tags[:alone]:
-                    take(ask([tag], max_rows), [tag], True)
-                next_tags = next_tags[alone:]
+            if next_tags and in_vain > worth:
+                single, next_tags = next_tags[:alone], next_tags[alone:]
                 alone *= 2
-                row_limit = max_rows + _REQUEST_ROWS
-            else:
+                logger.debug(
+                    f"Re-read: {len(single)} tag(s) one per query ({in_vain} rows returned in vain)"
+                )
+                for tag in single:
+                    take(ask([tag], max_rows), [tag], True)
+                # If they were short, the dense tags may be over
+                short = all(counts[tag] < max_rows for tag in single)
+                expected = 2 * sum(counts[tag] for tag in single) if short else 0
+                row_limit = max_rows + max(expected, _REQUEST_ROWS)
+            elif next_tags:
                 alone = 1
                 per_tag = sum(full_counts) / len(full_counts) if full_counts else 0.0
                 estimate = max(int(per_tag * len(next_tags) * 1.2), max_rows * len(next_tags))
-                row_limit = min(estimate, max_rows + kept + worth)
+                row_limit = min(estimate, returned - in_vain + worth + max_rows)
             if len(next_tags) == 1:
                 row_limit = max_rows
             elif next_tags:

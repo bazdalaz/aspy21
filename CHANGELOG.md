@@ -118,6 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default parameters of a provided `http_client` no longer replace the query of a search by tag name.
   With httpx 0.28 or newer, the data source, the pattern and the limit were lost. The parameters are
   still sent, except those named like one of the query
+- When many tags reach the row limit and the server does not return them in the order of the query, no
+  tag with data is reported as having none
 - The status of a tag in RAW and INT reads no longer changes from `8` to `8.0` because of a null status
   after the row limit
 - A search pattern with thousands of `*` in a row is as fast as one with a single `*`

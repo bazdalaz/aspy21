@@ -316,7 +316,8 @@ class TestReReadRounds:
 
         assert counts(df, ["NONE", "A", "C"]) == {"NONE": 0, "A": 10, "C": 10}
         assert "No data in SQL response for tag NONE" in caplog.text
-        assert route.call_count == 2
+        # One more to be sure that NONE has no data
+        assert route.call_count == 3
 
     @pytest.mark.usefixtures("definitions_known")
     def test_result_out_of_query_order_falls_back_to_one_tag_at_a_time(self, mock_api, caplog):
@@ -360,6 +361,46 @@ class TestReReadRounds:
 
         assert counts(df, tags) == {tag: min(n, 10) for tag, n in per_tag.items()}
         assert limits_sent(route)[:2] == [400, second]
+
+    @pytest.mark.usefixtures("definitions_known")
+    def test_dense_tags_before_tags_just_below_the_limit(self, mock_api):
+        """The tags read alone show that the dense ones are over."""
+        rows = {f"T{i}": 3990 if i < 10 else 700 for i in range(60)}
+
+        df, route = read_with_route(mock_api, history_server(rows), list(rows), 1000)
+
+        assert counts(df, list(rows)) == {tag: min(n, 1000) for tag, n in rows.items()}
+        assert route.call_count <= 12
+
+    @pytest.mark.usefixtures("definitions_known")
+    @pytest.mark.parametrize("limit", [10, 100])
+    def test_tag_without_rows_in_a_cut_result_is_not_taken_as_empty(self, mock_api, limit):
+        """A server that returns B, D, A, C for A, B, C, D: the cut result looks ordered."""
+        rows = {"A": 5, "B": 2 * limit, "C": 7, "D": 3 * limit}
+        server = history_server(rows)
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            body = request.content.decode()
+            if all(f"'{tag}'" in body for tag in rows):
+                body = body.replace("'A', 'B', 'C', 'D'", "'B', 'D', 'A', 'C'")
+            return server(httpx.Request("POST", request.url, content=body))
+
+        df, _ = read_with_route(mock_api, respond, list(rows), limit)
+
+        assert counts(df, list(rows)) == {tag: min(n, limit) for tag, n in rows.items()}
+
+    @pytest.mark.usefixtures("definitions_known")
+    @pytest.mark.parametrize("limit", [10, 1000])
+    def test_tags_without_data_are_asked_for_again_only_once(self, mock_api, limit):
+        rows = {f"D{i}": 100_000 for i in range(12)}
+        empty = [f"NONE{i}" for i in range(30)]
+
+        df, route = read_with_route(mock_api, history_server(rows), [*empty, *rows], limit)
+
+        assert counts(df, list(rows)) == dict.fromkeys(rows, limit)
+        bodies = [call.request.content.decode() for call in route.calls]
+        assert [sum(f"'{tag}'" in body for body in bodies) for tag in empty] == [2] * 30
+        assert len(bodies) <= 14
 
     @pytest.mark.usefixtures("definitions_known")
     def test_random_sizes_and_limits(self, mock_api):
