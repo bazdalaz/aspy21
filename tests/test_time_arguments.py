@@ -225,8 +225,12 @@ def test_first_and_last_years(mock_api, start, end, sent):
 )
 @pytest.mark.parametrize("zone", [BERLIN, None])
 def test_other_years_raise_before_any_request(mock_api, monkeypatch, value, zone):
-    monkeypatch.setenv("TZ", BERLIN)
-    time.tzset()
+    if zone is None:
+        # The zone of this machine
+        if not hasattr(time, "tzset"):
+            pytest.skip("time.tzset is not available on Windows")
+        monkeypatch.setenv("TZ", BERLIN)
+        time.tzset()
     try:
         with client(zone) as c:
             for call in (
@@ -239,7 +243,8 @@ def test_other_years_raise_before_any_request(mock_api, monkeypatch, value, zone
                 c.read(["T1"], start="2025-01-01", end=value, read_type=ReaderType.AVG)
     finally:
         monkeypatch.undo()
-        time.tzset()
+        if zone is None:
+            time.tzset()
 
     late = pd.Timestamp(value).year > 2030
     assert ("leave out end to read up to now" in str(error.value)) == late
@@ -275,7 +280,7 @@ def test_time_in_the_skipped_hour_is_the_end_of_it(mock_api, zone, before, skipp
     noon = pd.Timestamp(f"{instant:%Y-%m-%d} 12:00")
     assert sent_range(mock_api, skipped, noon, zone) == [moved, f"{noon:%d-%b-%y} 12:00:00"]
     # The hour before the gap is read whole
-    start = pd.Timestamp(before).floor("h")
+    start = datetime.fromisoformat(before).replace(minute=0, second=0)
     assert sent_range(mock_api, start, skipped, zone) == [f"{start:%d-%b-%y %H:%M:%S}", moved]
     assert sent_range(mock_api, before, noon, zone)[0] == f"{pd.Timestamp(before):%d-%b-%y %X}"
     # The end of the gap is what an aware time for the same moment gives
