@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import base64
 import gc
+import hashlib
+import inspect
 import logging
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 import pytest
 import respx
 
 from aspy21 import AspenCache, AspenClient, CacheConfig, ReaderType
-from aspy21.auth import _object_token, _object_tokens
+from aspy21.auth import _basic_identity, _object_token, _object_tokens
 from aspy21.cache import CacheEntry
+from aspy21.tag_types import TAG_TYPES
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 START = "2025-01-01 00:00:00"
@@ -312,6 +315,271 @@ class TestOneIdentity:
             client.search(tag="TEMP*")
             assert len(mock_api.calls) == 6
             assert client.invalidate_cache(tags=["TAG1"]) == 1
+
+
+class MaskedStr(str):
+    """Text that does not show itself, as some libraries use for passwords."""
+
+    __slots__ = ()
+
+    def __str__(self) -> str:
+        return "***"
+
+    __repr__ = __str__
+
+
+SETTINGS: dict[str, tuple[Any, Any]] = {
+    "headers": ({"Authorization": "Bearer one"}, {"Authorization": "Bearer two"}),
+    "params": ({"key": "one"}, {"key": "two"}),
+    "cookies": ({"SID": "one"}, {"SID": "two"}),
+}
+each_setting = pytest.mark.parametrize("setting", SETTINGS)
+
+
+class TestHttpClientSettings:
+    """Default headers, default params and cookies of the HTTP client belong to the identity."""
+
+    @staticmethod
+    def _identity(cache_of: AspenClient) -> dict[str, Any]:
+        return cache_of._client_cache_identity()
+
+    @pytest.mark.usefixtures("definitions_known")
+    @each_setting
+    @respx.mock
+    def test_changed_setting_reads_and_searches_again(self, setting):
+        sql = respx.post(url__startswith=f"{BASE_URL}/SQL").mock(side_effect=_sql_response)
+        browse = respx.get(url__startswith=f"{BASE_URL}/Browse").mock(
+            return_value=httpx.Response(200, json=BROWSE_RESPONSE)
+        )
+        one, two = SETTINGS[setting]
+        with httpx.Client(**{setting: one}) as http, _client(http_client=http) as client:
+            for value, requests in [(one, 1), (one, 1), (two, 2), (two, 2), (one, 2)]:
+                setattr(http, setting, value)
+                client.read(["TAG1"], start=START, end=END)
+                client.search(tag="TEMP*")
+                assert (sql.call_count, browse.call_count) == (requests, requests)
+            # Only the results of the present settings belong to the client
+            assert client.invalidate_cache(tags=["TAG1"]) == 1
+            assert client.get_cache_stats()["size"] == 3  # type: ignore[index]
+
+    @each_setting
+    @respx.mock
+    def test_tag_types_are_kept_apart(self, setting):
+        rows = [{**row, "definition": "IP_AnalogDef"} for row in SQL_ROWS]
+        route = respx.post(url__startswith=f"{BASE_URL}/SQL").mock(
+            return_value=httpx.Response(200, json=rows)
+        )
+        one, two = SETTINGS[setting]
+        with httpx.Client(**{setting: one}) as http, _client(False, http_client=http) as client:
+            # A read asks for the definition only when it is not known for these settings
+            for value, requests in [(one, 2), (one, 3), (two, 5), (two, 6), (one, 7)]:
+                setattr(http, setting, value)
+                client.read(["TAG1"], start=START, end=END)
+                assert route.call_count == requests
+
+    @pytest.mark.usefixtures("definitions_known")
+    @each_setting
+    @respx.mock
+    def test_change_during_read_is_not_cached(self, setting):
+        """Another thread changes the setting: it is not known which one a request was sent with."""
+        one, two = SETTINGS[setting]
+        shared = AspenCache()
+        with httpx.Client(**{setting: one}) as http, _client(shared, http_client=http) as client:
+
+            def reply(request: httpx.Request) -> httpx.Response:
+                setattr(http, setting, two)
+                return httpx.Response(200, json=SQL_ROWS)
+
+            respx.post(url__startswith=f"{BASE_URL}/SQL").mock(side_effect=reply)
+            assert client.read(["TAG1"], start=START, end=END)
+            assert _entries(shared) == []
+
+    @each_setting
+    @respx.mock
+    def test_change_during_definition_request_is_not_remembered(self, setting):
+        one, two = SETTINGS[setting]
+        rows = [{**row, "definition": "IP_AnalogDef"} for row in SQL_ROWS]
+        with httpx.Client(**{setting: one}) as http, _client(http_client=http) as client:
+
+            def reply(request: httpx.Request) -> httpx.Response:
+                if b"definition" in request.content.lower():
+                    setattr(http, setting, two)
+                return httpx.Response(200, json=rows)
+
+            respx.post(url__startswith=f"{BASE_URL}/SQL").mock(side_effect=reply)
+            assert client.read(["TAG1"], start=START, end=END)
+            assert len(TAG_TYPES) == 0
+
+    @each_setting
+    @respx.mock
+    def test_change_during_rejected_definition_request(self, setting, caplog):
+        one, two = SETTINGS[setting]
+        with httpx.Client(**{setting: one}) as http, _client(http_client=http) as client:
+
+            def reply(request: httpx.Request) -> httpx.Response:
+                if b"definition" in request.content.lower():
+                    setattr(http, setting, two)
+                    return httpx.Response(403)
+                return httpx.Response(200, json=SQL_ROWS)
+
+            route = respx.post(url__startswith=f"{BASE_URL}/SQL").mock(side_effect=reply)
+            for _ in range(2):  # the second read asks again, with the new setting
+                client.read(["TAG1"], start=START, end=END)
+            assert route.call_count == 4
+            assert caplog.text.count("Tag definitions unavailable, types") == 2
+
+    @respx.mock
+    def test_session_cookie_set_by_the_server(self):
+        """The cookie of the first reply starts a new identity, which then stays."""
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            headers = {} if "Cookie" in request.headers else {"Set-Cookie": "SID=abc; Path=/"}
+            rows = [{**row, "definition": "IP_AnalogDef"} for row in SQL_ROWS]
+            return httpx.Response(200, json=rows, headers=headers)
+
+        route = respx.post(f"{BASE_URL}/SQL").mock(side_effect=reply)
+        with httpx.Client() as http, _client(http_client=http) as client:
+            for requests in (2, 3, 3, 3):  # values and definition, values, then hits
+                client.read(["TAG1"], start=START, end=END)
+                assert route.call_count == requests
+
+    @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
+    def test_cookies_of_an_own_client_do_not_count(self):
+        route = respx.post(f"{BASE_URL}/SQL").mock(
+            side_effect=lambda request: httpx.Response(
+                200, json=SQL_ROWS, headers={"Set-Cookie": f"SID={route.call_count}; Path=/"}
+            )
+        )
+        shared = AspenCache()
+        for _ in range(3):
+            with _client(shared, auth=("alice", "a")) as client:
+                client.read(["TAG1"], start=START, end=END)
+        assert route.call_count == 1
+
+    def test_expired_cookie_does_not_count(self):
+        with httpx.Client() as http, _client(http_client=http) as client:
+            before = self._identity(client)
+            http.cookies.extract_cookies(
+                httpx.Response(
+                    200,
+                    headers={"Set-Cookie": "SID=abc; Path=/; Max-Age=1000"},
+                    request=httpx.Request("GET", BASE_URL),
+                )
+            )
+            assert self._identity(client) != before
+            for cookie in http.cookies.jar:
+                cookie.expires = 1
+            assert self._identity(client) == before
+
+    def test_headers_that_a_request_sets_do_not_count(self):
+        with httpx.Client() as http, _client(http_client=http) as client:
+            before = self._identity(client)
+            http.headers["Content-Type"] = "text/plain"
+            assert self._identity(client) == before
+            http.headers["User-Agent"] = "someone"
+            assert self._identity(client) != before
+
+    def test_cookies_that_keep_changing_share_nothing(self, monkeypatch):
+        """Other threads may change the cookies while they are read."""
+
+        class BusyJar:
+            failures = 3
+
+            def __iter__(self) -> Any:
+                if self.failures:
+                    self.failures -= 1
+                    raise RuntimeError("dictionary changed size during iteration")
+                return iter(())
+
+        with httpx.Client() as http, _client(http_client=http) as client:
+            before = self._identity(client)
+            http.cookies.jar = jar = BusyJar()  # type: ignore[assignment]
+            assert self._identity(client) == before
+            jar.failures = 1000
+            assert self._identity(client) != self._identity(client)
+
+    @respx.mock
+    @pytest.mark.usefixtures("definitions_known")
+    def test_no_secret_in_cache_or_log(self, caplog):
+        """Not even a plain hash, which a short secret could be found from."""
+        respx.post(url__startswith=f"{BASE_URL}/SQL").mock(side_effect=_sql_response)
+        shared = AspenCache()
+        http = httpx.Client(
+            headers={"X-Token": PASSWORD}, params={"key": PASSWORD}, cookies={"SID": PASSWORD}
+        )
+        with caplog.at_level(logging.DEBUG, logger="aspy21"), http:
+            client = _client(shared, http_client=http)
+            client.read(["TAG1"], start=START, end=END)
+            client.read(["TAG1"], start=START, end=END)
+        (entry,) = _entries(shared)
+        shown = f"{shared._cache!r} {entry.params!r} {entry!r} {client!r} {caplog.text}"
+        assert PASSWORD not in shown
+        assert hashlib.sha256(PASSWORD.encode()).hexdigest() not in shown
+
+
+class TestVerifySsl:
+    @pytest.mark.usefixtures("definitions_known")
+    @respx.mock
+    def test_unverified_results_not_shared(self, mock_api):
+        route = _mock_sql(mock_api)
+        shared = AspenCache()
+        with (
+            _client(shared, verify_ssl=False) as unverified,
+            _client(shared) as verified,
+            _client(shared) as verified_too,
+        ):
+            for client, requests in [(unverified, 1), (verified, 2), (verified_too, 2)]:
+                client.read(["TAG1"], start=START, end=END)
+                assert route.call_count == requests
+
+    def test_assigning_it_later_changes_nothing(self):
+        """As for requests, only the value given at creation counts."""
+        with _client(verify_ssl=False) as client:
+            before = client._client_cache_identity()
+            client.verify_ssl = True
+            assert client._client_cache_identity() == before
+
+
+class TestSignedBytes:
+    """A login is identified by the bytes that httpx signs with."""
+
+    def test_masked_text(self):
+        logins = [
+            (MaskedStr("alice"), MaskedStr("a")),
+            (MaskedStr("alice"), MaskedStr("b")),
+            (MaskedStr("bob"), MaskedStr("a")),
+        ]
+        assert len({_basic_identity(*login) for login in logins}) == 3
+
+    def test_text_and_bytes(self):
+        identity = _basic_identity("j\u00f6rg", "p\u00e4ss")
+        assert identity == _basic_identity("j\u00f6rg".encode(), "p\u00e4ss".encode())
+        assert identity == _basic_identity(MaskedStr("j\u00f6rg"), "p\u00e4ss")
+        assert identity != _basic_identity("j\u00f6rg", "pass")
+
+
+class TestEveryClientSettingConsidered:
+    """Every setting of a client is a part of its identity, or cannot change its results."""
+
+    IDENTITY: ClassVar[dict[str, Any]] = {
+        "base_url": "https://other.local/x.dll",
+        "auth": ("bob", "b"),
+        "verify_ssl": False,
+        "datasource": "OTHER",
+        "http_client": httpx.Client(),
+    }
+    # Results do not depend on them; server_timezone is in the keys of reads
+    OTHER: ClassVar[set[str]] = {"timeout", "retries", "cache", "server_timezone"}
+
+    def test_no_setting_is_left_out(self):
+        settings = set(inspect.signature(AspenClient.__init__).parameters) - {"self"}
+        assert settings == self.IDENTITY.keys() | self.OTHER
+
+    @pytest.mark.parametrize("setting", IDENTITY)
+    def test_setting_changes_the_identity(self, setting):
+        with _client() as default, _client(**{setting: self.IDENTITY[setting]}) as other:
+            assert default._client_cache_identity() != other._client_cache_identity()
 
 
 ALICE = httpx.BasicAuth("alice", "a")

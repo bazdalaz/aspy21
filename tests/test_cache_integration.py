@@ -884,7 +884,7 @@ class TestReadCacheKeyParams:
         with _client() as client:
             params = client._read_cache_key_params(**self.BASE_PARAMS)
         assert set(self.BASE_PARAMS) <= set(params)
-        assert {"base_url", "datasource", "credentials", "server_timezone"} <= set(params)
+        assert set(client._client_cache_identity()) | {"server_timezone"} <= set(params)
 
     def test_credentials_digest_never_password(self):
         """Credentials are part of the key as a digest, never as the password itself."""

@@ -32,6 +32,7 @@ from .auth import (
     _object_token,
     _origin,
     _parse_base_url,
+    _settings_identity,
     _split_url_credentials,
 )
 from .cache import AspenCache, CacheConfig
@@ -257,6 +258,10 @@ class AspenClient:
                         Useful for dependency injection and testing. When given,
                         timeout, verify_ssl and auth are not applied (a warning is
                         logged if they are passed); configure them on the httpx.Client.
+                        With a cache, use one client per user when event hooks or an
+                        Auth object sign requests for changing users: the cache cannot
+                        see that, nor how the httpx.Client checks certificates. It does
+                        see its auth, default headers, default params and cookies.
             cache: Cache configuration:
 
                   - None: No caching (default)
@@ -372,10 +377,13 @@ class AspenClient:
             self._client = httpx.Client(
                 timeout=_limit_connecting(timeout), verify=verify, auth=auth
             )
+            # Fixed here: assigning verify_ssl later has no effect on requests
+            self._verifies_ssl: bool | None = verify_ssl
             if not verify_ssl:
                 logger.warning("SSL certificate verification is disabled (verify_ssl=False)")
         else:
             self._client = http_client
+            self._verifies_ssl = None  # httpx does not tell; every http_client counts as its own
             ignored = [
                 name
                 for name, passed in (
@@ -609,8 +617,8 @@ class AspenClient:
 
     def _client_cache_identity(
         self, call_auth: tuple[Auth, str | None] | None = None
-    ) -> dict[str, str | None]:
-        """Return the server, datasource and credentials that cached results come from.
+    ) -> dict[str, str | bool | None]:
+        """Return the server, datasource, credentials and settings that results come from.
 
         The only place that says what sets clients apart: the keys of cached results,
         invalidate_cache() and the remembered tag types all use it. A cache can be
@@ -619,11 +627,19 @@ class AspenClient:
         a keyed digest of a (user, password) tuple, or a token for an Auth object or
         provided http_client (shared only by clients using the same object), never the
         password itself.
+
+        The default headers and query parameters of the HTTP client can name a user as
+        well: a keyed digest of them is included, with the cookies of a provided
+        http_client. The cookies of an own client are left out, as only the server sets
+        them, for the credentials it got. ``call_auth`` is the auth a call started with;
+        everything else is read now, so comparing two identities shows a change.
         """
         return {
             "base_url": self.base_url,
             "datasource": self.datasource,
             "credentials": (call_auth or self._call_auth())[1],
+            "settings": _settings_identity(self._client, with_cookies=not self._owns_client),
+            "verify_ssl": self._verifies_ssl,
         }
 
     def _call_auth(self) -> tuple[Auth, str | None]:
@@ -1172,8 +1188,9 @@ class AspenClient:
                 logger.debug(f"Not caching {cache_operation} result: tag types unavailable")
             elif build_cache_key_params() != cache_key_params:
                 logger.debug(
-                    f"Not caching {cache_operation} result: base_url, datasource or "
-                    "server_timezone changed during the read"
+                    f"Not caching {cache_operation} result: base_url, datasource, "
+                    "server_timezone, or the headers, parameters or cookies of the "
+                    "http_client changed during the read"
                 )
             else:
                 self._cache.set(cache_operation, result, **cache_key_params)
@@ -1212,7 +1229,12 @@ class AspenClient:
             httpx.RequestError: For a connection failure or timeout, after any retries
         """
         origin = {"base_url": base_url, "datasource": datasource}
-        identity = tuple({**self._client_cache_identity(call_auth), **origin}.values())
+
+        def current_identity() -> tuple[str | bool | None, ...]:
+            return tuple({**self._client_cache_identity(call_auth), **origin}.values())
+
+        # Not the identity of the data request: its reply may have set a cookie
+        identity = current_identity()
         types = TAG_TYPES.get(identity, map(tag_key, tags))
         unknown = [tag for tag in tags if tag_key(tag) not in types]
         if not unknown:
@@ -1245,14 +1267,17 @@ class AspenClient:
                 and e.response.status_code in RETRY_STATUS_CODES
             ):
                 raise
-            if TAG_TYPES.reject(identity):
+            # After a change it is not known what was sent (see below): only warn
+            if current_identity() != identity or TAG_TYPES.reject(identity):
                 logger.warning(
                     f"Tag definitions unavailable, types of tags are decided from their values: {e}"
                 )
             return types, False
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
-        TAG_TYPES.add(identity, found, generation)
+        if current_identity() == identity:
+            # Headers or cookies that changed meanwhile may be those of another user
+            TAG_TYPES.add(identity, found, generation)
         # A tag without a definition has just returned data, so a later look-up may find it
         return {**types, **found}, len(found) == len(asked)
 
@@ -1379,7 +1404,8 @@ class AspenClient:
                 logger.debug("Not caching search results: tag descriptions unavailable")
             elif build_cache_key_params() != cache_key_params:
                 logger.debug(
-                    "Not caching search results: base_url or datasource changed during the search"
+                    "Not caching search results: base_url, datasource, or the headers, "
+                    "parameters or cookies of the http_client changed during the search"
                 )
             else:
                 self._cache.set("search", result, **cache_key_params)
