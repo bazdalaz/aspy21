@@ -47,6 +47,7 @@ from .utils import (
     localize_server_index,
     server_now,
     tag_key,
+    timezone_identity,
     to_server_time,
 )
 
@@ -695,7 +696,7 @@ class AspenClient:
             "limit": limit,
             "as_df": as_df,
             # Read results are localized to the server time zone
-            "server_timezone": str(self.server_timezone) if self.server_timezone else None,
+            "server_timezone": timezone_identity(self.server_timezone),
             **self._client_cache_identity(call_auth),
         }
 

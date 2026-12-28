@@ -17,8 +17,8 @@ import httpx
 import pandas as pd
 import pytest
 
-from aspy21 import AspenClient, OutputFormat, ReaderType
-from aspy21.utils import localize_server_index, to_server_time
+from aspy21 import AspenCache, AspenClient, OutputFormat, ReaderType
+from aspy21.utils import localize_server_index, timezone_identity, to_server_time
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
@@ -162,6 +162,63 @@ def test_dateutil_zone_is_rejected_or_works_in_reads(mock_api, zone, capfd):
             result = c.read(["T1"], **RANGE, read_type=ReaderType.RAW)
         assert result[0]["timestamp"] == "2026-10-22T06:17:09+02:00"
     assert capfd.readouterr().err == ""
+
+
+HOUR = timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        pytest.param(timezone(HOUR, "SRV"), timezone(2 * HOUR, "SRV"), id="fixed-offset"),
+        pytest.param("CET", timezone(HOUR, "CET"), id="zone-name"),
+        pytest.param(
+            dateutil.tz.tzrange("SRV", HOUR), dateutil.tz.tzrange("SRV", 2 * HOUR), id="tzrange"
+        ),
+        pytest.param(
+            dateutil.tz.tzstr("UTC+3"), dateutil.tz.tzstr("UTC+3", posix_offset=True), id="tzstr"
+        ),
+    ],
+)
+def test_zones_with_the_same_name_are_told_apart(one, other):
+    assert timezone_identity(one) != timezone_identity(other)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (None, None),
+        ("Europe/Berlin", ZoneInfo("Europe/Berlin")),
+        ("UTC", UTC),
+        (timezone(HOUR, "SRV"), timezone(HOUR, "SRV")),
+        (dateutil.tz.tzutc(), dateutil.tz.tzutc()),
+    ],
+)
+def test_equal_zones_share_cached_reads(one, other):
+    assert timezone_identity(one) == timezone_identity(other)
+
+
+@pytest.mark.usefixtures("definitions_known")
+def test_cached_read_has_the_offset_of_its_client(mock_api):
+    """Two servers' zones with one name: each client gets its times in its own zone."""
+    row = {"ts": "2025-01-01T12:00:00Z", "name": "T", "value": 1.0}
+    route = mock_api.post(url__regex=".*/SQL").mock(return_value=httpx.Response(200, json=[row]))
+    shared = AspenCache()
+    times = []
+    for offset in (HOUR, 2 * HOUR, HOUR):
+        with AspenClient(
+            "https://aspen.local/ProcessData/AtProcessDataREST.dll",
+            datasource="IP21",
+            cache=shared,
+            server_timezone=timezone(offset, "SRV"),
+        ) as client:
+            (record,) = client.read(
+                ["T"], start="2025-01-01 00:00:00", end="2025-01-02", read_type=ReaderType.RAW
+            )
+            times.append(record["timestamp"])
+
+    assert times == [f"2025-01-01T12:00:00+0{hours}:00" for hours in (1, 2, 1)]
+    assert route.call_count == 2
 
 
 def pytz_zones() -> list[Any]:

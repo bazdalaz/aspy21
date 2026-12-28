@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import datetime, tzinfo
+from datetime import UTC, datetime, timezone, tzinfo
 from itertools import islice
 from typing import TypeVar
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+
+from .auth import _object_token
 
 T = TypeVar("T")
 
@@ -60,6 +63,25 @@ def check_timezone(server_tz: str | tzinfo | None) -> None:
             f"Invalid server_timezone: {server_tz!r}. Use a zone name such as "
             '"Europe/Berlin", a zoneinfo.ZoneInfo or a datetime.timezone'
         ) from e
+
+
+def timezone_identity(server_tz: str | tzinfo | None) -> str | None:
+    """Return a text that is the same only for time zones with the same rules, for cache keys.
+
+    A name alone does not tell: two fixed offsets can have the same one.
+    """
+    if server_tz is None:
+        return None
+    if isinstance(server_tz, str):
+        return f"name:{server_tz}"
+    if type(server_tz) is ZoneInfo and server_tz.key:
+        return f"name:{server_tz.key}"
+    if server_tz is UTC:
+        return "name:UTC"
+    if type(server_tz) is timezone:
+        return repr(server_tz)  # name and offset
+    # The text of other classes may leave out a part, such as the offset in dateutil's tzrange
+    return f"{server_tz!r} {_object_token(server_tz)}"
 
 
 def to_server_time(value: str | datetime, server_tz: str | tzinfo | None) -> pd.Timestamp:
