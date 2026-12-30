@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+What a program must change: [Upgrading](https://bazdalaz.github.io/aspy21/upgrading/).
+
 ### Added
 - `configure_logging()` accepts a number such as `logging.INFO`
+- Type hints accept what the documentation allows: any iterable of tag names (but not a single
+  string), the strings of the options such as `read_type="RAW"`, and pandas Timestamps.
+  `get_cache_stats()` says which values it returns
+- Documentation: how to upgrade, memory for many tags, what each log level and error text holds, and
+  that `timeout` limits each step of a request, not the whole
 
 ### Changed
 - **Breaking:** `start` and `end` must be ISO 8601 text (`"2025-01-31 08:00:00"`), a `datetime`, a
@@ -62,8 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error. The scripts exit with an error when a check failed or nothing was checked
 - `check_release.py --env-file`: the settings of the file replace all exported `ASPEN_*` variables,
   and a missing file is an error
-- The examples show an error by its type and HTTP status, and exit with 1. `.env.example` sets the
-  log level to `WARNING`
+- The examples show an error by its type and HTTP status, and exit with 1. All of them use the time
+  zone, timeout and certificate settings of `.env.example`, which sets the log level to `WARNING`
 - With a cache, a search that also reads data takes the tag names from the cache: a repeated one
   sends no request. A new tag can take an hour (`ttl_search`) to appear in it
 - One warning for all tags of a read that reach the row limit instead of one for each. It names up
@@ -124,12 +131,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still sent, except those named like one of the query
 - When many tags reach the row limit and the server does not return them in the order of the query, no
   tag with data is reported as having none
-- The status of a tag in RAW and INT reads no longer changes from `8` to `8.0` because of a null status
-  after the row limit
 - A search pattern with thousands of `*` in a row is as fast as one with a single `*`
 - A reply that is not what IP.21 sends raises `AspenSqlError`, or `AspenBrowseError` for a search by
-  tag name: deeply nested JSON, rows that are not records or have no tag name or time, a table of
-  aggregates without the value column, lists and objects in place of a value, and times that are
+  tag name: deeply nested JSON, rows that are not records or have no tag name or time, aggregates
+  as a table instead of records, lists and objects in place of a value, and times that are
   none. A record of an aggregate or a current value that only lacks the value is still a missing
   value, and the other tags are returned. Some of these replies raised
   `RecursionError` or `TypeError`, others were skipped with a warning or read as "no data", and a
