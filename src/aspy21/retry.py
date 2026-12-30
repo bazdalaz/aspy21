@@ -119,8 +119,7 @@ def send(
     url: str,
     *,
     retries: int,
-    auth: httpx.Auth | None = None,
-    fallback_auth: httpx.Auth | None = None,
+    auth: httpx.Auth,
     raw_query: bytes | None = None,
     **kwargs: Any,
 ) -> httpx.Response:
@@ -133,8 +132,6 @@ def send(
         retries: How many times to repeat a request that failed transiently (0 = never)
         auth: Sent with every attempt in place of the client's auth, so all attempts
             use the same credentials even if the client's auth is replaced meanwhile
-        fallback_auth: Sent when the client has no auth of its own: credentials taken
-            from base_url for a provided http_client
         raw_query: Encoded query, sent as it is in place of the one that httpx builds from
             the URL and the default params of the client
         **kwargs: Passed to httpx.Client.request()
@@ -148,21 +145,14 @@ def send(
         httpx.RequestError: For a failed request, after any retries
     """
 
-    if auth is not None:
-        kwargs["auth"] = auth
-    elif fallback_auth is not None and client.auth is None:
-        kwargs["auth"] = fallback_auth
-
     def attempt() -> httpx.Response:
         if raw_query is None:
-            response = client.request(method, url, **kwargs)
+            response = client.request(method, url, auth=auth, **kwargs)
         else:
             # What client.request() does, with the URL corrected in between
-            options = dict(kwargs)
-            send_auth = options.pop("auth", httpx.USE_CLIENT_DEFAULT)
-            request = client.build_request(method, url, **options)
+            request = client.build_request(method, url, **kwargs)
             request.url = request.url.copy_with(query=raw_query)
-            response = client.send(request, auth=send_auth)
+            response = client.send(request, auth=auth)
         # The body has been read, but the response and its used network stream refer to each
         # other: without this line, large replies stay in memory until the garbage collector runs
         response.stream = httpx.ByteStream(b"")

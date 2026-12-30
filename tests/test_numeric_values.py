@@ -440,12 +440,10 @@ def test_snapshot(monkeypatch):
 
 @pytest.mark.parametrize("output", [OutputFormat.DATAFRAME, OutputFormat.JSON])
 def test_aggregates(output):
-    cols = [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}]
-    rows = [
-        {"fld": [{"i": 0, "v": f"2025-01-01T00:0{i}:00Z"}, {"i": 1, "v": "A"}, {"i": 2, "v": v}]}
-        for i, v in enumerate(["   52.8", "  53.2"])
+    response = [
+        {"ts": f"2025-01-01T00:0{i}:00Z", "name": "A", "avg": value}
+        for i, value in enumerate(["   52.8", "  53.2"])
     ]
-    response = {"data": [{"cols": cols, "rows": rows}]}
 
     result = read(response, ["A"], output, read_type=ReaderType.AVG, interval=60)
 

@@ -82,28 +82,6 @@ class TestSqlSnapshotResponseParser:
 class TestSqlHistoryResponseParser:
     """Tests for SqlHistoryResponseParser error handling and edge cases."""
 
-    def test_response_not_a_list(self):
-        """A dict is not a Record-format response: raised, not taken as no data."""
-        parser = SqlHistoryResponseParser()
-        with pytest.raises(AspenSqlError, match="expected a list, got dict"):
-            parser.parse(
-                response={"error": "invalid"},
-                tag_names=["TAG1"],
-                include_status=False,
-                max_rows=1000,
-            )
-
-    def test_response_is_none(self):
-        """A NoneType is not a Record-format response: raised, not taken as no data."""
-        parser = SqlHistoryResponseParser()
-        with pytest.raises(AspenSqlError, match="expected a list, got NoneType"):
-            parser.parse(
-                response=None,
-                tag_names=["TAG1"],
-                include_status=False,
-                max_rows=1000,
-            )
-
     def test_empty_response_list(self, caplog):
         """No records are no data. The client logs it, with the names of the tags."""
         frames, descriptions = SqlHistoryResponseParser().parse(
@@ -179,72 +157,19 @@ class TestSqlHistoryResponseParser:
 class TestSqlAggregatesResponseParser:
     """Tests for SqlAggregatesResponseParser - most critical for coverage."""
 
-    def test_response_missing_data_field(self):
-        """Test when response dict has no 'data' field: an error, not an empty result."""
-        parser = SqlAggregatesResponseParser()
-        with pytest.raises(AspenSqlError, match="no 'data' field"):
-            parser.parse(
-                response={"result": "error", "message": "something went wrong"},
-                tag_names=["TAG1"],
-                value_column="AVG",
-                max_rows=1000,
-            )
-
-    def test_data_field_not_a_list(self):
-        """Test when 'data' field is not a list: an error, not an empty result."""
-        parser = SqlAggregatesResponseParser()
-        with pytest.raises(AspenSqlError, match="'data' is str"):
-            parser.parse(
-                response={"data": "not a list"},
-                tag_names=["TAG1"],
-                value_column="AVG",
-                max_rows=1000,
-            )
-
-    @pytest.mark.parametrize(
-        "response",
-        [
-            [],
-            {"data": []},
-            {"data": [{"cols": [{"i": 0, "n": "ts"}], "rows": []}]},
-            {"data": [{"rows": [{"fld": [{"i": 0, "v": "2025-01-01T00:00:00Z"}]}]}]},
-        ],
-        ids=["no_records", "no_result_set", "no_rows", "no_columns"],
-    )
-    def test_response_without_data(self, caplog, response):
-        """An empty reply is no data. The client logs it, with the names of the tags."""
-        result = SqlAggregatesResponseParser().parse_counted(
-            response=response, tag_names=["TAG1"], value_column="avg", max_rows=1000
+    def test_empty_response_list(self, caplog):
+        """No records are no data. The client logs it, with the names of the tags."""
+        result = SqlAggregatesResponseParser().parse(
+            response=[], tag_names=["TAG1"], value_column="avg", max_rows=1000
         )
         assert result == ([], {}, {})
         assert warnings(caplog) == []
-
-    def test_result_set_not_dict(self):
-        """Test when first element of data array is not a dict: an error, not an empty result."""
-        parser = SqlAggregatesResponseParser()
-        with pytest.raises(AspenSqlError, match="result set is str"):
-            parser.parse(
-                response={"data": ["not a dict"]},
-                tag_names=["TAG1"],
-                value_column="AVG",
-                max_rows=1000,
-            )
-
-    def test_invalid_column_definitions_are_ignored(self):
-        """Columns without an index or a name are left out, the others are used."""
-        response = _aggregates_response([_row("2025-01-01T00:00:00Z", value=10.5)])
-        response["data"][0]["cols"] += [{"i": 3}, {"n": "avg"}, "avg"]
-        response["data"][0]["rows"][0]["fld"] += [{"i": 3, "v": 99.0}, {"i": 7, "v": 99.0}, 99.0]
-        frames, _ = SqlAggregatesResponseParser().parse(
-            response=response, tag_names=["TAG1"], value_column="avg", max_rows=1000
-        )
-        assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
 
     @pytest.mark.parametrize("value", [0, 0.0])
     def test_zero_aggregate_value_is_kept(self, value):
         """A zero average/range is valid data, not a missing value."""
         parser = SqlAggregatesResponseParser()
-        frames, _ = parser.parse(
+        frames, _, _ = parser.parse(
             response=[{"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "avg": value}],
             tag_names=["TAG1"],
             value_column="avg",
@@ -256,7 +181,7 @@ class TestSqlAggregatesResponseParser:
 
     def test_null_aggregate_value_is_skipped(self):
         """IP.21 returns avg=null for periods and tags without an average (e.g. text values)."""
-        frames, _ = SqlAggregatesResponseParser().parse(
+        frames, _, _ = SqlAggregatesResponseParser().parse(
             response=[
                 {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "avg": None},
                 {"ts": "2025-01-01T01:00:00Z", "name": "TAG1", "avg": 10.5},
@@ -277,24 +202,15 @@ class TestSqlAggregatesResponseParser:
             "ip_avg": 10.5,
             "ip_description": "One",
         }
-        frames, descriptions = SqlAggregatesResponseParser().parse(
+        frames, descriptions, _ = SqlAggregatesResponseParser().parse(
             response=[record], tag_names=["TAG1"], value_column="avg", max_rows=1000
         )
         assert [rows_of(frame) for frame in frames] == [[("2025-01-01 00:00:00+00:00", [10.5])]]
         assert descriptions == {"TAG1": "One"}
 
 
-def _aggregates_response(rows):
-    """Aggregates response in the SQL 'Original' format, as returned by IP.21."""
-    cols = [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}]
-    return {"data": [{"r": "D", "cols": cols, "rows": rows}]}
-
-
 def _row(ts: str, name: str = "TAG1", value: float | None = 1.0) -> dict:
-    fields = [{"i": 0, "v": ts}, {"i": 1, "v": name}]
-    if value is not None:
-        fields.append({"i": 2, "v": value})
-    return {"fld": fields}
+    return {"ts": ts, "name": name, "avg": value}
 
 
 class TestAggregatesParserLogging:
@@ -303,15 +219,15 @@ class TestAggregatesParserLogging:
     def _parse(self, rows, caplog, level=logging.DEBUG):
         with caplog.at_level(level, logger="aspy21.readers.response_parser"):
             return SqlAggregatesResponseParser().parse(
-                response=_aggregates_response(rows),
+                response=rows,
                 tag_names=["TAG1"],
                 value_column="avg",
-                max_rows=0,
+                max_rows=1000,
             )
 
     def test_debug_log_size_independent_of_row_count(self, caplog):
         ts = pd.date_range("2025-01-01", periods=1000, freq="min")
-        frames, _ = self._parse([_row(str(t)) for t in ts], caplog)
+        frames, _, _ = self._parse([_row(str(t)) for t in ts], caplog)
 
         assert len(frames[0]) == 1000
         assert len(caplog.records) <= 6
@@ -319,7 +235,7 @@ class TestAggregatesParserLogging:
 
     def test_no_info_messages(self, caplog):
         """Per-tag parse summaries are DEBUG; the formatter reports totals at INFO."""
-        frames, _ = self._parse([_row("2025-01-01 00:00:00")], caplog, level=logging.INFO)
+        frames, _, _ = self._parse([_row("2025-01-01 00:00:00")], caplog, level=logging.INFO)
 
         assert len(frames[0]) == 1
         assert caplog.records == []
@@ -327,14 +243,14 @@ class TestAggregatesParserLogging:
     def test_rows_without_value_summarized_once(self, caplog):
         rows = [_row(f"2025-01-01 00:{m:02d}:00", value=None) for m in range(50)]
         rows.append(_row("2025-01-01 01:00:00"))
-        frames, _ = self._parse(rows, caplog, level=logging.WARNING)
+        frames, _, _ = self._parse(rows, caplog, level=logging.WARNING)
 
         assert len(frames[0]) == 1
         messages = [r.getMessage() for r in caplog.records]
         assert messages == ["Skipped 50 record(s) without a value for TAG1"]
 
     def test_response_body_not_logged_by_parser(self, caplog):
-        frames, _ = self._parse([_row("2025-01-01 00:00:00", value=123.456)], caplog)
+        frames, _, _ = self._parse([_row("2025-01-01 00:00:00", value=123.456)], caplog)
 
         assert frames[0]["TAG1"].tolist() == [123.456]
         assert "123.456" not in caplog.text

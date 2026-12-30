@@ -8,17 +8,14 @@ import pandas as pd
 
 from ..errors import is_no_data_result, sql_response_json
 from ..log_text import get_logger
+from ..models import ReaderType
 from ..query_builder import SqlSnapshotQueryBuilder
 from ..utils import current_time
 from .base_reader import BaseReader
 from .response_parser import SqlSnapshotResponseParser
 
 if TYPE_CHECKING:
-    from datetime import tzinfo
-
     import httpx
-
-    from ..models import ReaderType
 
 logger = get_logger(__name__)
 
@@ -26,47 +23,8 @@ logger = get_logger(__name__)
 class SnapshotReader(BaseReader):
     """Reader for snapshot (current value) reads using SQL endpoint."""
 
-    def __init__(
-        self,
-        base_url: str,
-        datasource: str,
-        http_client: httpx.Client,
-        server_timezone: str | tzinfo | None = None,
-        *,
-        retries: int = 0,
-        fallback_auth: httpx.Auth | None = None,
-    ):
-        """Initialize snapshot reader with response parser.
-
-        Args:
-            base_url: Base URL for the API
-            datasource: Datasource name
-            http_client: HTTP client for making requests
-            server_timezone: Time zone of the IP.21 server, or None for this machine's zone
-            retries: How many times to repeat a request that failed transiently
-            fallback_auth: Auth sent when http_client has no auth of its own
-        """
-        super().__init__(
-            base_url,
-            datasource,
-            http_client,
-            server_timezone,
-            retries=retries,
-            fallback_auth=fallback_auth,
-        )
-        self.parser = SqlSnapshotResponseParser()
-
-    def can_handle(
-        self,
-        read_type: ReaderType,
-        start: str | None,
-        end: str | None,
-    ) -> bool:
-        """Check if this reader handles snapshot reads."""
-        from ..models import ReaderType as RT
-
-        # Handle SNAPSHOT reads or reads with neither start nor end
-        return read_type == RT.SNAPSHOT or (start is None and end is None)
+    read_types = frozenset({ReaderType.SNAPSHOT})
+    parser = SqlSnapshotResponseParser()
 
     def read(
         self,
@@ -78,7 +36,7 @@ class SnapshotReader(BaseReader):
         include_status: bool,
         max_rows: int,
         with_description: bool,
-        auth: httpx.Auth | None = None,
+        auth: httpx.Auth,
         notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read snapshot values for all tags."""

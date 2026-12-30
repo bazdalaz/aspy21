@@ -3,19 +3,19 @@
 Aggregate queries are sent in the same <SQL ...> request as history reads, with a row
 limit (m="...") and response="Record". This script checks, read-only:
 
-1. The request returns the same timestamps and values as the older <Sql><Datasource>
-   request without a row limit
-2. The row limit caps the whole UNION ALL result, rows come back grouped by tag, and
+1. The row limit caps the whole UNION ALL result, rows come back grouped by tag, and
    read(limit=N) still gives every tag N rows and logs the row-limit warning
-3. With ASPEN_SERVER_TIMEZONE set: an aggregate without interval over the day of the last
+2. With ASPEN_SERVER_TIMEZONE set: an aggregate without interval over the day of the last
    DST change (23 or 25 hours) is sent with the wall-clock period (24 h), as IP.21 computes
    periods, and returns one value stamped at the end of the range
-4. With --batch-tags N: how long reads of N tags take in one query and in chunks of
+3. With --batch-tags N: how long reads of N tags take in one query and in chunks of
    --chunk tags (INT and AVG), to decide whether reads should be split into batches
-5. The raw responses for "no data" cases, and what the client returns for them: a
+4. The raw responses for "no data" cases, and what the client returns for them: a
    description search that matches nothing, a RAW read of a tag without data in the range
    (--no-data-tag, default the first test tag in 1990), and RAW and AVG reads of a tag that
    does not exist
+5. Reads of --round-tags tags that the shared row limit cuts short return the same rows as
+   reads of each tag alone
 
 Reads connection settings from .env in the project root (see .env.example) and uses the
 numeric tags in ASPEN_TEST_TAGS that return aggregates in the time range.
@@ -52,8 +52,6 @@ from aspy21.query_builder import (
     SqlAggregatesQueryBuilder,
     SqlHistoryQueryBuilder,
     SqlSearchQueryBuilder,
-    sql_literal,
-    sql_timestamp,
 )
 from aspy21.readers.response_parser import SqlAggregatesResponseParser
 from aspy21.utils import chunked, server_now, tag_key
@@ -90,29 +88,22 @@ def post(client: AspenClient, xml: str) -> object:
     return response.json() if response.content else []
 
 
-def old_request(tags: list[str], start: str, end: str, datasource: str, period: int) -> str:
-    """The aggregates request sent before the row limit was added (no m=, default format)."""
-    sql = " UNION ALL ".join(
-        f"SELECT ts, name, avg FROM aggregates WHERE name = {sql_literal(tag)} "
-        f"AND ts BETWEEN {sql_literal(sql_timestamp(start))} "
-        f"AND {sql_literal(sql_timestamp(end))} AND period = {period}"
-        for tag in tags
+def avg_with_period(
+    client: AspenClient, tag: str, start: pd.Timestamp, end: pd.Timestamp, seconds: int
+) -> pd.DataFrame | None:
+    """Averages with any period, also one that read() rejects; None if there are none."""
+    xml = SqlAggregatesQueryBuilder().build(
+        tags=[tag],
+        start=start.isoformat(),
+        end=end.isoformat(),
+        datasource=client.datasource,
+        read_type=ReaderType.AVG,
+        interval=seconds,
     )
-    root = ET.Element("Sql")
-    root.text = sql
-    ET.SubElement(root, "Datasource").text = datasource
-    return ET.tostring(root, encoding="unicode")
-
-
-def frames_by_tag(response: object, tags: list[str]) -> dict[str, pd.DataFrame]:
-    frames, _ = SqlAggregatesResponseParser().parse(response, tags, "avg", max_rows=0)
-    return {frame.columns[0]: frame for frame in frames}
-
-
-def wall_clock(index: pd.Index) -> list[pd.Timestamp]:
-    """Server local wall-clock times, whether labelled UTC, localized or naive."""
-    times = pd.DatetimeIndex(index)
-    return list(times.tz_localize(None) if times.tz is not None else times)
+    records = post(client, xml)
+    assert isinstance(records, list)
+    frames, _, _ = SqlAggregatesResponseParser().parse(records, [tag], "avg", max_rows=100_000)
+    return frames[0] if frames else None
 
 
 def numeric_values(values: pd.Series) -> pd.Series:
@@ -133,28 +124,8 @@ def avg(client: AspenClient, tags: list[str], start: str, end: str, **kwargs) ->
     )
 
 
-def check_same_as_old_request(client, tags, start, end, interval) -> None:
-    r.emit(f"\n=== 1. New request vs old <Sql> request (AVG, interval={interval}s)")
-    old_xml = old_request(tags, start, end, client.datasource, interval * 10)
-    old = frames_by_tag(post(client, old_xml), tags)
-    new = avg(client, tags, start, end, interval=interval)
-    for tag in tags:
-        before = old.get(tag)
-        after = new[tag].dropna() if tag in new.columns else None
-        n_before = 0 if before is None else len(before)
-        n_after = 0 if after is None else len(after)
-        same = (
-            before is not None
-            and after is not None
-            and n_before == n_after
-            and wall_clock(before.index) == wall_clock(after.index)
-            and list(before[tag]) == list(after)
-        )
-        r.check(f"{tag}: same rows and values", same, f"{n_before} old, {n_after} new")
-
-
 def check_row_limit(client, tags, start, end, limit) -> None:
-    r.emit(f"\n=== 2. Row limit {limit} (AVG, interval=60s)")
+    r.emit(f"\n=== 1. Row limit {limit} (AVG, interval=60s)")
 
     def query(max_rows: int) -> object:
         xml = SqlAggregatesQueryBuilder().build(
@@ -196,7 +167,7 @@ def check_row_limit(client, tags, start, end, limit) -> None:
 
 
 def check_dst_period(client, tags, tz) -> None:
-    r.emit("\n=== 3. Aggregate without interval over a DST change")
+    r.emit("\n=== 2. Aggregate without interval over a DST change")
     if not tz:
         r.skip("aggregate over a DST change", "needs ASPEN_SERVER_TIMEZONE")
         return
@@ -215,7 +186,6 @@ def check_dst_period(client, tags, tz) -> None:
         end=end.isoformat(),
         datasource=client.datasource,
         read_type=ReaderType.AVG,
-        server_timezone=tz,
     )
     wall = int((end - start).total_seconds())
     r.check(f"period sent is the wall-clock {wall} s", f"period = {wall * 10}" in sql)
@@ -227,10 +197,7 @@ def check_dst_period(client, tags, tz) -> None:
         r.check(f"{tag}: one value stamped at {end}", ok)
 
         # The elapsed period (23 or 25 h): for comparison only, IP.21 returned no rows live
-        elapsed_xml = old_request(
-            [tag], start.isoformat(), end.isoformat(), client.datasource, elapsed * 10
-        )
-        rows = frames_by_tag(post(client, elapsed_xml), [tag]).get(tag)
+        rows = avg_with_period(client, tag, start, end, elapsed)
         elapsed_stamps = [] if rows is None else [str(t) for t in rows.index]
         r.emit(f"  [INFO] {tag} with the elapsed period ({elapsed} s): {elapsed_stamps}")
 
@@ -262,10 +229,7 @@ def probe_repeated_hour(client, tag: str, tz: str) -> None:
     for label, end_aware in (("first", first), ("second", second)):
         period = int((end_aware - day).total_seconds())
         # Not with read(), which rejects a period longer than the range on the clock
-        xml = old_request(
-            [tag], start_wall.isoformat(), end_wall.isoformat(), client.datasource, period * 10
-        )
-        frame = frames_by_tag(post(client, xml), [tag]).get(tag)
+        frame = avg_with_period(client, tag, start_wall, end_wall, period)
         rows = [] if frame is None else [f"{t} = {v}" for t, v in frame[tag].items()]
         r.emit(f"  [INFO]   AVG with the {label} occurrence's period ({period} s): {rows}")
 
@@ -303,7 +267,7 @@ def timed(fn) -> tuple[float, object, str]:
 
 
 def measure_batches(client, n_tags, chunk, hours) -> None:
-    r.emit(f"\n=== 4. Batching: {n_tags} tags in one query vs chunks of {chunk}")
+    r.emit(f"\n=== 3. Batching: {n_tags} tags in one query vs chunks of {chunk}")
     tags = client.search("*", limit=n_tags)
     r.hide_tags(tags)
     r.emit(f"  [INFO] {len(tags)} tags from search('*')")
@@ -360,7 +324,7 @@ def client_result(fn) -> str:
 
 
 def probe_no_data_shapes(client: AspenClient, no_data_tag: str) -> None:
-    r.emit("\n=== 5. Response shapes of no-data cases")
+    r.emit("\n=== 4. Response shapes of no-data cases")
     datasource = client.datasource or ""
     old = ("1990-01-01 00:00:00", "1990-01-01 01:00:00")
     end = server_now(client.server_timezone).replace(microsecond=0)
@@ -452,7 +416,7 @@ def tags_with_values(client: AspenClient, tags: list[str], wanted: int, end) -> 
 
 def check_re_read_rounds(client: AspenClient, test_tag: str, n_tags: int, hours: float) -> None:
     limit = 10
-    r.emit(f"\n=== 6. Re-reads after a shared row limit: {n_tags} tags, limit={limit}")
+    r.emit(f"\n=== 5. Re-reads after a shared row limit: {n_tags} tags, limit={limit}")
     end = server_now(client.server_timezone).replace(microsecond=0)
     span = {"start": (end - pd.Timedelta(hours=hours)).isoformat(), "end": end.isoformat()}
     # Tags like the test tags; system records ('#...', names with spaces) have no history
@@ -513,10 +477,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check aggregate reads against IP.21")
     parser.add_argument("--hours", type=float, default=2.0, help="time range (default 2)")
     parser.add_argument("--limit", type=int, default=5, help="rows per tag (default 5)")
-    parser.add_argument("--batch-tags", type=int, default=0, help="tags for section 4 (off)")
-    parser.add_argument("--chunk", type=int, default=100, help="chunk size for section 4")
+    parser.add_argument("--batch-tags", type=int, default=0, help="tags for section 3 (off)")
+    parser.add_argument("--chunk", type=int, default=100, help="chunk size for section 3")
     parser.add_argument("--no-data-tag", help="tag without data in 1990 (default: first tag)")
-    parser.add_argument("--round-tags", type=int, default=50, help="tags for section 6")
+    parser.add_argument("--round-tags", type=int, default=50, help="tags for section 5")
     args = parser.parse_args(argv)
 
     settings = load_settings()
@@ -544,7 +508,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             r.emit("\nNeed 2 tags in ASPEN_TEST_TAGS that return aggregates (numeric tags).")
             return 1
 
-        check_same_as_old_request(client, numeric, *span, interval=600)
         check_row_limit(client, numeric, *span, args.limit)
         check_dst_period(client, numeric, tz)
         probe_no_data_shapes(client, args.no_data_tag or tags[0])

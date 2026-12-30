@@ -5,23 +5,20 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from operator import itemgetter
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from ..errors import AspenSqlError, is_no_data_result, sql_response_json
+from ..errors import is_no_data_result, sql_response_json
 from ..log_text import get_logger
+from ..models import ReaderType
 from ..query_builder import SqlHistoryQueryBuilder
 from ..utils import tag_key
 from .base_reader import BaseReader, ParsedRead
-from .response_parser import SqlHistoryResponseParser
+from .response_parser import SqlHistoryResponseParser, record_list
 
 if TYPE_CHECKING:
-    from datetime import tzinfo
-
     import httpx
-
-    from ..models import ReaderType
 
 logger = get_logger(__name__)
 
@@ -29,52 +26,8 @@ logger = get_logger(__name__)
 class SqlHistoryReader(BaseReader):
     """Reader for historical data using SQL endpoint (batches multiple tags)."""
 
-    def __init__(
-        self,
-        base_url: str,
-        datasource: str,
-        http_client: httpx.Client,
-        server_timezone: str | tzinfo | None = None,
-        *,
-        retries: int = 0,
-        fallback_auth: httpx.Auth | None = None,
-    ):
-        """Initialize SQL history reader with response parser.
-
-        Args:
-            base_url: Base URL for the API
-            datasource: Datasource name
-            http_client: HTTP client for making requests
-            server_timezone: Time zone of the IP.21 server, or None for this machine's zone
-            retries: How many times to repeat a request that failed transiently
-            fallback_auth: Auth sent when http_client has no auth of its own
-        """
-        super().__init__(
-            base_url,
-            datasource,
-            http_client,
-            server_timezone,
-            retries=retries,
-            fallback_auth=fallback_auth,
-        )
-        self.parser = SqlHistoryResponseParser()
-
-    def can_handle(
-        self,
-        read_type: ReaderType,
-        start: str | None,
-        end: str | None,
-    ) -> bool:
-        """Check if this reader handles SQL history reads."""
-        from ..models import ReaderType as RT
-
-        # Handle RAW/INT reads with datasource configured
-        return bool(
-            read_type in (RT.RAW, RT.INT)
-            and bool(self.datasource)
-            and start is not None
-            and end is not None
-        )
+    read_types = frozenset({ReaderType.RAW, ReaderType.INT})
+    parser = SqlHistoryResponseParser()
 
     def read(
         self,
@@ -86,7 +39,7 @@ class SqlHistoryReader(BaseReader):
         include_status: bool,
         max_rows: int,
         with_description: bool,
-        auth: httpx.Auth | None = None,
+        auth: httpx.Auth,
         notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read historical data for all tags using SQL endpoint.
@@ -111,7 +64,7 @@ class SqlHistoryReader(BaseReader):
                 auth,
             )
 
-        def parse(records: object, parse_tags: list[str]) -> ParsedRead:
+        def parse(records: list, parse_tags: list[str]) -> ParsedRead:
             frames, descriptions = self.parser.parse(
                 records,
                 parse_tags,
@@ -120,7 +73,7 @@ class SqlHistoryReader(BaseReader):
             )
             # Records per requested tag, before the parser cuts each tag to max_rows
             returned: Counter[str] = Counter()
-            for name, count in Counter(map(itemgetter("name"), cast(list, records))).items():
+            for name, count in Counter(map(itemgetter("name"), records)).items():
                 returned[tag_key(name)] += count
             return frames, descriptions, {tag: returned[tag_key(tag)] for tag in parse_tags}
 
@@ -139,7 +92,7 @@ class SqlHistoryReader(BaseReader):
         include_status: bool,
         row_limit: int,
         with_description: bool,
-        auth: httpx.Auth | None = None,
+        auth: httpx.Auth,
     ) -> list:
         """Send one history query and return its records ([] for an empty response)."""
         xml_query = SqlHistoryQueryBuilder().build(
@@ -178,9 +131,6 @@ class SqlHistoryReader(BaseReader):
         if is_no_data_result(sql_response):
             logger.debug("No data in SQL response (result reported no rows)")
             return []
-        if not isinstance(sql_response, list):
-            # response="Record" returns a list; anything else is not a history result
-            kind = type(sql_response).__name__
-            raise AspenSqlError(f"Unexpected history SQL response: expected a list, got {kind}")
-        logger.debug(f"SQL response length: {len(sql_response)}")
-        return sql_response
+        records = record_list(sql_response, "history")
+        logger.debug(f"SQL response length: {len(records)}")
+        return records

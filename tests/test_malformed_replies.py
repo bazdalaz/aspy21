@@ -229,42 +229,12 @@ COLS = [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}]
 FIELDS = [{"i": 0, "v": "2025-01-01T01:00:00Z"}, {"i": 1, "v": "T1"}, {"i": 2, "v": 1.5}]
 
 
-class TestResultSets:
-    """The format with a result set, which aggregates understand as well."""
-
-    def test_good_reply(self, reply, client):
-        reply({"data": [{"cols": COLS, "rows": [{"fld": FIELDS}]}]})
-        assert [record["value"] for record in client.read(["T1"], **AVG)] == [1.5]
-
-    def test_row_without_a_value(self, reply, client, caplog):
-        """The column is declared, so the row has no value for it."""
-        reply({"data": [{"cols": COLS, "rows": [{"fld": FIELDS[:2]}, {"fld": FIELDS}]}]})
-        assert [record["value"] for record in client.read(["T1"], **AVG)] == [1.5]
-        assert caplog.messages == ["Skipped 1 record(s) without a value for T1"]
-
-    def test_undeclared_value_column(self, reply, client):
-        reply({"data": [{"cols": COLS[:2], "rows": [{"fld": FIELDS}]}]})
-        with pytest.raises(AspenSqlError, match="no column 'avg', columns"):
-            client.read(["T1"], **AVG)
-
-    @pytest.mark.parametrize(
-        "result_set",
-        [
-            {"cols": None, "rows": [{"fld": FIELDS}]},
-            {"cols": COLS, "rows": None},
-            {"cols": COLS, "rows": 5},
-            {"cols": COLS, "rows": {"fld": FIELDS}},
-            {"cols": COLS, "rows": [{"fld": None}]},
-            {"cols": COLS, "rows": [{"fld": FIELDS}, {"other": 1}]},
-            {"cols": COLS, "rows": [{"fld": FIELDS}, "text"]},
-            {"cols": COLS, "rows": [{"fld": [{"i": [0], "v": 1}, 5]}]},
-            {"cols": [{"i": [0], "n": "ts"}, *COLS[1:]], "rows": [{"fld": FIELDS}]},
-        ],
-    )
-    def test_malformed(self, reply, client, result_set):
-        reply({"data": [result_set]})
-        with pytest.raises(AspenSqlError, match="Unexpected"):
-            client.read(["T1"], **AVG)
+def test_result_set_is_not_a_reply_to_a_read(reply, client):
+    """Only searches ask for the format with columns and rows."""
+    reply({"data": [{"cols": COLS, "rows": [{"fld": FIELDS}]}]})
+    for arguments in (RAW, AVG, {}):
+        with pytest.raises(AspenSqlError, match="SQL response: expected a list, got dict"):
+            client.read(["T1"], **arguments)
 
 
 class TestDescriptionSearch:

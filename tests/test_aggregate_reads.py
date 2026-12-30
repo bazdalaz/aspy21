@@ -17,20 +17,9 @@ import pytest
 
 from aspy21 import AspenClient, AspenSqlError, OutputFormat, ReaderType
 from aspy21.query_builder import SqlAggregatesQueryBuilder
-from aspy21.readers import AggregatesReader
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SQL_URL = f"{BASE_URL}/SQL"
-
-
-def original_format(rows: list[dict]) -> dict:
-    """Rows in the response="Original" format: column definitions and field lists."""
-    cols = [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}]
-    fields = [
-        {"fld": [{"i": 0, "v": r["ts"]}, {"i": 1, "v": r["name"]}, {"i": 2, "v": r["avg"]}]}
-        for r in rows
-    ]
-    return {"data": [{"cols": cols, "rows": fields}]}
 
 
 def aggregates_server(
@@ -38,7 +27,7 @@ def aggregates_server(
     limits: list[int | None] | None = None,
     nulls_per_tag: dict[str, int] | None = None,
 ):
-    """Return a side effect answering aggregates queries like IP.21 (response format sent).
+    """Return a side effect answering aggregates queries like IP.21.
 
     limits records the m="..." of each request (None when left out); the first
     nulls_per_tag[tag] records of a tag have no value, as IP.21 returns periods without data.
@@ -62,8 +51,6 @@ def aggregates_server(
             for i in range(rows_per_tag.get(tag, 0))
         ]
         rows = rows[:limit] if limit else rows
-        if root.get("response") == "Original":
-            return httpx.Response(200, json=original_format(rows))
         return httpx.Response(200, json=rows)
 
     return respond
@@ -117,16 +104,6 @@ class TestRowLimit:
         assert calls == 2
         assert limits == [20, 10]
 
-    def test_every_tag_gets_its_limit_in_original_format(self, mock_api, monkeypatch):
-        """The fallback response format detects a capped result too."""
-        monkeypatch.setattr(SqlAggregatesQueryBuilder, "RESPONSE_FORMAT", "Original")
-        tags = ["FAST", "SLOW"]
-
-        df, calls = read_avg(mock_api, {"FAST": 120, "SLOW": 15}, tags, limit=10)
-
-        assert counts(df, tags) == dict.fromkeys(tags, 10)
-        assert calls == 2
-
     def test_one_request_when_limit_not_reached(self, mock_api):
         df, calls = read_avg(mock_api, {"A": 5, "B": 7}, ["A", "B"], limit=10)
 
@@ -150,32 +127,6 @@ class TestRowLimit:
             read_avg(mock_api, {"A": 40, "B": 30}, ["A", "B"], limit=10)
 
         assert "No data" not in caplog.text
-
-    def test_zero_limit_leaves_m_out(self, mock_api):
-        """No limit: m is left out, as before (what m="0" does is not verified).
-
-        read() rejects limit=0, so the reader is called directly.
-        """
-        limits: list[int | None] = []
-        route = mock_api.post(SQL_URL).mock(
-            side_effect=aggregates_server({"A": 40, "B": 30}, limits)
-        )
-        with httpx.Client() as http:
-            reader = AggregatesReader(BASE_URL, "IP21", http)
-            frames, _ = reader.read(
-                ["A", "B"],
-                start="2025-01-01 00:00:00",
-                end="2025-01-01 12:00:00",
-                interval=60,
-                read_type=ReaderType.AVG,
-                include_status=False,
-                max_rows=0,
-                with_description=False,
-            )
-
-        assert [len(frame) for frame in frames] == [40, 30]
-        assert limits == [None]
-        assert route.call_count == 1
 
     def test_null_values_at_the_limit_one_tag(self, mock_api, caplog):
         """A tag that reached the limit warns even if some periods had no value."""
@@ -235,36 +186,6 @@ class TestResponses:
         assert result == []
         assert caplog.messages == ["No data for T1"]
 
-    def test_original_format_still_parsed(self, mock_api):
-        """The parser keeps reading the column/row format (fallback response format)."""
-        body = {
-            "data": [
-                {
-                    "cols": [{"i": 0, "n": "ts"}, {"i": 1, "n": "name"}, {"i": 2, "n": "avg"}],
-                    "rows": [
-                        {
-                            "fld": [
-                                {"i": 0, "v": "2025-01-01T01:00:00Z"},
-                                {"i": 1, "v": "T1"},
-                                {"i": 2, "v": 2.5},
-                            ]
-                        }
-                    ],
-                }
-            ]
-        }
-        mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=body))
-
-        with AspenClient(BASE_URL, datasource="IP21") as client:
-            result = client.read(
-                ["T1"],
-                start="2025-01-01 00:00:00",
-                end="2025-01-01 01:00:00",
-                read_type=ReaderType.AVG,
-            )
-
-        assert result == [{"timestamp": "2025-01-01T01:00:00", "tag": "T1", "value": 2.5}]
-
     def test_trailing_error_after_rows_raises(self, mock_api):
         rows = [{"ts": "2025-01-01T01:00:00Z", "name": "T1", "avg": 1.0}] * 3
         error = {"AtPD_ErrorCode": -1, "AtPD_ErrorString": "Query aborted"}
@@ -311,15 +232,6 @@ class TestQueryBuilder:
         assert root.get("s") == "1"
         assert (root.text or "").count("UNION ALL") == 1
 
-    def test_no_limit_leaves_m_out(self):
-        assert "m" not in build_xml(max_rows=0).attrib
-
-    def test_response_format_is_one_setting(self, monkeypatch):
-        """Switching to the "Original" format is a one-line change."""
-        monkeypatch.setattr(SqlAggregatesQueryBuilder, "RESPONSE_FORMAT", "Original")
-
-        assert build_xml().get("response") == "Original"
-
     @pytest.mark.parametrize(
         ("start", "end"),
         [
@@ -328,27 +240,14 @@ class TestQueryBuilder:
             pytest.param("2025-06-01 00:00:00", "2025-06-02 00:00:00", id="no-change"),
         ],
     )
-    def test_period_is_wall_clock_with_server_timezone(self, start, end):
+    @pytest.mark.parametrize("server_timezone", [None, "Europe/Berlin"])
+    def test_period_of_a_day_is_wall_clock(self, mock_api, start, end, server_timezone):
         """IP.21 computes periods on wall-clock time: a 23 or 25 hour day is 24 h."""
-        root = build_xml(start=start, end=end, server_timezone="Europe/Berlin")
+        assert period_sent(mock_api, start, end, server_timezone) == 24 * 3600 * 10
 
-        assert period_of(root.text) == 24 * 3600 * 10
-
-    def test_period_is_wall_clock_without_server_timezone(self):
-        root = build_xml(start="2025-10-26 00:00:00", end="2025-10-27 00:00:00")
-
-        assert period_of(root.text) == 24 * 3600 * 10
-
-    def test_range_and_period_use_the_same_server_times(self):
+    def test_range_and_period_use_the_same_server_times(self, mock_api):
         """Aware UTC ends are converted once: the range and the period agree (24 h)."""
-        sql = (
-            build_xml(
-                start="2025-10-25T22:00:00Z",
-                end="2025-10-26T23:00:00Z",
-                server_timezone="Europe/Berlin",
-            ).text
-            or ""
-        )
+        sql = sql_sent(mock_api, "2025-10-25T22:00:00Z", "2025-10-26T23:00:00Z", "Europe/Berlin")
 
         assert "BETWEEN '26-Oct-25 00:00:00' AND '27-Oct-25 00:00:00'" in sql
         assert period_of(sql) == 24 * 3600 * 10
@@ -357,11 +256,13 @@ class TestQueryBuilder:
     # C datetime type that cannot be patched, so only the TZ variable and time.tzset (POSIX
     # only) can change it.
     @pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset is not available on Windows")
-    def test_aware_times_without_server_timezone_use_this_machines_zone(self, monkeypatch):
+    def test_aware_times_without_server_timezone_use_this_machines_zone(
+        self, mock_api, monkeypatch
+    ):
         monkeypatch.setenv("TZ", "Europe/Berlin")
         time.tzset()
         try:
-            sql = build_xml(start="2025-10-25T22:00:00Z", end="2025-10-26T23:00:00Z").text or ""
+            sql = sql_sent(mock_api, "2025-10-25T22:00:00Z", "2025-10-26T23:00:00Z", None)
         finally:
             monkeypatch.undo()
             time.tzset()
@@ -369,48 +270,18 @@ class TestQueryBuilder:
         assert "BETWEEN '26-Oct-25 00:00:00' AND '27-Oct-25 00:00:00'" in sql
         assert period_of(sql) == 24 * 3600 * 10
 
-    def test_builder_converts_aware_times_to_server_time(self):
-        """00:00 +02:00 to 04:00 +01:00 is 00:00-04:00 server time: 4 h on the clock."""
-        root = build_xml(
-            start="2025-10-26T00:00:00+02:00",
-            end="2025-10-26T04:00:00+01:00",
-            server_timezone="Europe/Berlin",
-        )
 
-        assert period_of(root.text) == 4 * 3600 * 10
-
-    def test_interval_ignores_server_timezone(self):
-        root = build_xml(
-            start="2025-10-26 00:00:00",
-            end="2025-10-27 00:00:00",
-            interval=600,
-            server_timezone="Europe/Berlin",
-        )
-
-        assert period_of(root.text) == 6000
-
-    def test_reader_sends_wall_clock_period_for_25_hour_day(self, mock_api):
-        route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
-
-        with AspenClient(BASE_URL, datasource="IP21", server_timezone="Europe/Berlin") as client:
-            client.read(
-                ["T1"],
-                start="2025-10-26 00:00:00",
-                end="2025-10-27 00:00:00",
-                read_type=ReaderType.AVG,
-            )
-
-        sql = ET.fromstring(route.calls[0].request.content.decode()).text or ""
-        assert period_of(sql) == 24 * 3600 * 10
+def sql_sent(mock_api, start: str, end: str, server_timezone: str | None) -> str:
+    """Read AVG without interval; return the query sent."""
+    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
+    with AspenClient(BASE_URL, datasource="IP21", server_timezone=server_timezone) as c:
+        c.read(["T1"], start=start, end=end, read_type=ReaderType.AVG)
+    return ET.fromstring(route.calls[-1].request.content.decode()).text or ""
 
 
 def period_sent(mock_api, start: str, end: str, server_timezone: str | None) -> int:
     """Read AVG without interval; return the period sent, in tenths of seconds."""
-    route = mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=[]))
-    with AspenClient(BASE_URL, datasource="IP21", server_timezone=server_timezone) as c:
-        c.read(["T1"], start=start, end=end, read_type=ReaderType.AVG)
-    sql = ET.fromstring(route.calls[-1].request.content.decode()).text or ""
-    return period_of(sql)
+    return period_of(sql_sent(mock_api, start, end, server_timezone))
 
 
 class TestPeriodAcrossFallBack:
@@ -455,17 +326,15 @@ class TestPeriodAcrossFallBack:
 class TestPeriodAroundSkippedHour:
     """2026-03-29 in Europe/Berlin: 02:00-03:00 does not exist."""
 
-    def period(self, start: str, end: str) -> int:
-        sql = build_xml(start=start, end=end, server_timezone="Europe/Berlin").text or ""
-        return period_of(sql)
-
-    def test_range_across_skipped_hour_uses_wall_clock(self):
+    def test_range_across_skipped_hour_uses_wall_clock(self, mock_api):
         """00:00-05:00 is 4 h elapsed but 5 h on the clock."""
-        assert self.period("2026-03-29 00:00:00", "2026-03-29 05:00:00") == 50 * 3600
+        start, end = "2026-03-29 00:00:00", "2026-03-29 05:00:00"
+        assert period_sent(mock_api, start, end, "Europe/Berlin") == 50 * 3600
 
-    def test_start_in_skipped_hour_is_the_end_of_it(self):
+    def test_start_in_skipped_hour_is_the_end_of_it(self, mock_api):
         """02:30 did not exist: the range starts at 03:00."""
-        assert self.period("2026-03-29 02:30:00", "2026-03-29 05:00:00") == 20 * 3600
+        start, end = "2026-03-29 02:30:00", "2026-03-29 05:00:00"
+        assert period_sent(mock_api, start, end, "Europe/Berlin") == 20 * 3600
 
 
 class TestPeriodUnderOneSecond:

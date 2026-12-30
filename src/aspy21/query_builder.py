@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 from abc import ABC
 from collections.abc import Callable
-from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
 import pandas as pd
@@ -17,9 +16,6 @@ import pandas as pd
 from .log_text import get_logger
 from .models import ReaderType
 from .utils import check_year, parse_time, to_server_time
-
-if TYPE_CHECKING:
-    from datetime import tzinfo
 
 logger = get_logger(__name__)
 
@@ -255,7 +251,7 @@ class SqlHistoryQueryBuilder(QueryBuilder):
 
     def build(
         self,
-        tags: list[str] | str,
+        tags: list[str],
         start: str,
         end: str,
         datasource: str,
@@ -268,7 +264,7 @@ class SqlHistoryQueryBuilder(QueryBuilder):
         """Generate SQL query for historical data read.
 
         Args:
-            tags: Tag name(s) - single tag string or list of tags for batched query
+            tags: Tag names
             start: Start timestamp (ISO format)
             end: End timestamp (ISO format)
             datasource: Aspen datasource name
@@ -294,11 +290,8 @@ class SqlHistoryQueryBuilder(QueryBuilder):
             raise ValueError(f"History queries support RAW and INT, got {read_type}")
         request_value = request_map[read_type]
 
-        # Convert tags to list if single string provided
-        tags_list = [tags] if isinstance(tags, str) else tags
-
         # Build SELECT clause with optional fields
-        select_fields = ["ts", name_column(tags_list)]
+        select_fields = ["ts", name_column(tags)]
 
         if with_description:
             select_fields.append("name->ip_description")
@@ -312,11 +305,11 @@ class SqlHistoryQueryBuilder(QueryBuilder):
 
         # Build WHERE clause with request parameter
         # Use IN clause for multiple tags, single equality for one tag
-        if len(tags_list) == 1:
-            name_clause = f"name={sql_literal(tags_list[0])}"
+        if len(tags) == 1:
+            name_clause = f"name={sql_literal(tags[0])}"
         else:
             # Build IN clause with quoted tag names
-            tag_list_str = ", ".join(sql_literal(tag) for tag in tags_list)
+            tag_list_str = ", ".join(sql_literal(tag) for tag in tags)
             name_clause = f"name in ({tag_list_str})"
 
         where_clauses = [
@@ -352,7 +345,7 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
 
     def build(
         self,
-        tags: list[str] | str,
+        tags: list[str],
         datasource: str,
         with_description: bool = False,
         include_status: bool = False,
@@ -368,11 +361,10 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
         Returns:
             XML query string for SQL snapshot endpoint.
         """
-        tag_list = [tags] if isinstance(tags, str) else tags
-        if not tag_list:
+        if not tags:
             raise ValueError("At least one tag is required for snapshot query")
 
-        select_fields = [name_column(tag_list)]
+        select_fields = [name_column(tags)]
         if with_description:
             select_fields.append("name->ip_description")
         select_fields.append("name->ip_input_value")
@@ -380,14 +372,14 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
             select_fields.append("name->ip_input_quality")
 
         select_clause = ", ".join(select_fields)
-        tag_list_str = ", ".join(sql_literal(tag) for tag in tag_list)
+        tag_list_str = ", ".join(sql_literal(tag) for tag in tags)
 
         sql_query = f"Select {select_clause} from all_records where name in ({tag_list_str})"
 
         xml = (
             f'<SQL g="aspy21_snapshot" t="SQLplus" ds={xml_attr(datasource)} '
             f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'm="{len(tag_list)}" to="30" response="Record" s="1">'
+            f'm="{len(tags)}" to="30" response="Record" s="1">'
             f"{cdata(sql_query)}"
             f"</SQL>"
         )
@@ -501,51 +493,45 @@ class SqlDefinitionQueryBuilder(QueryBuilder):
         )
 
 
+# Column of the aggregates table with the values of each read type
+AGGREGATE_COLUMNS = {
+    ReaderType.MIN: "min",
+    ReaderType.MAX: "max",
+    ReaderType.AVG: "avg",
+    ReaderType.RNG: "rng",
+}
+
+
 class SqlAggregatesQueryBuilder(QueryBuilder):
     """Query builder for SQL aggregates table queries."""
 
-    # Response format of aggregate queries. The parser reads both "Record" (a list of
-    # records) and "Original" (column definitions and rows)
-    RESPONSE_FORMAT = "Record"
-
     def build(
         self,
-        tags: list[str] | str,
+        tags: list[str],
         start: str,
         end: str,
         datasource: str,
         read_type: ReaderType,
         interval: int | None = None,
         with_description: bool = False,
-        include_status: bool = False,
         max_rows: int = 100000,
-        server_timezone: str | tzinfo | None = None,
     ) -> str:
         """Generate SQL query for aggregates table.
 
         Args:
-            tags: Tag name(s) - single tag string or list of tags
+            tags: Tag names
             start: Start timestamp, server local time (ISO format)
             end: End timestamp, server local time (ISO format)
             datasource: Aspen datasource name
             read_type: Type of aggregation (MIN, MAX, AVG, RNG)
-            interval: Aggregation period in seconds; if None, one period from start to end
+            interval: Aggregation period in seconds; if None, one period from start to end:
+                the wall-clock difference, as IP.21 computes it (see wall_clock_period())
             with_description: Include ip_description field in response
-            include_status: Include status field in response (not supported for aggregates)
-            max_rows: Maximum number of rows in the whole result (0 = no limit, m left out)
-            server_timezone: Server time zone, to convert aware start and end to naive
-                server time (this machine's zone when None) before both the time range
-                and the period are built; a period without interval is the wall-clock
-                difference from start to end, as IP.21 computes it (see wall_clock_period())
+            max_rows: Maximum number of rows in the whole result
 
         Returns:
             XML query string for SQL endpoint
         """
-        tags_list = [tags] if isinstance(tags, str) else tags
-        # Naive server time once, so the BETWEEN range and the period agree
-        start = to_server_time(start, server_timezone).isoformat()
-        end = to_server_time(end, server_timezone).isoformat()
-
         # Period in tenths of seconds: the interval (several values), or start to end
         # (one value)
         if interval:
@@ -557,18 +543,11 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             period_tenths = period_seconds * 10
             logger.debug(f"Period from time range: {period_seconds}s = {period_tenths} tenths")
 
-        agg_column_map = {
-            ReaderType.MIN: "min",
-            ReaderType.MAX: "max",
-            ReaderType.AVG: "avg",
-            ReaderType.RNG: "rng",
-        }
-
-        column_name = agg_column_map.get(read_type)
+        column_name = AGGREGATE_COLUMNS.get(read_type)
         if column_name is None:
             raise ValueError(f"Unsupported read_type for aggregates: {read_type}")
 
-        select_fields = ["ts", name_column(tags_list), column_name]
+        select_fields = ["ts", name_column(tags), column_name]
         if with_description:
             select_fields.append("name->ip_description")
 
@@ -582,37 +561,36 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
             f"WHERE name = {sql_literal(tag)} "
             f"AND ts BETWEEN {start_sql} AND {end_sql} "
             f"AND period = {period_tenths}"
-            for tag in tags_list
+            for tag in tags
         ]
         full_sql = " UNION ALL ".join(sql_queries)
         logger.debug(f"Generated SQL query: {full_sql}")
 
-        # The row limit (m) applies to the whole result, not per tag. Without a limit, m
-        # is left out, as aggregate queries were sent before (m="0" is not verified)
-        row_limit = f'm="{int(max_rows)}" ' if max_rows > 0 else ""
+        # The row limit (m) applies to the whole result, not per tag
         return (
             f'<SQL g="aspy21_aggregates" t="SQLplus" ds={xml_attr(datasource)} '
             f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'{row_limit}to="30" response="{self.RESPONSE_FORMAT}" s="1">'
+            f'm="{int(max_rows)}" to="30" response="Record" s="1">'
             f"{cdata(full_sql)}"
             f"</SQL>"
         )
 
 
-def wall_clock_period(
-    start: str, end: str, server_timezone: str | tzinfo | None = None
-) -> pd.Timedelta:
+def wall_clock_period(start: str, end: str) -> pd.Timedelta:
     """Return the period of an aggregate read without interval: the wall-clock end - start.
 
     IP.21 computes aggregate periods on server local wall-clock time, also on a day on
     which clocks change (verified on a live server): a 25-hour day has a period of 24 h,
-    and 00:00-01:30 across the repeated hour 1.5 h. Aware values are converted to naive
-    server time first (to this machine's zone when server_timezone is None).
+    and 00:00-01:30 across the repeated hour 1.5 h.
+
+    Args:
+        start: Start of the range, naive server time (ISO format)
+        end: End of the range, naive server time (ISO format)
 
     Raises:
         ValueError: If the period is under 1 second, so a period of 0 never reaches IP.21
     """
-    first, last = to_server_time(start, server_timezone), to_server_time(end, server_timezone)
+    first, last = to_server_time(start, None), to_server_time(end, None)
     period = last - first
     if period < pd.Timedelta(seconds=1):
         raise ValueError(

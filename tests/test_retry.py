@@ -29,7 +29,7 @@ SQL_ERROR = [{"AtPD_ErrorCode": -1, "AtPD_ErrorString": "Syntax error"}]
 
 def _send(retries: int = 2, method: str = "GET", **kwargs) -> httpx.Response:
     with httpx.Client() as client:
-        return send(client, method, URL, retries=retries, **kwargs)
+        return send(client, method, URL, retries=retries, auth=httpx.Auth(), **kwargs)
 
 
 class TestWhatIsRetried:
@@ -388,7 +388,9 @@ class TestMemory:
         gc.disable()
         try:
             with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-                assert send(client, "GET", URL, retries=0).json() == [1, 2]
+                response = send(client, "GET", URL, retries=0, auth=httpx.Auth())
+                assert response.json() == [1, 2]
+                del response
             assert [reply() for reply in replies] == [None]
         finally:
             gc.enable()

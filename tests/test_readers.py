@@ -7,9 +7,6 @@ import httpx
 import pytest
 
 from aspy21 import AspenClient, ReaderType
-from aspy21.readers.aggregates_reader import AggregatesReader
-from aspy21.readers.snapshot_reader import SnapshotReader
-from aspy21.readers.sql_history_reader import SqlHistoryReader
 
 
 class TestAggregatesReaderExceptions:
@@ -352,65 +349,6 @@ class TestSqlHistoryReaderExceptions:
         client.close()
 
 
-class TestReaderCanHandle:
-    """Tests for reader can_handle() method logic."""
-
-    def test_aggregates_reader_can_handle_min_max_avg_rng(self):
-        """Test that AggregatesReader handles MIN, MAX, AVG, RNG."""
-        reader = AggregatesReader(
-            http_client=httpx.Client(),
-            base_url="https://aspen.local",
-            datasource="IP21",
-        )
-
-        # Should handle aggregates types
-        assert reader.can_handle(ReaderType.MIN, start="2025-01-01", end="2025-01-02")
-        assert reader.can_handle(ReaderType.MAX, start="2025-01-01", end="2025-01-02")
-        assert reader.can_handle(ReaderType.AVG, start="2025-01-01", end="2025-01-02")
-        assert reader.can_handle(ReaderType.RNG, start="2025-01-01", end="2025-01-02")
-
-        # Should NOT handle other types
-        assert not reader.can_handle(ReaderType.RAW, start="2025-01-01", end="2025-01-02")
-        assert not reader.can_handle(ReaderType.SNAPSHOT, start=None, end=None)
-
-        reader.http_client.close()
-
-    def test_snapshot_reader_can_handle_snapshot_only(self):
-        """Test that SnapshotReader only handles SNAPSHOT type."""
-        reader = SnapshotReader(
-            http_client=httpx.Client(),
-            base_url="https://aspen.local",
-            datasource="IP21",
-        )
-
-        # Should handle SNAPSHOT with no start/end
-        assert reader.can_handle(ReaderType.SNAPSHOT, start=None, end=None)
-
-        # Should NOT handle other types
-        assert not reader.can_handle(ReaderType.RAW, start="2025-01-01", end="2025-01-02")
-        assert not reader.can_handle(ReaderType.AVG, start="2025-01-01", end="2025-01-02")
-
-        reader.http_client.close()
-
-    def test_sql_history_reader_can_handle_raw_and_int(self):
-        """Test that SqlHistoryReader handles RAW and INT."""
-        reader = SqlHistoryReader(
-            http_client=httpx.Client(),
-            base_url="https://aspen.local",
-            datasource="IP21",
-        )
-
-        # Should handle RAW and INT with time range
-        assert reader.can_handle(ReaderType.RAW, start="2025-01-01", end="2025-01-02")
-        assert reader.can_handle(ReaderType.INT, start="2025-01-01", end="2025-01-02")
-
-        # Should NOT handle aggregates or snapshot
-        assert not reader.can_handle(ReaderType.AVG, start="2025-01-01", end="2025-01-02")
-        assert not reader.can_handle(ReaderType.SNAPSHOT, start=None, end=None)
-
-        reader.http_client.close()
-
-
 class TestReaderEdgeCases:
     """Additional edge cases for reader implementations."""
 
@@ -463,32 +401,12 @@ class TestReaderLogVolume:
 
     def test_aggregates_read_logs_bounded_preview(self, mock_api, caplog):
         rows = [
-            {
-                "fld": [
-                    {"i": 0, "v": f"01-JAN-25 {h:02d}:{m:02d}:00.0"},
-                    {"i": 1, "v": "TAG1"},
-                    {"i": 2, "v": 1.0 + h + m / 100},
-                ]
-            }
+            {"ts": f"01-JAN-25 {h:02d}:{m:02d}:00.0", "name": "TAG1", "avg": 1.0 + h + m / 100}
             for h in range(24)
             for m in range(60)
         ]
         mock_api.post("https://aspen.local/ProcessData/AtProcessDataREST.dll/SQL").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "cols": [
-                                {"i": 0, "n": "ts"},
-                                {"i": 1, "n": "name"},
-                                {"i": 2, "n": "avg"},
-                            ],
-                            "rows": rows,
-                        }
-                    ]
-                },
-            )
+            return_value=httpx.Response(200, json=rows)
         )
 
         client = AspenClient(

@@ -188,7 +188,7 @@ def test_malformed_aggregates_response_raises(mock_api, client, body):
     # Previously returned no data
     mock_api.post(SQL_URL).mock(return_value=httpx.Response(200, json=body))
 
-    with pytest.raises(AspenSqlError, match="Unexpected aggregates response"):
+    with pytest.raises(AspenSqlError, match="Unexpected aggregates SQL response"):
         client.read(["TAG1"], **HISTORY, read_type=ReaderType.AVG)
 
 

@@ -110,9 +110,9 @@ def test_timestamps_parsed_one_by_one(tag, kind):
     column = "value" if kind == "history" else "avg"
     rows = [{"ts": ts, "name": tag, column: n} for n, ts in enumerate(times)]
     if kind == "history":
-        frames, _ = SqlHistoryResponseParser().parse(rows, [tag], False, 0)
+        frames, _ = SqlHistoryResponseParser().parse(rows, [tag], False, 1000)
     else:
-        frames, _ = SqlAggregatesResponseParser().parse(rows, [tag], "avg", 0)
+        frames, _, _ = SqlAggregatesResponseParser().parse(rows, [tag], "avg", 1000)
 
     (frame,) = frames
     assert isinstance(frame.index, pd.DatetimeIndex)

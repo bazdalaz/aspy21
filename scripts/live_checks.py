@@ -698,6 +698,7 @@ def post_sql(client: AspenClient, xml: str) -> httpx.Response:
         "POST",
         f"{client.base_url}/SQL",
         retries=client.retries,
+        auth=client._call_auth()[0],
         content=xml,
         headers={"Content-Type": "text/xml"},
     )

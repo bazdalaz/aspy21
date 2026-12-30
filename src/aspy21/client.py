@@ -69,7 +69,7 @@ logger = get_logger(__name__)
 # Cache operations used for read() results (see _determine_cache_operation)
 DEFAULT_TIMEOUT = 30.0  # seconds
 
-_READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
+_READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates")
 
 # Longest time, in seconds, to cache a read without a value for one of its tags: the values
 # may arrive late, but a misspelt name must not repeat the request on every read
@@ -445,12 +445,9 @@ class AspenClient:
         )
 
         reader_args = (self.base_url, self.datasource, self._client, self.server_timezone)
-        fallback_auth = self._fallback_auth
         self._readers = [
-            SnapshotReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
-            # Check aggregates before history
-            AggregatesReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
-            SqlHistoryReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
+            reader(*reader_args, retries=self.retries)
+            for reader in (SnapshotReader, AggregatesReader, SqlHistoryReader)
         ]
 
         logger.info(f"Initialized AspenClient for {self.base_url}")
@@ -591,7 +588,7 @@ class AspenClient:
         if self._owns_client:
             self._client.close()
 
-    def _is_historical_data(self, end: str | None) -> bool:
+    def _is_historical_data(self, end: str) -> bool:
         """Check if the requested data is historical (in the past).
 
         Only historical data should be cached with long TTL, as it's immutable. Data
@@ -604,9 +601,6 @@ class AspenClient:
         Returns:
             True if data is definitely in the past, False otherwise
         """
-        if end is None:
-            return False
-
         try:
             end_dt = to_server_time(end, self.server_timezone)
             # IP.21 archives values late (store-and-forward, compression), so only
@@ -617,30 +611,9 @@ class AspenClient:
                 # them after a clock change. IP.21 takes an end that occurs twice as the first
                 end_dt = end_dt.tz_localize(self.server_timezone, ambiguous=True)
             return end_dt < current_time(self.server_timezone) - pd.Timedelta(seconds=margin)
-        except (ValueError, TypeError):
-            # If we can't parse, assume not historical to be safe
+        except ValueError:
+            # A margin of centuries goes back further than pandas can tell: nothing is final
             return False
-
-    def _determine_cache_operation(
-        self, read_type: ReaderType, start: str | None, end: str | None
-    ) -> str:
-        """Determine cache operation type based on read parameters.
-
-        Args:
-            read_type: Type of read operation
-            start: Start timestamp
-            end: End timestamp
-
-        Returns:
-            Cache operation string for TTL lookup
-        """
-        if start is None and end is None:
-            return "read_snapshot"
-
-        if read_type in (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG):
-            return "read_aggregates"
-
-        return "read_historical"
 
     def _client_cache_identity(
         self, call_auth: tuple[Auth, str | None] | None = None, *, with_cookies: bool = True
@@ -1164,7 +1137,6 @@ class AspenClient:
         # Convert output enum to boolean for internal use
         as_df = output == OutputFormat.DATAFRAME
 
-        end_given = end is not None
         effective_read_type, range_start, range_end, interval, limit, second_pass = (
             self._resolve_read_args(
                 start=start, end=end, interval=interval, limit=limit, read_type=read_type
@@ -1216,10 +1188,8 @@ class AspenClient:
         generation = self._cache._generation if self._cache else None
         notes: list[str] = []  # warnings about the result, repeated when it is a cache hit
         # Without an end, the read ends now: the next one has another range and never hits
-        if self._cache and end_given and self._is_historical_data(range_end):
-            cache_operation = self._determine_cache_operation(
-                effective_read_type, range_start, range_end
-            )
+        if self._cache and end is not None and range_end and self._is_historical_data(range_end):
+            cache_operation = "read_aggregates" if is_aggregate else "read_historical"
             cache_key_params = build_cache_key_params()
             cached_result, cached_notes = lookup(self._cache, cache_operation, cache_key_params)
             if cached_result is not None:
@@ -1260,23 +1230,19 @@ class AspenClient:
         base_url, datasource = self.base_url, self.datasource
 
         # Select appropriate reader strategy
-        for reader in self._readers:
-            if reader.can_handle(effective_read_type, range_start, range_end):
-                frames, tag_descriptions = reader.read(
-                    tags=tags,
-                    start=range_start,
-                    end=range_end,
-                    interval=interval,
-                    read_type=effective_read_type,
-                    include_status=include_status,
-                    max_rows=limit,
-                    with_description=with_description,
-                    auth=call_auth[0],
-                    notes=notes,
-                )
-                break
-        else:
-            raise ValueError(f"No reader available for read_type={effective_read_type}")
+        reader = next(r for r in self._readers if effective_read_type in r.read_types)
+        frames, tag_descriptions = reader.read(
+            tags=tags,
+            start=range_start,
+            end=range_end,
+            interval=interval,
+            read_type=effective_read_type,
+            include_status=include_status,
+            max_rows=limit,
+            with_description=with_description,
+            auth=call_auth[0],
+            notes=notes,
+        )
 
         guessed: list[str] = []
         if range_start is not None:  # a snapshot has its time zone already

@@ -475,7 +475,8 @@ class Runner:
         response = None
         result.started = time.perf_counter()
         try:
-            response = retry.send(self.http, method, url, retries=0, **kwargs)
+            auth = self.http.auth or httpx.Auth()  # Auth() sends no login
+            response = retry.send(self.http, method, url, retries=0, auth=auth, **kwargs)
         except httpx.HTTPStatusError as e:
             result.status = e.response.status_code
             result.failure, result.error = "http", f"HTTP {result.status}"

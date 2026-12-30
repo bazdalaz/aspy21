@@ -9,16 +9,13 @@ import pandas as pd
 
 from ..errors import is_no_data_result, sql_response_json
 from ..log_text import get_logger
-from ..query_builder import SqlAggregatesQueryBuilder
+from ..models import ReaderType
+from ..query_builder import AGGREGATE_COLUMNS, SqlAggregatesQueryBuilder
 from .base_reader import BaseReader, ParsedRead
-from .response_parser import SqlAggregatesResponseParser
+from .response_parser import SqlAggregatesResponseParser, record_list
 
 if TYPE_CHECKING:
-    from datetime import tzinfo
-
     import httpx
-
-    from ..models import ReaderType
 
 logger = get_logger(__name__)
 
@@ -26,52 +23,8 @@ logger = get_logger(__name__)
 class AggregatesReader(BaseReader):
     """Reader for aggregate statistics using SQL aggregates table."""
 
-    def __init__(
-        self,
-        base_url: str,
-        datasource: str,
-        http_client: httpx.Client,
-        server_timezone: str | tzinfo | None = None,
-        *,
-        retries: int = 0,
-        fallback_auth: httpx.Auth | None = None,
-    ):
-        """Initialize aggregates reader with response parser.
-
-        Args:
-            base_url: Base URL for the API
-            datasource: Datasource name
-            http_client: HTTP client for making requests
-            server_timezone: Time zone of the IP.21 server, or None for this machine's zone
-            retries: How many times to repeat a request that failed transiently
-            fallback_auth: Auth sent when http_client has no auth of its own
-        """
-        super().__init__(
-            base_url,
-            datasource,
-            http_client,
-            server_timezone,
-            retries=retries,
-            fallback_auth=fallback_auth,
-        )
-        self.parser = SqlAggregatesResponseParser()
-
-    def can_handle(
-        self,
-        read_type: ReaderType,
-        start: str | None,
-        end: str | None,
-    ) -> bool:
-        """Check if this reader handles aggregates reads."""
-        from ..models import ReaderType as RT
-
-        # Handle aggregate reads (MIN, MAX, AVG, RNG) with datasource configured
-        return (
-            read_type in (RT.MIN, RT.MAX, RT.AVG, RT.RNG)
-            and bool(self.datasource)
-            and start is not None
-            and end is not None
-        )
+    read_types = frozenset({ReaderType.MIN, ReaderType.MAX, ReaderType.AVG, ReaderType.RNG})
+    parser = SqlAggregatesResponseParser()
 
     def read(
         self,
@@ -83,7 +36,7 @@ class AggregatesReader(BaseReader):
         include_status: bool,
         max_rows: int,
         with_description: bool,
-        auth: httpx.Auth | None = None,
+        auth: httpx.Auth,
         notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read aggregate data for all tags using SQL aggregates table.
@@ -98,7 +51,7 @@ class AggregatesReader(BaseReader):
             interval: Aggregation period in seconds; if None, one value for the whole range
             read_type: Type of aggregation (MIN, MAX, AVG, RNG)
             include_status: Not supported for aggregates (ignored)
-            max_rows: Maximum rows per tag (0 = no limit); a warning names the tags that
+            max_rows: Maximum rows per tag; a warning names the tags that
                 reach it
             with_description: Include tag descriptions
             auth: Auth to send in place of the client's (see BaseReader.read())
@@ -118,24 +71,16 @@ class AggregatesReader(BaseReader):
         assert start is not None
         assert end is not None
 
-        from ..models import ReaderType as RT
+        value_column = AGGREGATE_COLUMNS[read_type]
 
-        value_column_map = {
-            RT.MIN: "min",
-            RT.MAX: "max",
-            RT.AVG: "avg",
-            RT.RNG: "rng",
-        }
-        value_column = value_column_map[read_type]
-
-        def query(query_tags: list[str], row_limit: int) -> object:
+        def query(query_tags: list[str], row_limit: int) -> list:
             # Every query of this read, re-reads included, uses the same auth
             return self._query(
                 query_tags, start, end, interval, read_type, row_limit, with_description, auth
             )
 
-        def parse(response: object, parse_tags: list[str]) -> ParsedRead:
-            return self.parser.parse_counted(
+        def parse(response: list, parse_tags: list[str]) -> ParsedRead:
+            return self.parser.parse(
                 response=response,
                 tag_names=parse_tags,
                 value_column=value_column,
@@ -153,9 +98,9 @@ class AggregatesReader(BaseReader):
         read_type: ReaderType,
         row_limit: int,
         with_description: bool,
-        auth: httpx.Auth | None = None,
-    ) -> object:
-        """Send one aggregates query and return its response ([] for an empty body)."""
+        auth: httpx.Auth,
+    ) -> list:
+        """Send one aggregates query and return its records ([] for an empty response)."""
         xml_query = SqlAggregatesQueryBuilder().build(
             tags=tags,
             start=start,
@@ -164,9 +109,7 @@ class AggregatesReader(BaseReader):
             read_type=read_type,
             interval=interval,
             with_description=with_description,
-            include_status=False,  # Not supported for aggregates
             max_rows=row_limit,
-            server_timezone=self.server_timezone,
         )
 
         logger.debug(f"POST {self.base_url}/SQL")
@@ -188,4 +131,4 @@ class AggregatesReader(BaseReader):
         if is_no_data_result(response_data):
             logger.debug("No data in SQL aggregates response (result reported no rows)")
             return []
-        return response_data
+        return record_list(response_data, "aggregates")
