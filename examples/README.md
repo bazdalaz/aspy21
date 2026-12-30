@@ -190,7 +190,7 @@ configure_logging("INFO")
 with AspenClient(
     base_url="https://your-server/ProcessData/AtProcessDataREST.dll",
     auth=("your-username", "your-password"),
-    datasource="IP21",  # Required for historical reads
+    datasource="IP21",  # Required for reads and searches
 ) as client:
     # Read data (JSON: a list of records; use output=OutputFormat.DATAFRAME for a DataFrame)
     data = client.read(

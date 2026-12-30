@@ -69,9 +69,9 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Cache operations used for read() results (see _determine_cache_operation)
 DEFAULT_TIMEOUT = 30.0  # seconds
 
+# Cache operations of read() results
 _READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates")
 
 # Longest time, in seconds, to cache a read without a value for one of its tags: the values
@@ -506,7 +506,7 @@ class AspenClient:
 
     @datasource.setter
     def datasource(self, value: str | None) -> None:
-        self._datasource = value or ""  # Empty string = use server default
+        self._datasource = value or ""  # read() and search() raise ValueError without one
         self._update_readers(datasource=self._datasource)
 
     @property
@@ -1202,7 +1202,7 @@ class AspenClient:
                     logger.warning(note)
                 return cached_result
 
-        # Require datasource for historical reads (RAW, INT, MIN, MAX, AVG, RNG)
+        # A snapshot without one is refused by its reader
         if range_start is not None and range_end is not None and not self.datasource:
             message = "Datasource is required for historical reads. "
             message += "Please set datasource when creating AspenClient: "

@@ -107,7 +107,7 @@ class BaseReader(ABC):
     """Abstract base class for Aspen data readers.
 
     Each reader implements a specific strategy for reading data from
-    the Aspen InfoPlus.21 REST API (e.g., snapshot, SQL history, XML history).
+    the Aspen InfoPlus.21 REST API: snapshot, history or aggregates.
     """
 
     # The read types that this reader is for; each type has one reader
@@ -316,8 +316,8 @@ class BaseReader(ABC):
             tags: List of tag names to retrieve
             start: Start timestamp
             end: End timestamp
-            interval: Interval in seconds for aggregated data
-            read_type: Type of data retrieval (RAW, INT, SNAPSHOT, AVG)
+            interval: Seconds between interpolated values, or length of an aggregate period
+            read_type: Type of data retrieval, one of read_types
             include_status: Include status column in output
             max_rows: Maximum number of rows to return per tag
             with_description: Include tag descriptions in response

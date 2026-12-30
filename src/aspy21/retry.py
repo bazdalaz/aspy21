@@ -137,10 +137,10 @@ def send(
         **kwargs: Passed to httpx.Client.request()
 
     Returns:
-        A successful (2xx/3xx) response
+        A successful (2xx) response, its body read
 
     Raises:
-        httpx.HTTPStatusError: For an error response, after any retries. Its text holds the URL
+        httpx.HTTPStatusError: For any other response, after any retries. Its text holds the URL
             without the query
         httpx.RequestError: For a failed request, after any retries
     """

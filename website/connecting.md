@@ -11,7 +11,7 @@ in the [API reference](api.md#aspy21.AspenClient).
 with AspenClient(
     base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
-    datasource="IP21"  # Required for historical reads
+    datasource="IP21"  # Required for reads and searches
 ) as client:
     # Your code here
     pass
@@ -32,7 +32,7 @@ For public or internal endpoints:
 ```python
 with AspenClient(
     base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
-    datasource="IP21"  # Required for historical reads
+    datasource="IP21"  # Required for reads and searches
 ) as client:
     # Your code here
     pass

@@ -30,7 +30,8 @@ from .utils import chunked, tag_key
 # These requests are part of search(): their messages carry the name of the client
 logger = get_logger("aspy21.client")
 
-# Most tags one search asks the server for: Browse's default maximum
+# Tags to ask for where a small limit could cut off the wanted ones, and the most that a search
+# with start reads: Browse's default maximum
 SEARCH_TAG_CAP = 10_000
 # Tags asked for beyond max_tags: some of those found can have a name that cannot be read
 SPARE_TAGS = 100
