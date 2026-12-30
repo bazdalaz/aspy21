@@ -33,4 +33,5 @@ example with `asyncio.gather`); do not change `base_url`, `datasource` or
 `server_timezone` while they do. Equal calls that run at the same time are each sent to the
 server, also with a cache. Cancelling the await, for example by a timeout, does not
 stop the call: it runs on in its thread, and leaving the `with` block closes the client
-under it. To limit how long a request may take, set the client's `timeout` instead.
+under it. The client's [`timeout`](connecting.md#connection-settings) ends a call to a server that
+stops answering, but it does not limit the time of the whole call.

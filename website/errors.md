@@ -71,7 +71,8 @@ for tag, error in failed.items():
     print(f"{tag}: {error}")
 ```
 
-This sends at least one request per tag, so use it to find the tags that fail, then read the
+This sends at least one request per tag, and one more for the
+[definition](reading.md#value-types) of a tag that is not known yet, so use it to find the tags that fail, then read the
 others together.
 
 ## Retries
@@ -92,7 +93,8 @@ A server that does not answer at all is reported after about 32 seconds with the
 settings: three attempts to connect of at most 10 seconds each, and the waits between them.
 
 ```python
-# More attempts for an unreliable network
+# More attempts for an unreliable network. A server that does not answer at all is then
+# reported after about 75 seconds
 client = AspenClient(base_url=..., datasource="IP21", retries=5)
 
 # Fail fast, no retries
@@ -117,18 +119,34 @@ The level can also be a number such as `logging.INFO`. An unknown level raises `
 `ASPEN_LOG_LEVEL`, it is replaced by `WARNING` and a warning is logged. An empty variable counts
 as not set.
 
-At `DEBUG`, every request is logged with its full SQL query, the tag names and the start
-of each response, including returned values. Don't leave `DEBUG` on where logs are shared
-or kept for long.
+What the messages hold:
 
-`INFO` logs search patterns and the server's URL. Warnings name tags, but hold no values, no text of
+| Level | Content |
+|-------|---------|
+| `DEBUG` | Every request with its full SQL query, the tag names and the start of each response, including returned values |
+| `INFO` | The server's URL, search patterns and numbers of results |
+| `WARNING` | Names of tags |
+
+Don't leave `DEBUG` on where logs are shared or kept for long. Warnings name tags, but hold no values, no text of
 the server and no URL: a warning about a failed request gives the HTTP status or the type of the
 error, and its text is logged at `DEBUG`. Each message is one line: line breaks and other control
 characters in a tag name or pattern are escaped, and long ones are cut, except at `DEBUG`.
 
-The text of an `httpx.HTTPStatusError` that aspy21 raises holds the URL without its query, so
-default parameters of an `http_client`, such as an API key, are not in it. They are in
-`e.request.url`, and httpx logs the full URL of every request at `INFO` under its own `httpx` logger.
+httpx logs the full URL of every request at `INFO` under its own `httpx` logger, with the search
+pattern and the default parameters of an `http_client`, such as an API key. This happens when the
+application sets the root logger to `INFO`, for example with `logging.basicConfig()`. To turn it off:
+
+```python
+import logging
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+```
+
+The texts of errors can hold more than the warnings, so look at them before you share them:
+
+- `AspenError`: text of the server, such as its error message or the start of its reply
+- `httpx.HTTPStatusError`: the URL without its query. The full URL is in `e.request.url`
+- `ValueError` for an argument: the value that was given
 
 `configure_logging()` adds a handler for the `aspy21` logger, unless that logger already
 has one or the root logger has one (the application has configured logging, for example

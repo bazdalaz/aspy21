@@ -291,6 +291,17 @@ df = client.read(
 - JSON values are plain Python `int`, `float` or `str`. In a DataFrame, a tag column with
   gaps holds floats, since pandas needs a float column to hold `NaN`
 
+### Memory for many tags
+
+A DataFrame has a row for each time at which any of the tags has a value. INT and aggregate reads
+return the same times for all tags. RAW history of many tags mostly has a different time for each
+value, so the DataFrame is mostly `NaN` and grows with the number of tags times the number of
+values. In a test, 1,000 values for each of 200 tags took 320 MB when all times were different, and
+2 MB when the tags had the same times.
+
+For RAW history of many tags, use JSON output, read fewer tags in one call, or read `INT` with an
+`interval`.
+
 ## Status and descriptions
 
 `include` adds optional fields to the values:
@@ -349,6 +360,19 @@ A tag without a description has `""` in JSON and `NA` in the description column 
 value without a status has no `status` key in JSON and `NaN` in the status column.
 `df.attrs["tag_descriptions"]` maps the name of each tag that has a column to its description, `""`
 if it has none, for every read type. It is empty when no tag returned data.
+
+pandas copies `df.attrs` to every part of the DataFrame, with the names and descriptions of all tags:
+
+- `df[["TEMP_201"]]` still has the descriptions of the other tags, and pickle, Parquet and Feather
+  files store them. Call `df.attrs.clear()` before you save or share a part
+- Taking the columns one by one is slow with thousands of tags. For a single row, such as current
+  values, take the row first:
+
+```python
+row = df.iloc[0]
+for tag in tags:
+    print(tag, row[tag])
+```
 
 ## Output formats
 

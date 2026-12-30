@@ -95,7 +95,8 @@ More in [Searching for tags](https://bazdalaz.github.io/aspy21/searching/).
 
 ## Cache
 
-With `cache=True`, a repeated read of past data is answered from memory, without a request:
+With `cache=True`, a repeated read of past data is answered from memory, without a request. Each
+client has a cache of its own:
 
 ```python
 with AspenClient(

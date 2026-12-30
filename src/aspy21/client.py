@@ -269,9 +269,10 @@ class AspenClient:
                   never appear in log messages or cache keys, and used as the tuple
                   when auth is not given (auth takes precedence, as in httpx). With a
                   provided http_client they are sent when it has no auth of its own.
-            timeout: Request timeout in seconds (default: 30.0). Each attempt to connect
-                takes at most 10 of them, so a server that cannot be reached is noticed
-                early. An httpx.Timeout or None (no limit) is used as given
+            timeout: Longest wait in seconds for each step of a request: connecting, sending,
+                and each part of the reply (default: 30.0). The whole request can take longer.
+                Each attempt to connect takes at most 10 of them, so a server that cannot be
+                reached is noticed early. An httpx.Timeout or None (no limit) is used as given
             verify_ssl: Whether to verify SSL certificates (default: True). Only True or
                 False: for a server with a company certificate see the last example
             datasource: IP.21 datasource name, e.g. "IP21". Required: read() and
