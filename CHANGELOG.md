@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends no request. A new tag can take an hour (`ttl_search`) to appear in it
 - One warning for all tags of a read that reach the row limit instead of one for each. It names up
   to three of them and says how many there are
+- One warning for all tags of a read that returned no data, such as `No data for A, B, C and 12 more`,
+  also for current values, where a missing tag was not reported, and when the result comes from the
+  cache. Before, a read without any data logged three warnings that named no tag. In JSON output this
+  includes tags with only missing values. A search that finds nothing logs no warning
 - `AspenCache` used directly: lists in a different order are different parameters, and a DataFrame,
   Series, Index or array as a parameter raises `TypeError`
 - Storing many new tag definitions is faster when the process already remembers 100,000 tags
@@ -123,6 +127,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The status of a tag in RAW and INT reads no longer changes from `8` to `8.0` because of a null status
   after the row limit
 - A search pattern with thousands of `*` in a row is as fast as one with a single `*`
+- A reply that is not what IP.21 sends raises `AspenSqlError`, or `AspenBrowseError` for a search by
+  tag name: deeply nested JSON, rows that are not records or have no tag name or time, a table of
+  aggregates without the value column, lists and objects in place of a value, and times that are
+  none. A record of an aggregate or a current value that only lacks the value is still a missing
+  value, and the other tags are returned. Some of these replies raised
+  `RecursionError` or `TypeError`, others were skipped with a warning or read as "no data", and a
+  number as time gave a date in 1970
+- An error record between the rows of a reply raises `AspenSqlError`. Before, only the first and the
+  last record were checked, and the other rows were returned and cached
+- `search()` with `start`: a tag found whose name holds `]]>` is left out with one warning that names
+  it, and the other tags are read. The whole call raised `ValueError`. Such a name does not count as
+  one of `max_tags`: with a `max_tags` below 10,000 the server is asked for up to 100 names more
+- `search()` by description: a row with a tag name and nothing else is a tag without a description.
+  It was skipped
+- Log messages are always one line: line breaks and control characters in tag names, patterns and
+  text of the server are escaped. Names and patterns are cut to 256 characters, except at `DEBUG`
+- A warning about tag descriptions or definitions that could not be read gives the HTTP status or the
+  type of the error, no URL and no part of the reply; the text is logged at `DEBUG`. The text of an
+  `httpx.HTTPStatusError` has the URL without its query, which can hold an API key from the default
+  parameters of an `http_client`
+- The status of a tag in RAW and INT reads keeps its type next to a missing one: `8` no longer becomes
+  `8.0`. In a DataFrame such a status column has the dtype `object`
+- `search()`: blanks at the start of a description do not matter for a match, so `"pump*"` finds
+  `" Pump 1"`. A description pattern that does not start with `*` asks the server for up to 10,000
+  tags, also with a smaller `limit`
+- `df.attrs["tag_descriptions"]` has an entry for each tag with a column, `""` without a description,
+  for every read type, and is there for an empty DataFrame as well
+- Warnings hold no process values: the one about an analog tag that is returned as text no longer
+  quotes a value, and those about unexpected rows no longer quote a row
 
 ## [0.6.0] - 2026-12-26
 

@@ -37,10 +37,11 @@ from .auth import (
 )
 from .cache import AspenCache, CacheConfig, lookup, store
 from .errors import AspenSqlError, is_no_data_result, sql_response_json
+from .log_text import get_logger, name_some, shorten
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
-from .retry import RETRY_STATUS_CODES, send
-from .search import SEARCH_TAG_CAP, SearchServer, add_descriptions, find_tags
+from .retry import RETRY_STATUS_CODES, failure_reason, send
+from .search import SEARCH_TAG_CAP, SPARE_TAGS, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
     check_bound,
@@ -63,7 +64,7 @@ if TYPE_CHECKING:
 
     from .readers.base_reader import BaseReader
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Cache operations used for read() results (see _determine_cache_operation)
 DEFAULT_TIMEOUT = 30.0  # seconds
@@ -83,9 +84,8 @@ _CONNECT_TIMEOUT = 10.0
 
 def _guessed_offset_warning(tags: list[str]) -> str:
     """Return one warning for all tags with a time whose offset is a guess."""
-    more = f" and {len(tags) - 3} more" if len(tags) > 3 else ""
     return (
-        f"{', '.join(tags[:3])}{more}: times in the hour that is repeated when clocks go back "
+        f"{name_some(tags)}: times in the hour that is repeated when clocks go back "
         "may be one hour off, as the server does not say which of the two they are in"
     )
 
@@ -1048,7 +1048,7 @@ class AspenClient:
             20-digit batch ID. Values the server sends as JSON numbers keep their type.
 
             If at least 90% of the values of an analog or unknown tag were numbers but it is
-            returned as text, a warning names the tag and a value that was not. Status and
+            returned as text, a warning names the tag, but no value. Status and
             description values are returned unchanged.
 
             If output=DATAFRAME: pandas DataFrame indexed by time ("time"), sorted, with one
@@ -1057,7 +1057,8 @@ class AspenClient:
                 tag; with DESCRIPTION or ALL, a ``<tag>_description`` column. When a tag has
                 several values at one timestamp (RAW reads), each gets its own row, so the
                 index can repeat. With DESCRIPTION or ALL, df.attrs["tag_descriptions"]
-                maps tag names to descriptions; it is a subclass of dict, so pass
+                maps the name of each tag that has a column to its description, "" without one
+                (the description column holds NA then); it is a subclass of dict, so pass
                 dict(...) of it to code that accepts only the exact type, such as
                 yaml.safe_dump. If one of these added columns would have
                 the name of another requested tag (tags "PUMP" and "PUMP_status" with
@@ -1070,11 +1071,14 @@ class AspenClient:
             - value: Tag value: float for analog tags (int when the server sends
               an integer), stripped str for text and discrete tags, None for a missing value
               kept for its status (include=STATUS or ALL)
-            - description: Tag description (when include=DESCRIPTION or ALL)
-            - status: Status code (when include=STATUS or ALL)
+            - description: Tag description, "" if it has none (when include=DESCRIPTION or ALL)
+            - status: Status code (when include=STATUS or ALL). A value without a status has
+              no such key
 
-            An empty DataFrame or list when no tag returned data. The DataFrame has no
-            columns and an empty time index, with the zone of server_timezone if it is set.
+            One warning names tags that are not in the result, as they returned no data: up to
+            three of them, and how many more there are. It is logged again when the result comes
+            from the cache. An empty DataFrame or list when no tag returned data. The DataFrame
+            has no columns and an empty time index, with the zone of server_timezone if it is set.
 
         Raises:
             ValueError: If tags is empty, a string or not iterable, or holds anything but
@@ -1243,7 +1247,7 @@ class AspenClient:
                 logger.warning(
                     f"No data: clocks skipped the time from start to end and went on at {begin}"
                 )
-                return empty_result(tz) if as_df else []
+                return empty_result(tz, with_description=with_description) if as_df else []
             if second_pass is not None and is_aggregate and interval is None:
                 logger.warning(
                     f"The values of the last hour are left out: clocks went back, and IP.21 takes "
@@ -1326,6 +1330,19 @@ class AspenClient:
             with_description=with_description,
             server_timezone=self.server_timezone,
         )
+
+        # One warning for all tags without data, whatever the reader. JSON has no record for a tag
+        # that has only missing values
+        returned = (
+            {record["tag"] for record in result}
+            if isinstance(result, list)
+            else set(result.columns)
+        )
+        without_data = [tag for tag in tags if tag not in returned]
+        if without_data:
+            note = f"No data for {name_some(without_data)}"
+            logger.warning(note)
+            notes.append(note)
 
         # Cache the result if enabled
         # Only cache historical data with long TTL to avoid caching current values.
@@ -1447,8 +1464,10 @@ class AspenClient:
             # After a change it is not known what was sent (see below): only warn
             if current_identity() != identity or TAG_TYPES.reject(identity, generation):
                 logger.warning(
-                    f"Tag definitions unavailable, types of tags are decided from their values: {e}"
+                    "Tag definitions unavailable, types of tags are decided from their values: "
+                    f"{failure_reason(e)}"
                 )
+                logger.debug(f"Definition request failed: {e}")
             return types, False
         asked = {tag_key(tag) for tag in unknown}
         found = {key: tag_type for key, tag_type in found.items() if key in asked}
@@ -1754,6 +1773,7 @@ class AspenClient:
         - A pattern without ``*`` or ``?`` matches as a substring ("FIC_101" finds
           "XFIC_101.PV"); a pattern with wildcards is used as written (``"pump*"``
           means starts with "pump", ``"*pump"`` ends with it)
+        - Blanks at the start of a description do not matter; the result has it as sent
 
         When description parameter is provided, uses the SQL endpoint, filtering
         both tag name and description server-side. Otherwise uses the Browse
@@ -1770,8 +1790,9 @@ class AspenClient:
         (or max_tags) before the exact match is moved first, so with more matches
         than that the exact tag can be missing. The same applies when the server
         matches more than the pattern: a tag-name search with ?, which is sent to
-        Browse as *, and case_sensitive=True with letters in the tag pattern, because
-        the server may ignore case. The client keeps the right names, but only among
+        Browse as *, a description pattern that does not start with *, and
+        case_sensitive=True with letters in the tag pattern, because the server may
+        ignore case. The client keeps the right names, but only among
         the first max(10000, limit) the server returned.
         This holds in hybrid mode too: `search("FIC101", start=...)` reads every
         tag containing FIC101. To read one known tag, use read(), or pass
@@ -1826,6 +1847,7 @@ class AspenClient:
             - If output=JSON: List of dictionaries with timestamp, tag, value, and optional fields
             - If output=DATAFRAME: pandas DataFrame with time index and tag columns
             - An empty list or DataFrame when no tags match
+            - A tag whose name holds ``]]>`` is left out with a warning: no query can carry it
 
         Raises:
             ValueError: If datasource is not configured; if tag or description is not a
@@ -1888,7 +1910,8 @@ class AspenClient:
         )
 
         logger.info(
-            f"Searching tags: pattern={tag}, description={description}, "
+            f"Searching tags: pattern={shorten(tag)}, "
+            f"description={None if description is None else shorten(description)}, "
             f"hybrid_mode={start is not None}"
         )
 
@@ -1908,19 +1931,34 @@ class AspenClient:
         # Hybrid mode: limit is rows per tag; max_tags caps the tags read. The names come from
         # the cache like those of a search without start. read() caches the data and gets the
         # descriptions
-        found = self._list_tags(
+        max_tags = max_tags or SEARCH_TAG_CAP
+        names = self._list_tags(
             tag,
             description,
             case_sensitive=case_sensitive,
-            limit=max_tags or SEARCH_TAG_CAP,
+            # A few more than needed, as names that cannot be read do not count
+            limit=max(max_tags, min(max_tags + SPARE_TAGS, SEARCH_TAG_CAP)),
             with_descriptions=False,
             call_auth=call_auth,
         )
+        found: list[str] = []
+        unreadable: list[str] = []
+        for name in names:
+            if len(found) == max_tags:
+                break
+            (unreadable if "]]>" in name else found).append(name)
+        if unreadable:
+            logger.warning(
+                f"Not read, as a query cannot hold ']]>' in a tag name: {name_some(unreadable)}"
+            )
         if not found:
             from .readers.formatter import empty_result
 
             logger.info("No tags found, returning empty result")
-            return empty_result(self.server_timezone) if output == OutputFormat.DATAFRAME else []
+            if output != OutputFormat.DATAFRAME:
+                return []
+            with_description = include in (IncludeFields.DESCRIPTION, IncludeFields.ALL)
+            return empty_result(self.server_timezone, with_description=with_description)
 
         logger.info(f"Reading data for {len(found)} tags")
 

@@ -58,7 +58,9 @@ def parse_definitions(response: object) -> dict[str, TagType]:
     types = {}
     for record in records:
         name, definition = record.get("name"), record.get("definition")
-        if not name or not isinstance(definition, str) or not definition.strip():
+        if not name or not isinstance(name, str):
+            continue
+        if not isinstance(definition, str) or not definition.strip():
             continue
         types[tag_key(name)] = _DEFINITIONS.get(definition.strip().upper(), TagType.OTHER)
     return types

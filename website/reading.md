@@ -285,8 +285,8 @@ df = client.read(
   Use JSON output, or read the two tags in separate calls
 - Raw history can hold several values of one tag at the same timestamp. Each is kept on
   its own row, so the index of a RAW read can contain a timestamp more than once
-- Tags that returned no data have no column (DataFrame) or no records (JSON). Without data for any
-  tag, the DataFrame is empty but has a time index like any other, so `df.resample("1h")` works
+- Tags that returned no data have no column (DataFrame) or no records (JSON). One warning names them:
+  up to three, and how many more there are. Without data for any tag, the DataFrame is empty but has a time index like any other, so `df.resample("1h")` works
 - The type of the values depends on the definition of the tag, see [Value types](#value-types)
 - JSON values are plain Python `int`, `float` or `str`. In a DataFrame, a tag column with
   gaps holds floats, since pandas needs a float column to hold `NaN`
@@ -344,6 +344,11 @@ with AspenClient(
 
 Aggregate reads (AVG, MIN, MAX, RNG) have no status: with `include=IncludeFields.STATUS` or
 `ALL` they log a warning and add no status column or field.
+
+A tag without a description has `""` in JSON and `NA` in the description column of a DataFrame. A
+value without a status has no `status` key in JSON and `NaN` in the status column.
+`df.attrs["tag_descriptions"]` maps the name of each tag that has a column to its description, `""`
+if it has none, for every read type. It is empty when no tag returned data.
 
 ## Output formats
 
@@ -408,7 +413,8 @@ when at least 90% of the values are numbers.
   A connection failure, a timeout, or HTTP 429, 502, 503 or 504 after the retries raises an
   exception, as for the data
 - AVG, MIN, MAX and RNG values are numbers for every tag; no definitions are read
-- Status and description values are never converted
+- Status and description values are never converted. A whole-number status stays one next to a
+  missing status of the same tag, in a DataFrame as well
 
 **Any other definition.** Blank text, `"nan"` (any case), nulls and a run of `?` are missing. A tag
 whose other values are all plain decimals gets `float` values. Any other tag gets its values as
@@ -417,4 +423,4 @@ decimal is an optional sign and digits with an optional fraction (`52.8`, `-3`, 
 most 15 significant digits, which a float holds exactly. An exponent (`1E5`), `inf`, a thousands
 separator, a leading zero before another digit (`007`) or more significant digits (a 20-digit
 batch ID) keeps the tag as text. When at least 90% of a text tag's values were plain decimals, a
-warning names the tag and a value that was not.
+warning names the tag.

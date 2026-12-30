@@ -1308,7 +1308,7 @@ def test_aggregates_period_calculation(mock_api):
         return_value=httpx.Response(
             200,
             json=[
-                {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "min": 10.5},
+                {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "avg": 10.5},
             ],
         )
     )
@@ -1532,7 +1532,7 @@ def test_search_browse_handles_non_string_entries(mock_api, caplog):
 
 
 def test_search_sql_handles_non_string_rows(mock_api, caplog):
-    """Malformed rows and non-text names are skipped; non-text descriptions read as empty."""
+    """Rows without a text name are skipped; non-text descriptions read as empty."""
     mock_api.post(f"{BASE_URL}/SQL").mock(
         return_value=httpx.Response(
             200,
@@ -1543,8 +1543,6 @@ def test_search_sql_handles_non_string_rows(mock_api, caplog):
                             {"fld": [{"i": 0, "v": "FIC101"}, {"i": 1, "v": 42}]},
                             {"fld": [{"i": 0, "v": 7}, {"i": 1, "v": "Flow"}]},
                             {"fld": [{"i": 0, "v": None}, {"i": 1, "v": "Flow"}]},
-                            {"fld": ["x", "y"]},
-                            {"fld": [{"i": 0, "v": "FIC102"}]},
                             {"fld": [{"i": 0, "v": "FIC103"}, {"i": 1, "v": None}]},
                             {"fld": [{"i": 0, "v": "FIC104"}, {"i": 1, "v": "Flow"}]},
                         ]
@@ -1557,7 +1555,7 @@ def test_search_sql_handles_non_string_rows(mock_api, caplog):
     with _search_client() as c:
         assert c.search(description="*") == ["FIC101", "FIC103", "FIC104"]
     assert (
-        "Unexpected search rows: skipped 4 without a text name, "
+        "Unexpected search rows: skipped 2 without a text name, "
         "read 1 non-text description(s) as empty"
     ) in caplog.text
 
@@ -1617,7 +1615,7 @@ def test_search_hybrid_max_tags_caps_tags_read(mock_api):
     with _search_client() as c:
         c.search("FIC*", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=2)
 
-    assert "max=2&" in str(browse.calls.last.request.url)
+    assert "max=102&" in str(browse.calls.last.request.url)
     body = " ".join(call.request.content.decode() for call in sql.calls)
     assert "FIC101" in body and "FIC102" in body and "FIC103" not in body
 
@@ -1671,7 +1669,7 @@ def test_search_max_tags_accepts_whole_number_float(mock_api):
     with _search_client() as c:
         c.search("FIC*", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=2.0)
 
-    assert "max=2&" in str(browse.calls.last.request.url)
+    assert "max=102&" in str(browse.calls.last.request.url)
     body = " ".join(call.request.content.decode() for call in sql.calls)
     assert "FIC102" in body and "FIC103" not in body
 

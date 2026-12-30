@@ -25,8 +25,8 @@ END = "2025-01-01 02:00:00"
 PASSWORD = "s3cr3t-P4ss"
 
 SQL_ROWS = [
-    {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "value": 10.5, "quality": 0},
-    {"ts": "2025-01-01T01:00:00Z", "name": "TAG1", "value": 11.5, "quality": 0},
+    {"ts": "2025-01-01T00:00:00Z", "name": "TAG1", "value": 10.5, "avg": 10.5},
+    {"ts": "2025-01-01T01:00:00Z", "name": "TAG1", "value": 11.5, "avg": 11.5},
 ]
 BROWSE_RESPONSE = {"data": {"tags": [{"t": "TEMP_101", "n": "Temperature 101"}]}}
 SQL_SEARCH_RESPONSE = {

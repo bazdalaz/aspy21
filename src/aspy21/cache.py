@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import math
 import random
 import sys
@@ -21,7 +20,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger(__name__)
+from .log_text import get_logger
+
+logger = get_logger(__name__)
 
 
 # Exact types whose values cannot change, so copies may share them

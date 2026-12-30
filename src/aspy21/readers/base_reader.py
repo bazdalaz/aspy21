@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from ..errors import AspenSqlError
+from ..log_text import name_some, shorten
 from ..retry import send
 from ..utils import tag_key
 
@@ -19,9 +20,6 @@ if TYPE_CHECKING:
     import httpx
 
     from ..models import ReaderType
-
-# How many tags the row limit warning names
-_NAMED_TAGS = 3
 
 # What a reader's parse step returns: frames, tag descriptions, and the number of records
 # the server returned per requested tag (before rows without a value are skipped)
@@ -44,11 +42,13 @@ def _row_count(response: object) -> int:
 def _record_names(response: object) -> list[object]:
     """Return the tag name of each record of a "Record" or "Original" format response."""
     if isinstance(response, list):
-        return [record.get("name") if isinstance(record, dict) else None for record in response]
+        return [record.get("name") for record in response]
     if isinstance(response, dict):
         data = response.get("data")
         if isinstance(data, list) and data and isinstance(data[0], dict):
-            cols = data[0].get("cols") or []
+            cols, rows = data[0].get("cols"), data[0].get("rows")
+            if not isinstance(cols, list) or not isinstance(rows, list):
+                return []
             index = next(
                 (
                     col.get("i")
@@ -58,7 +58,7 @@ def _record_names(response: object) -> list[object]:
                 None,
             )
             names: list[object] = []
-            for row in data[0].get("rows") or []:
+            for row in rows:
                 fields = row.get("fld") if isinstance(row, dict) else None
                 name = None
                 for field in fields if isinstance(fields, list) else []:
@@ -107,11 +107,9 @@ def _row_limit_warning(cut: list[str], max_rows: int, by_tag: dict[str, pd.DataF
         return f" after {last_time[0]}"
 
     if len(cut) == 1:
-        found, values = f"{cut[0]}: returned", f"values{after(cut[0])}"
+        found, values = f"{shorten(cut[0])}: returned", f"values{after(cut[0])}"
     else:
-        named = ", ".join(f"{tag}{after(tag)}" for tag in cut[:_NAMED_TAGS])
-        more = f" and {len(cut) - _NAMED_TAGS} more" if len(cut) > _NAMED_TAGS else ""
-        found, values = f"{len(cut)} tags returned", f"values of {named}{more}"
+        found, values = f"{len(cut)} tags returned", f"values of {name_some(cut, after)}"
     return (
         f"{found} {max_rows} rows, the row limit; {values} may be missing "
         "(raise limit to read them)"
@@ -210,7 +208,7 @@ class BaseReader(ABC):
         tags: list[str],
         max_rows: int,
         query: Callable[[list[str], int], object],
-        parse: Callable[[object, list[str], bool], ParsedRead],
+        parse: Callable[[object, list[str]], ParsedRead],
         notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read all tags in one query, re-reading the tags a shared row limit cut short.
@@ -239,7 +237,7 @@ class BaseReader(ABC):
             tags: Tag names
             max_rows: Maximum rows per tag (0 = no limit)
             query: Sends one query for (tags, row_limit) and returns its records
-            parse: Parses (records, tags, warn_missing) into (frames, descriptions,
+            parse: Parses (records, tags) into (frames, descriptions,
                 records per tag)
             notes: Gets that warning as well (see read())
 
@@ -265,8 +263,8 @@ class BaseReader(ABC):
                     raise
                 raise AspenSqlError(f"{e} - {_unreadable_history_hint(asked, tags)}") from e
 
-        def take(records: object, round_tags: list[str], warn_missing: bool) -> None:
-            frames, descriptions, round_counts = parse(records, round_tags, warn_missing)
+        def take(records: object, round_tags: list[str]) -> None:
+            frames, descriptions, round_counts = parse(records, round_tags)
             for tag in round_tags:
                 by_tag.pop(tag, None)
             for frame in frames:
@@ -288,10 +286,7 @@ class BaseReader(ABC):
             names = _record_names(records)
             returned = max(_row_count(records), len(names))
             if len(remaining) == 1 or max_rows == 0 or returned < row_limit:
-                take(records, remaining, True)
-                if not returned and len(remaining) < len(tags):
-                    for tag in remaining:  # an empty result is reported without the names
-                        logger.warning(f"No data in SQL response for tag {tag}")
+                take(records, remaining)
                 remaining = []
                 continue
 
@@ -301,13 +296,13 @@ class BaseReader(ABC):
                     f"Re-read: query returned its row limit ({row_limit}) but not grouped "
                     "by tag in query order; reading the tags short of the limit one per query"
                 )
-                take(records, remaining, False)
+                take(records, remaining)
                 for tag in [tag for tag in remaining if counts[tag] < max_rows]:
-                    take(ask([tag], max_rows), [tag], True)
+                    take(ask([tag], max_rows), [tag])
                 remaining = []
                 continue
 
-            take(records, remaining, False)
+            take(records, remaining)
             # Tags before the last one in the result are complete, with their full record
             # counts; the last one's count was cut by m
             last = order[-1]
@@ -329,7 +324,7 @@ class BaseReader(ABC):
                     f"Re-read: {len(single)} tag(s) one per query ({in_vain} rows returned in vain)"
                 )
                 for tag in single:
-                    take(ask([tag], max_rows), [tag], True)
+                    take(ask([tag], max_rows), [tag])
                 # If they were short, the dense tags may be over
                 short = all(counts[tag] < max_rows for tag in single)
                 expected = 2 * sum(counts[tag] for tag in single) if short else 0

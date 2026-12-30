@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from abc import ABC, abstractmethod
 from datetime import tzinfo
@@ -12,12 +11,13 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from ..log_text import get_logger, shorten
 from ..tag_descriptions import TagDescriptions
 from ..tag_types import TagType
 from ..utils import localize_server_index
 from .response_parser import StatusKey, _time_index
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _merge_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
@@ -111,7 +111,6 @@ class _Parsed:
         column: pd.Series,
         present: int,
         parsed: int,
-        example: str | None,
         numbers: np.ndarray | None,
         stripped: np.ndarray | None,
         missing: np.ndarray | None = None,
@@ -119,7 +118,6 @@ class _Parsed:
         self.column = column
         self.present = present
         self.parsed = parsed
-        self.example = example  # a present value that is not a plain decimal
         self._numbers = numbers  # float64, NaN where not a plain decimal (all parsed only)
         self._stripped = stripped  # strings stripped, other values kept (some not parsed)
         self._missing = missing  # which values are missing also if the tag is text
@@ -177,7 +175,6 @@ def _parse_columns(
         candidates = text[present]
         marker = candidates.str.lower().eq("nan") | candidates.str.fullmatch(markers)
         present[present] = ~marker.fillna(False).to_numpy(dtype=bool)
-    bad = present.copy()
     present |= plain
     present_sum = np.concatenate([[0], np.cumsum(present)])
     plain_sum = np.concatenate([[0], np.cumsum(plain)])
@@ -205,16 +202,12 @@ def _parse_columns(
     for column, begin, end, (n_present, n_parsed) in zip(
         columns, bounds[:-1], bounds[1:], counts, strict=True
     ):
-        example = None
-        if n_parsed < n_present:
-            example = str(text.iloc[begin + int(np.argmax(bad[begin:end]))])
         complete = n_parsed == n_present
         results.append(
             _Parsed(
                 column,
                 n_present,
                 n_parsed,
-                example,
                 numbers[begin:end] if numbers is not None and complete else None,
                 stripped[begin:end] if stripped is not None and not complete else None,
                 ~present[begin:end] if analog and history else None,
@@ -314,8 +307,8 @@ def numeric_tag_values(
     separator, or leading zero before another digit such as "007"; at most 15 significant
     digits, which float64 holds exactly), the column becomes float64 with missing values
     NaN. Otherwise every string is stripped and the column
-    stays text; when at least 90% of the values parsed, a warning names the tag and a
-    value that did not. Columns that already have a numeric dtype (the server sent JSON
+    stays text; when at least 90% of the values parsed, a
+    warning names the tag. Columns that already have a numeric dtype (the server sent JSON
     numbers) are left as they are. Status columns (StatusKey) are never changed.
 
     Args:
@@ -396,15 +389,14 @@ def numeric_tag_values(
         present = already + sum(p.present for p in mine.values())
         good = already + sum(p.parsed for p in mine.values())
         if good / present >= _MOSTLY_NUMERIC:
-            example = next(p.example for p in mine.values() if p.example is not None)
             expected = (
                 "number"
                 if types.get(tag) is TagType.ANALOG
                 else f"plain decimal of at most {_MAX_DIGITS} significant digits"
             )
             logger.warning(
-                f"{tag}: returned as text: {good} of {present} values are numbers, but "
-                f"{example!r} is not a {expected}"
+                f"{shorten(tag)}: returned as text: {good} of {present} values are numbers, but "
+                f"at least one is text that is not a {expected}"
             )
 
     parsed.clear()  # frees a Series for each column before the new frames take memory
@@ -511,10 +503,13 @@ def _time_order(
     return sorted(range(len(keys)), key=keys.__getitem__)
 
 
-def empty_result(server_tz: str | tzinfo | None) -> pd.DataFrame:
-    """Return a DataFrame without data, with a time index like that of any other result."""
+def empty_result(server_tz: str | tzinfo | None, *, with_description: bool = False) -> pd.DataFrame:
+    """Return a DataFrame without data, with a time index and attrs like any other result."""
     index = _time_index(["2025-01-01T00:00:00.000000Z"])[:0]  # pandas picks the unit
-    return localize_server_index(pd.DataFrame(index=index), server_tz)
+    result = localize_server_index(pd.DataFrame(index=index), server_tz)
+    if with_description:
+        result.attrs["tag_descriptions"] = TagDescriptions()
+    return result
 
 
 class OutputFormatter(ABC):
@@ -584,9 +579,6 @@ class DataFrameFormatter(OutputFormatter):
             out.columns = [
                 f"{col.tag}_status" if isinstance(col, StatusKey) else col for col in df.columns
             ]
-        if out.empty:
-            return out
-
         # Add description columns if requested, all at once: inserting them one by one costs
         # more with every column the frame already has
         if self.with_description:
@@ -606,8 +598,10 @@ class DataFrameFormatter(OutputFormatter):
                 added.columns.name = out.columns.name
                 out = pd.concat([out, added], axis=1)
                 out.attrs = attrs
-            # Preserve metadata
-            out.attrs["tag_descriptions"] = TagDescriptions(tag_descriptions)
+            # One entry for each tag with a column, whatever the read type
+            out.attrs["tag_descriptions"] = TagDescriptions(
+                {tag: tag_descriptions.get(tag) or "" for tag in tags if tag in existing}
+            )
 
         # Reorder columns: tag -> description -> status (for each tag in order)
         if self.include_status or self.with_description:
@@ -774,10 +768,9 @@ class DataFormatter:
         """
         # Handle empty frames case
         if not frames:
-            logger.warning("No data returned from API")
             if not as_df:
                 return []
-            return empty_result(server_timezone)
+            return empty_result(server_timezone, with_description=with_description)
 
         # Select appropriate formatting strategy
         result: pd.DataFrame | list[dict]

@@ -145,7 +145,7 @@ def test_no_missing_data_warning_for_tags_read_again(mock_api, caplog):
     with caplog.at_level(logging.WARNING):
         read(mock_api, {"A": 40, "B": 30}, ["A", "B"], limit=10)
 
-    assert "No data in SQL response" not in caplog.text
+    assert "No data" not in caplog.text
 
 
 def test_tag_without_data_still_reported(mock_api, caplog):
@@ -153,7 +153,7 @@ def test_tag_without_data_still_reported(mock_api, caplog):
         df, _ = read(mock_api, {"A": 40}, ["A", "NONE"], limit=10)
 
     assert counts(df, ["A", "NONE"]) == {"A": 10, "NONE": 0}
-    assert "No data in SQL response" in caplog.text
+    assert caplog.messages.count("No data for NONE") == 1
 
 
 def limits_sent(route) -> list[int]:
@@ -315,7 +315,7 @@ class TestReReadRounds:
             )
 
         assert counts(df, ["NONE", "A", "C"]) == {"NONE": 0, "A": 10, "C": 10}
-        assert "No data in SQL response for tag NONE" in caplog.text
+        assert caplog.messages.count("No data for NONE") == 1
         # One more to be sure that NONE has no data
         assert route.call_count == 3
 

@@ -42,16 +42,23 @@ class Server:
         skeleton, literals = split_literals(root.text or "")
         where = skeleton.split(" where ", 1)[1]
         values = iter(literals)
-        filters = []
-        for condition in where.split(" and "):
-            match = re.fullmatch(r"(d|name) like \?( escape \?)?", condition)
-            assert match, condition
-            pattern = next(values)
-            regex = like_regex(pattern, next(values) if match[2] else None)
-            filters.append((0 if match[1] == "name" else 1, regex))
+        filters = []  # each a list of alternatives
+        for group in where.split(" and "):
+            alternatives = []
+            for condition in re.sub(r"^\((.* or .*)\)$", r"\1", group).split(" or "):
+                match = re.fullmatch(r"(d|name) like \?( escape \?)?", condition)
+                assert match, condition
+                pattern = next(values)
+                regex = like_regex(pattern, next(values) if match[2] else None)
+                alternatives.append((0 if match[1] == "name" else 1, regex))
+            filters.append(alternatives)
         assert next(values, None) is None
 
-        found = [r for r in self.rows if all(regex.fullmatch(r[i]) for i, regex in filters)]
+        found = [
+            r
+            for r in self.rows
+            if all(any(regex.fullmatch(r[i]) for i, regex in group) for group in filters)
+        ]
         self.limit = int(root.attrib["m"])
         found = found[: self.limit]
         self.sent = len(found)
@@ -100,9 +107,18 @@ def test_generated_patterns_find_what_the_pattern_rule_says(mock_api):
             search = (tag, description, limit, case_sensitive)
             name_rule = re.compile(pattern_regex(tag), re.IGNORECASE)
             text_rule = re.compile(pattern_regex(description), re.IGNORECASE)
-            matches = [r for r in rows if name_rule.fullmatch(r[0]) and text_rule.fullmatch(r[1])]
-            # The server ignores case, and sends no row that the pattern does not match
-            assert server.sent == min(len(matches), server.limit), search
+            matches = [
+                (name, text)
+                for name, text in rows
+                if name_rule.fullmatch(name)
+                and (text_rule.fullmatch(text) or text_rule.fullmatch(text.lstrip(" ")))
+            ]
+            # The server ignores case, and sends no row that the pattern does not match, except
+            # for a pattern that can also match after blanks
+            if pattern_regex(description).startswith(".*"):
+                assert server.sent == min(len(matches), server.limit), search
+            else:
+                assert server.limit == 10_000
             if case_sensitive:
                 matches = [r for r in matches if re.fullmatch(pattern_regex(tag), r[0])]
                 exact = [r for r in matches if r[0] == tag]

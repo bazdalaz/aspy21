@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from typing import TYPE_CHECKING
+from operator import itemgetter
+from typing import TYPE_CHECKING, cast
 
 import pandas as pd
 
 from ..errors import AspenSqlError, is_no_data_result, sql_response_json
+from ..log_text import get_logger
 from ..query_builder import SqlHistoryQueryBuilder
 from ..utils import tag_key
 from .base_reader import BaseReader, ParsedRead
@@ -21,7 +23,7 @@ if TYPE_CHECKING:
 
     from ..models import ReaderType
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SqlHistoryReader(BaseReader):
@@ -109,20 +111,17 @@ class SqlHistoryReader(BaseReader):
                 auth,
             )
 
-        def parse(records: object, parse_tags: list[str], warn_missing: bool) -> ParsedRead:
+        def parse(records: object, parse_tags: list[str]) -> ParsedRead:
             frames, descriptions = self.parser.parse(
                 records,
                 parse_tags,
                 include_status=include_status,
                 max_rows=max_rows,
-                warn_missing=warn_missing,
             )
             # Records per requested tag, before the parser cuts each tag to max_rows
-            returned = Counter(
-                tag_key(record.get("name"))
-                for record in (records if isinstance(records, list) else [])
-                if isinstance(record, dict) and record.get("name")
-            )
+            returned: Counter[str] = Counter()
+            for name, count in Counter(map(itemgetter("name"), cast(list, records))).items():
+                returned[tag_key(name)] += count
             return frames, descriptions, {tag: returned[tag_key(tag)] for tag in parse_tags}
 
         frames, tag_descriptions = self._read_capped(tags, max_rows, query, parse, notes)
@@ -170,14 +169,14 @@ class SqlHistoryReader(BaseReader):
         sql_response = sql_response_json(response)
         # Handle empty response (no data available)
         if sql_response is None:
-            logger.warning(
+            logger.debug(
                 "SQL endpoint returned empty response "
                 "(possibly unsupported tag type or no data in range)"
             )
             return []
 
         if is_no_data_result(sql_response):
-            logger.warning("No data in SQL response (result reported no rows)")
+            logger.debug("No data in SQL response (result reported no rows)")
             return []
         if not isinstance(sql_response, list):
             # response="Record" returns a list; anything else is not a history result

@@ -6,7 +6,6 @@ Each builder handles a specific query format (SQL history, snapshot, search, agg
 
 from __future__ import annotations
 
-import logging
 import re
 from abc import ABC
 from collections.abc import Callable
@@ -15,13 +14,14 @@ from xml.sax.saxutils import quoteattr
 
 import pandas as pd
 
+from .log_text import get_logger
 from .models import ReaderType
 from .utils import check_year, parse_time, to_server_time
 
 if TYPE_CHECKING:
     from datetime import tzinfo
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def sql_literal(value: str) -> str:
@@ -128,6 +128,18 @@ def like_condition(column: str, pattern: str) -> str:
     if _needs_escape(pattern):
         condition += f" escape {sql_literal(_LIKE_ESCAPE)}"
     return condition
+
+
+def description_condition(column: str, pattern: str) -> str:
+    """Build the SQL condition that a description matches a pattern, whatever blanks it starts with.
+
+    The rows are a superset: ``"pump*"`` also finds a description that starts with a blank and
+    has "pump" anywhere, so the caller still filters them.
+    """
+    condition = like_condition(column, pattern)
+    if effective_pattern(pattern).startswith("*"):
+        return condition
+    return f"({condition} or {like_condition(column, f' *{pattern}')})"
 
 
 def pattern_matcher(pattern: str, *, case_sensitive: bool = False) -> Callable[[str | None], bool]:
@@ -407,7 +419,7 @@ class SqlSearchQueryBuilder(QueryBuilder):
             XML query string for SQL endpoint; rows are name, description
         """
         # The caller still filters the rows with pattern_matcher(), which is the exact rule
-        where_clauses = [like_condition("d", description)]
+        where_clauses = [description_condition("d", description)]
         if effective_pattern(tag_pattern) != "*":
             where_clauses.append(like_condition("name", tag_pattern))
 

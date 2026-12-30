@@ -237,14 +237,16 @@ def test_like_pattern(pattern, expected):
 def test_search_query_uses_same_rule_for_tag_and_description():
     sql = _search_sql("pump*", "FIC_101")
 
-    assert sql.endswith("where d like 'pump%' and name like '%FIC!_101%' escape '!'")
+    assert sql.endswith(
+        "where (d like 'pump%' or d like ' %pump%') and name like '%FIC!_101%' escape '!'"
+    )
 
 
 @pytest.mark.parametrize(
     ("description", "tag_pattern", "where"),
     [
         ("pump", "*", "d like '%pump%'"),
-        ("pump*", "?AI*", "d like 'pump%' and name like '_AI%'"),
+        ("pump*", "?AI*", "(d like 'pump%' or d like ' %pump%') and name like '_AI%'"),
         ("Stop!", "FIC101", "d like '%Stop!%' and name like '%FIC101%'"),
         ("it's \\ [a-z]", "*", "d like '%it''s \\ [a-z]%'"),
     ],

@@ -81,6 +81,8 @@ These rules hold for `tag` and `description`:
 - Every other character is literal, including `%` and `_`
 - A pattern without `*` or `?` matches as a substring: `"FIC_101"` finds `XFIC_101.PV`.
   A pattern with wildcards is used as written: `"pump*"` means starts with `pump`
+- Blanks at the start of a description do not matter: `"pump*"` finds `" Pump 1"`. The result has
+  the description as the server sent it
 - Descriptions are compared case-insensitively by the client (whether the server's SQL
   `LIKE` ignores case depends on the server). Tag names are compared case-insensitively
   unless `case_sensitive=True`; IP.21 stores tag names upper case, so a lower-case pattern
@@ -107,9 +109,11 @@ These rules hold for `tag` and `description`:
   case, a pattern in another case than the stored text finds nothing
 - In hybrid mode `limit` is the number of rows read per tag (default 10,000, while `read()`
   defaults to 100,000) and no longer caps the tags read: pass `max_tags` for that (default:
-  up to 10,000 tags)
+  up to 10,000 tags). A tag whose name holds `]]>` cannot be read: it is left out with a warning
+  and does not count as one of them
 - The limit of 10,000 tags under [Exact matches](#exact-matches) also applies when the server
   matches more than the pattern and the client filters: a tag-name pattern with `?` (the Browse
-  endpoint only knows `*`, so `?` is sent as `*`), and a tag pattern with letters and
+  endpoint only knows `*`, so `?` is sent as `*`), a description pattern that does not start with
+  `*` (it can also match after blanks), and a tag pattern with letters and
   `case_sensitive=True` (the server may ignore case). The client keeps the right names, but only
   among the first 10,000 (or `limit`, if larger) the server returned

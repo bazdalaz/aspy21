@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from ..errors import is_no_data_result, sql_response_json
+from ..log_text import get_logger
 from ..query_builder import SqlSnapshotQueryBuilder
 from ..utils import current_time
 from .base_reader import BaseReader
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
     from ..models import ReaderType
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SnapshotReader(BaseReader):
@@ -110,10 +110,10 @@ class SnapshotReader(BaseReader):
         sql_response = sql_response_json(response)
         # IP.21 returns an empty body when none of the requested tags exist
         if sql_response is None:
-            logger.warning("Snapshot SQL endpoint returned empty response (unknown tags?)")
+            logger.debug("Snapshot SQL endpoint returned empty response (unknown tags?)")
             return [], {}
         if is_no_data_result(sql_response):
-            logger.warning("No data in snapshot SQL response (result reported no rows)")
+            logger.debug("No data in snapshot SQL response (result reported no rows)")
             return [], {}
 
         snapshot_frame, snapshot_descriptions = self.parser.parse(

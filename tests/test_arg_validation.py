@@ -112,6 +112,8 @@ class TestReadTimeRange:
         _assert_no_request(routes)
 
     def test_aggregate_without_interval_one_second_allowed(self, routes):
+        rows = [{"ts": "2025-01-01T00:00:01Z", "name": "TAG1", "max": 1.0}]
+        routes[0].mock(return_value=httpx.Response(200, json=rows))
         with _client() as client:
             client.read(["TAG1"], start=START, end="2025-01-01 00:00:01", read_type=ReaderType.MAX)
         assert routes[0].called
@@ -315,7 +317,7 @@ class TestSearch:
         with _client() as client:
             client.search(tag="TAG*", start=START, end=END, interval=60.0, limit=1.0, max_tags=1.0)
         # limit is rows per tag in hybrid mode; max_tags caps the tags
-        assert "max=1&" in str(routes[1].calls.last.request.url)
+        assert "max=101&" in str(routes[1].calls.last.request.url)
         content = routes[0].calls.last.request.content.decode()
         assert "period=600]" in content
         assert 'm="1"' in content

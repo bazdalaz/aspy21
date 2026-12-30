@@ -349,7 +349,10 @@ class TestAnalogTags:
         values = values_of(read(["TEMP"], read_type, JSON), "TEMP")
 
         assert values == ["1.5"] * 9 + ["Bad"]
-        assert "9 of 10 values are numbers, but 'Bad' is not a number" in caplog.text
+        assert (
+            "9 of 10 values are numbers, but at least one is text that is not a number"
+            in caplog.text
+        )
 
     @each_output
     @each_history

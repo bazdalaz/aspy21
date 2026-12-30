@@ -149,7 +149,7 @@ class TestRowLimit:
         with caplog.at_level(logging.WARNING):
             read_avg(mock_api, {"A": 40, "B": 30}, ["A", "B"], limit=10)
 
-        assert "No data in SQL aggregates response" not in caplog.text
+        assert "No data" not in caplog.text
 
     def test_zero_limit_leaves_m_out(self, mock_api):
         """No limit: m is left out, as before (what m="0" does is not verified).
@@ -233,7 +233,7 @@ class TestResponses:
             )
 
         assert result == []
-        assert "empty response for aggregates" in caplog.text
+        assert caplog.messages == ["No data for T1"]
 
     def test_original_format_still_parsed(self, mock_api):
         """The parser keeps reading the column/row format (fallback response format)."""
