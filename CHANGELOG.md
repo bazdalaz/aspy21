@@ -142,6 +142,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type of the error, no URL and no part of the reply; the text is logged at `DEBUG`. The text of an
   `httpx.HTTPStatusError` has the URL without its query, which can hold an API key from the default
   parameters of an `http_client`
+- The status of a tag in RAW and INT reads keeps its type next to a missing one: `8` no longer becomes
+  `8.0`. In a DataFrame such a status column has the dtype `object`
+- `search()`: blanks at the start of a description do not matter for a match, so `"pump*"` finds
+  `" Pump 1"`. A description pattern that does not start with `*` asks the server for up to 10,000
+  tags, also with a smaller `limit`
+- `df.attrs["tag_descriptions"]` has an entry for each tag with a column, `""` without a description,
+  for every read type, and is there for an empty DataFrame as well
 - Warnings hold no process values: the one about an analog tag that is returned as text no longer
   quotes a value, and those about unexpected rows no longer quote a row
 

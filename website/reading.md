@@ -345,6 +345,11 @@ with AspenClient(
 Aggregate reads (AVG, MIN, MAX, RNG) have no status: with `include=IncludeFields.STATUS` or
 `ALL` they log a warning and add no status column or field.
 
+A tag without a description has `""` in JSON and `NA` in the description column of a DataFrame. A
+value without a status has no `status` key in JSON and `NaN` in the status column.
+`df.attrs["tag_descriptions"]` maps the name of each tag that has a column to its description, `""`
+if it has none, for every read type. It is empty when no tag returned data.
+
 ## Output formats
 
 - `OutputFormat.JSON` (default): a list of dictionaries with `timestamp`, `tag`, `value`, and
@@ -408,7 +413,8 @@ when at least 90% of the values are numbers.
   A connection failure, a timeout, or HTTP 429, 502, 503 or 504 after the retries raises an
   exception, as for the data
 - AVG, MIN, MAX and RNG values are numbers for every tag; no definitions are read
-- Status and description values are never converted
+- Status and description values are never converted. A whole-number status stays one next to a
+  missing status of the same tag, in a DataFrame as well
 
 **Any other definition.** Blank text, `"nan"` (any case), nulls and a run of `?` are missing. A tag
 whose other values are all plain decimals gets `float` values. Any other tag gets its values as

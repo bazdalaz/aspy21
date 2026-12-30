@@ -130,6 +130,18 @@ def like_condition(column: str, pattern: str) -> str:
     return condition
 
 
+def description_condition(column: str, pattern: str) -> str:
+    """Build the SQL condition that a description matches a pattern, whatever blanks it starts with.
+
+    The rows are a superset: ``"pump*"`` also finds a description that starts with a blank and
+    has "pump" anywhere, so the caller still filters them.
+    """
+    condition = like_condition(column, pattern)
+    if effective_pattern(pattern).startswith("*"):
+        return condition
+    return f"({condition} or {like_condition(column, f' *{pattern}')})"
+
+
 def pattern_matcher(pattern: str, *, case_sensitive: bool = False) -> Callable[[str | None], bool]:
     """Return a predicate telling whether a value matches a search pattern.
 
@@ -407,7 +419,7 @@ class SqlSearchQueryBuilder(QueryBuilder):
             XML query string for SQL endpoint; rows are name, description
         """
         # The caller still filters the rows with pattern_matcher(), which is the exact rule
-        where_clauses = [like_condition("d", description)]
+        where_clauses = [description_condition("d", description)]
         if effective_pattern(tag_pattern) != "*":
             where_clauses.append(like_condition("name", tag_pattern))
 

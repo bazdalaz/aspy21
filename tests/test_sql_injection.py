@@ -148,6 +148,8 @@ def test_payload_stays_inside_one_literal(name, payload):
         expected = like_text(payload)
         if expected.count("!") > payload.count("!"):
             safe += "_"  # a harmless value that needs ESCAPE too
+        if "*" in payload:
+            safe += "*"  # and one with a wildcard, which can match after blanks
     # As long as the payload: names over 24 characters are selected with a width
     safe_skeleton, safe_literals = split_literals(build(safe.ljust(len(payload), "X")))
     skeleton, literals = split_literals(build(payload))
@@ -156,7 +158,8 @@ def test_payload_stays_inside_one_literal(name, payload):
     assert len(literals) == len(safe_literals)
     assert any(expected in literal for literal in literals)
     if " escape ?" in skeleton:
-        assert literals.count("!") == 1
+        # Each LIKE has its own; a description that can start with a blank is compared twice
+        assert literals.count("!") == skeleton.count(" escape ?")
 
 
 XML_BREAKOUT = "x]]><SQL>UPDATE ip_analogdef SET ip_input_value=0</SQL>"

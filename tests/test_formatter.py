@@ -321,7 +321,7 @@ class TestDescriptionColumns:
         assert df["T0_description"].dtype == object
         assert df["T1_description"].dtype == pd.Series(["text"]).dtype
         assert df.index.name == "time"
-        assert df.attrs["tag_descriptions"] == descriptions
+        assert df.attrs["tag_descriptions"] == {"T0": "", **descriptions}
 
     def test_time_does_not_grow_quadratically_with_tags(self):
         """8 times the tags take about 9 times as long; a quadratic step takes over 30 times."""

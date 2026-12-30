@@ -6,6 +6,7 @@ Each parser handles a specific response format (SQL snapshot, SQL history, SQL a
 
 from __future__ import annotations
 
+import math
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Iterable
@@ -104,6 +105,17 @@ def _value_column(values: list) -> Any:
         type(value) is int and abs(value) > 2**53 for value in values
     ):
         return np.array(values, dtype=object)
+    return values
+
+
+def _status_column(values: list) -> Any:
+    """Return the status values of a tag for its frame, with NaN for a missing one.
+
+    pandas would turn whole numbers next to a missing status into floats: 8 into 8.0.
+    """
+    kinds = set(map(type, values))
+    if int in kinds and len(kinds) > 1:
+        return np.array([math.nan if v is None else v for v in values], dtype=object)
     return values
 
 
@@ -305,7 +317,7 @@ class SqlHistoryResponseParser(ResponseParser):
             if include_status and any("status" in record for record in records):
                 statuses = [record.get("status", float("nan")) for record in records]
                 _check_values(statuses, "status", tag_name)
-                columns[StatusKey(tag_name)] = statuses
+                columns[StatusKey(tag_name)] = _status_column(statuses)
 
             tag_times = [record["ts"] for record in records]
             if index is None or tag_times != times:

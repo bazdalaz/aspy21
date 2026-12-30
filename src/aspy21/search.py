@@ -117,9 +117,11 @@ def find_tags(
     # When the server matches a superset of the pattern, the client filter can drop
     # rows the server counted, so ask for the full cap and cut on the client: a ? sent
     # to Browse as *, and letters compared with case_sensitive, because Browse ignores
-    # case and LIKE may. Otherwise SQL LIKE gets the exact pattern
+    # case and LIKE may, and a description pattern that does not start with *, see
+    # description_condition(). Otherwise SQL LIKE gets the exact pattern
     drops_case = case_sensitive and any(c.lower() != c.upper() for c in tag)
-    wide = substring or drops_case or ("?" in tag and not description)
+    anchored = bool(description) and not effective_pattern(description or "").startswith("*")
+    wide = substring or drops_case or anchored or ("?" in tag and not description)
     max_results = max(SEARCH_TAG_CAP, limit) if wide else limit
 
     if description:
@@ -254,7 +256,8 @@ def search_by_description(
     Args:
         server: Server to ask
         description: Description pattern (* and ? wildcards; substring match when it has
-            neither). Matched case-insensitively client-side.
+            neither). Matched case-insensitively client-side, with and without the
+            blanks at the start of a description.
         tag: Tag name pattern, same rule. Use "*" for all tags.
         max_results: Maximum number of results
         case_sensitive: Match the tag name pattern case-sensitively
@@ -295,7 +298,13 @@ def search_by_description(
         parsed, nameless, blank_descriptions = _parse_rows(rows, "SQL search")
         name_matches = pattern_matcher(tag, case_sensitive=case_sensitive)
         description_matches = pattern_matcher(description)
-        found = [row for row in parsed if name_matches(row[0]) and description_matches(row[1])]
+        # Some descriptions start with a blank, which nobody sees: "pump*" finds " Pump 1"
+        found = [
+            (name, text)
+            for name, text in parsed
+            if name_matches(name)
+            and (description_matches(text) or description_matches(text.lstrip()))
+        ]
 
         _warn_unexpected("search row", nameless, blank_descriptions)
         full_width = sum(len(name) >= MAX_NAME_LENGTH for name, _ in found)

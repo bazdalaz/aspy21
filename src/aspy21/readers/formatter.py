@@ -503,10 +503,13 @@ def _time_order(
     return sorted(range(len(keys)), key=keys.__getitem__)
 
 
-def empty_result(server_tz: str | tzinfo | None) -> pd.DataFrame:
-    """Return a DataFrame without data, with a time index like that of any other result."""
+def empty_result(server_tz: str | tzinfo | None, *, with_description: bool = False) -> pd.DataFrame:
+    """Return a DataFrame without data, with a time index and attrs like any other result."""
     index = _time_index(["2025-01-01T00:00:00.000000Z"])[:0]  # pandas picks the unit
-    return localize_server_index(pd.DataFrame(index=index), server_tz)
+    result = localize_server_index(pd.DataFrame(index=index), server_tz)
+    if with_description:
+        result.attrs["tag_descriptions"] = TagDescriptions()
+    return result
 
 
 class OutputFormatter(ABC):
@@ -576,9 +579,6 @@ class DataFrameFormatter(OutputFormatter):
             out.columns = [
                 f"{col.tag}_status" if isinstance(col, StatusKey) else col for col in df.columns
             ]
-        if out.empty:
-            return out
-
         # Add description columns if requested, all at once: inserting them one by one costs
         # more with every column the frame already has
         if self.with_description:
@@ -598,8 +598,10 @@ class DataFrameFormatter(OutputFormatter):
                 added.columns.name = out.columns.name
                 out = pd.concat([out, added], axis=1)
                 out.attrs = attrs
-            # Preserve metadata
-            out.attrs["tag_descriptions"] = TagDescriptions(tag_descriptions)
+            # One entry for each tag with a column, whatever the read type
+            out.attrs["tag_descriptions"] = TagDescriptions(
+                {tag: tag_descriptions.get(tag) or "" for tag in tags if tag in existing}
+            )
 
         # Reorder columns: tag -> description -> status (for each tag in order)
         if self.include_status or self.with_description:
@@ -768,7 +770,7 @@ class DataFormatter:
         if not frames:
             if not as_df:
                 return []
-            return empty_result(server_timezone)
+            return empty_result(server_timezone, with_description=with_description)
 
         # Select appropriate formatting strategy
         result: pd.DataFrame | list[dict]

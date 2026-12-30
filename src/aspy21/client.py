@@ -1057,7 +1057,8 @@ class AspenClient:
                 tag; with DESCRIPTION or ALL, a ``<tag>_description`` column. When a tag has
                 several values at one timestamp (RAW reads), each gets its own row, so the
                 index can repeat. With DESCRIPTION or ALL, df.attrs["tag_descriptions"]
-                maps tag names to descriptions; it is a subclass of dict, so pass
+                maps the name of each tag that has a column to its description, "" without one
+                (the description column holds NA then); it is a subclass of dict, so pass
                 dict(...) of it to code that accepts only the exact type, such as
                 yaml.safe_dump. If one of these added columns would have
                 the name of another requested tag (tags "PUMP" and "PUMP_status" with
@@ -1070,8 +1071,9 @@ class AspenClient:
             - value: Tag value: float for analog tags (int when the server sends
               an integer), stripped str for text and discrete tags, None for a missing value
               kept for its status (include=STATUS or ALL)
-            - description: Tag description (when include=DESCRIPTION or ALL)
-            - status: Status code (when include=STATUS or ALL)
+            - description: Tag description, "" if it has none (when include=DESCRIPTION or ALL)
+            - status: Status code (when include=STATUS or ALL). A value without a status has
+              no such key
 
             One warning names tags that are not in the result, as they returned no data: up to
             three of them, and how many more there are. It is logged again when the result comes
@@ -1245,7 +1247,7 @@ class AspenClient:
                 logger.warning(
                     f"No data: clocks skipped the time from start to end and went on at {begin}"
                 )
-                return empty_result(tz) if as_df else []
+                return empty_result(tz, with_description=with_description) if as_df else []
             if second_pass is not None and is_aggregate and interval is None:
                 logger.warning(
                     f"The values of the last hour are left out: clocks went back, and IP.21 takes "
@@ -1771,6 +1773,7 @@ class AspenClient:
         - A pattern without ``*`` or ``?`` matches as a substring ("FIC_101" finds
           "XFIC_101.PV"); a pattern with wildcards is used as written (``"pump*"``
           means starts with "pump", ``"*pump"`` ends with it)
+        - Blanks at the start of a description do not matter; the result has it as sent
 
         When description parameter is provided, uses the SQL endpoint, filtering
         both tag name and description server-side. Otherwise uses the Browse
@@ -1787,8 +1790,9 @@ class AspenClient:
         (or max_tags) before the exact match is moved first, so with more matches
         than that the exact tag can be missing. The same applies when the server
         matches more than the pattern: a tag-name search with ?, which is sent to
-        Browse as *, and case_sensitive=True with letters in the tag pattern, because
-        the server may ignore case. The client keeps the right names, but only among
+        Browse as *, a description pattern that does not start with *, and
+        case_sensitive=True with letters in the tag pattern, because the server may
+        ignore case. The client keeps the right names, but only among
         the first max(10000, limit) the server returned.
         This holds in hybrid mode too: `search("FIC101", start=...)` reads every
         tag containing FIC101. To read one known tag, use read(), or pass
@@ -1945,7 +1949,10 @@ class AspenClient:
             from .readers.formatter import empty_result
 
             logger.info("No tags found, returning empty result")
-            return empty_result(self.server_timezone) if output == OutputFormat.DATAFRAME else []
+            if output != OutputFormat.DATAFRAME:
+                return []
+            with_description = include in (IncludeFields.DESCRIPTION, IncludeFields.ALL)
+            return empty_result(self.server_timezone, with_description=with_description)
 
         logger.info(f"Reading data for {len(found)} tags")
 
