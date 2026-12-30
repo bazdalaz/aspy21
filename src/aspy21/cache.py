@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, repeat
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -329,6 +329,20 @@ class CacheEntry:
         return f"CacheEntry(age={age:.1f}s, ttl_remaining={ttl_remaining:.1f}s)"
 
 
+class CacheStats(TypedDict):
+    """What AspenCache.get_stats() returns."""
+
+    enabled: bool
+    size: int
+    max_size: int
+    bytes: int
+    max_bytes: int | None
+    hits: int
+    misses: int
+    total_requests: int
+    hit_rate_percent: float
+
+
 class AspenCache:
     """Thread-safe LRU cache with TTL support and a memory limit for Aspen API responses."""
 
@@ -568,7 +582,7 @@ class AspenCache:
         logger.debug(f"Invalidated {count} matching cache entries")
         return count
 
-    def get_stats(self) -> dict[str, Any]:
+    def get_stats(self) -> CacheStats:
         """Get cache statistics.
 
         Returns:

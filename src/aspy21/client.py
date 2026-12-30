@@ -57,12 +57,15 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from datetime import date, tzinfo
+    from datetime import tzinfo
     from typing import Self
 
     from httpx import Auth
 
+    from .arguments import IncludeName, OutputName, ReadTypeName, TagNames
+    from .cache import CacheStats
     from .readers.base_reader import BaseReader
+    from .utils import TimeValue
 
 logger = get_logger(__name__)
 
@@ -701,13 +704,14 @@ class AspenClient:
             **self._client_cache_identity(call_auth),
         }
 
-    def get_cache_stats(self) -> dict | None:
+    def get_cache_stats(self) -> CacheStats | None:
         """Get cache statistics.
 
         Returns:
-            Dictionary with cache stats, or None if cache disabled: ``enabled``, ``size`` and
-            ``max_size`` (number of entries), ``bytes`` (their estimated memory) and
-            ``max_bytes``, ``hits``, ``misses``, ``total_requests`` and ``hit_rate_percent``
+            Dictionary with cache stats, or None for a client without a cache: ``enabled``,
+            ``size`` and ``max_size`` (number of entries), ``bytes`` (their estimated memory)
+            and ``max_bytes``, ``hits``, ``misses``, ``total_requests`` and
+            ``hit_rate_percent``
         """
         return self._cache.get_stats() if self._cache else None
 
@@ -733,9 +737,9 @@ class AspenClient:
 
     def invalidate_cache(
         self,
-        tags: list[str] | None = None,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        tags: TagNames | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
     ) -> int:
         """Invalidate specific cache entries.
 
@@ -800,8 +804,8 @@ class AspenClient:
     def _resolve_read_args(
         self,
         *,
-        start: str | date | None,
-        end: str | date | None,
+        start: TimeValue | None,
+        end: TimeValue | None,
         interval: float | None,
         limit: float,
         read_type: ReaderType,
@@ -885,56 +889,56 @@ class AspenClient:
     @overload
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: Literal[OutputFormat.DATAFRAME],
+        output: Literal[OutputFormat.DATAFRAME, "DATAFRAME"],
     ) -> pd.DataFrame: ...
 
     @overload
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: OutputFormat = OutputFormat.JSON,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict]: ...
 
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: OutputFormat = OutputFormat.JSON,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict]:
         """Read process data for multiple tags.
 
@@ -1107,13 +1111,13 @@ class AspenClient:
         self,
         tags: list[str],
         *,
-        start: str | date | None,
-        end: str | date | None,
+        start: TimeValue | None,
+        end: TimeValue | None,
         interval: float | None,
-        read_type: ReaderType,
-        include: IncludeFields,
+        read_type: ReaderType | ReadTypeName,
+        include: IncludeFields | IncludeName,
         limit: float,
-        output: OutputFormat,
+        output: OutputFormat | OutputName,
         call_auth: tuple[Auth, str | None] | None = None,
     ) -> pd.DataFrame | list[dict]:
         """read(), with the auth snapshot of the calling search() (see _call_auth)."""
@@ -1446,8 +1450,8 @@ class AspenClient:
         *,
         tag: str,
         description: str | None,
-        start: str | date | None,
-        end: str | date | None,
+        start: TimeValue | None,
+        end: TimeValue | None,
         interval: float | None,
         read_type: ReaderType,
         output: OutputFormat,
@@ -1602,12 +1606,12 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | date,
-        end: str | date | None = None,
+        start: TimeValue,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: Literal[OutputFormat.DATAFRAME],
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: Literal[OutputFormat.DATAFRAME, "DATAFRAME"],
     ) -> pd.DataFrame: ...
 
     @overload
@@ -1619,12 +1623,12 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | date,
-        end: str | date | None = None,
+        start: TimeValue,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
@@ -1639,9 +1643,11 @@ class AspenClient:
         start: None = None,
         end: None = None,
         interval: None = None,
-        read_type: Literal[ReaderType.INT] = ReaderType.INT,
-        include: Literal[IncludeFields.NONE, IncludeFields.STATUS] = IncludeFields.NONE,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: Literal[ReaderType.INT, "INT"] = ReaderType.INT,
+        include: Literal[
+            IncludeFields.NONE, IncludeFields.STATUS, "NONE", "STATUS"
+        ] = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[str]: ...
 
     @overload
@@ -1656,9 +1662,9 @@ class AspenClient:
         start: None = None,
         end: None = None,
         interval: None = None,
-        read_type: Literal[ReaderType.INT] = ReaderType.INT,
-        include: Literal[IncludeFields.DESCRIPTION, IncludeFields.ALL],
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: Literal[ReaderType.INT, "INT"] = ReaderType.INT,
+        include: Literal[IncludeFields.DESCRIPTION, IncludeFields.ALL, "DESCRIPTION", "ALL"],
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
@@ -1673,9 +1679,9 @@ class AspenClient:
         start: None = None,
         end: None = None,
         interval: None = None,
-        read_type: Literal[ReaderType.INT] = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: Literal[ReaderType.INT, "INT"] = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict] | list[str]: ...
 
     @overload
@@ -1687,12 +1693,12 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | date | None,
-        end: str | date | None = None,
+        start: TimeValue | None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: OutputFormat = OutputFormat.JSON,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict] | list[str]: ...
 
     def search(
@@ -1704,12 +1710,12 @@ class AspenClient:
         limit: float = 10_000,
         max_tags: float | None = None,
         # Read parameters (optional, triggers hybrid mode when start is provided)
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: OutputFormat = OutputFormat.JSON,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict] | list[str]:
         """Search for tags by name pattern and/or description, optionally reading their data.
 

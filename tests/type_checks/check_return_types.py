@@ -8,9 +8,11 @@ fails `pyright` with an assert_type error.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from collections.abc import Iterator
+from datetime import date, datetime, timedelta
 from typing import assert_type
 
+import numpy as np
 import pandas as pd
 
 from aspy21 import AspenClient, IncludeFields, OutputFormat, ReaderType
@@ -85,3 +87,57 @@ def check_search_arguments_that_need_start(client: AspenClient) -> None:
     client.search("T*", interval=60)  # pyright: ignore[reportCallIssue, reportArgumentType]
     client.search("T*", max_tags=5)  # pyright: ignore[reportCallIssue, reportArgumentType]
     client.search("T*", end="2025-01-01")  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+def check_tag_names(client: AspenClient, names: Iterator[str]) -> None:
+    """Any iterable of names, but not a single one."""
+    assert_type(client.read(("A", "B")), list[dict])
+    assert_type(client.read({"A", "B"}), list[dict])
+    assert_type(client.read({"A": 1}.keys()), list[dict])
+    assert_type(client.read({"A": 1}), list[dict])
+    assert_type(client.read(tag for tag in ["A"]), list[dict])
+    assert_type(client.read(names, output="DATAFRAME"), pd.DataFrame)
+    assert_type(client.read(pd.Index(["A"])), list[dict])
+    assert_type(client.read(pd.Series(["A"])), list[dict])
+    assert_type(client.read(np.array(["A"])), list[dict])
+    assert_type(client.read(client.search("T*")), list[dict])
+    client.invalidate_cache(tags=pd.Index(["A"]))
+    client.invalidate_cache(tags=("A",), start=date(2025, 1, 1))
+
+    client.read("A")  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.read([1, 2])  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.invalidate_cache(tags="A")  # pyright: ignore[reportArgumentType]
+
+
+def check_plain_strings(client: AspenClient) -> None:
+    start, end = datetime(2025, 1, 1), pd.Timestamp("2025-01-02", tz="UTC")
+
+    assert_type(client.read(["A"], start=start, end=end, read_type="RAW"), list[dict])
+    assert_type(client.read(["A"], start=date(2025, 1, 1), output="JSON"), list[dict])
+    assert_type(
+        client.read(
+            ["A"],
+            start=end - timedelta(days=1),
+            read_type="AVG",
+            include="STATUS",
+            output="DATAFRAME",
+        ),
+        pd.DataFrame,
+    )
+    assert_type(client.search("T*", include="STATUS"), list[str])
+    assert_type(client.search("T*", include="DESCRIPTION"), list[dict])
+    assert_type(client.search("T*", start=start, end=end, read_type="RNG"), list[dict])
+    assert_type(client.search("T*", start=start, output="DATAFRAME"), pd.DataFrame)
+
+    client.read(["A"], read_type="raw")  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.read(["A"], output="CSV")  # pyright: ignore[reportCallIssue, reportArgumentType]
+    client.search("T*", read_type="RAW")  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+def check_cache_stats(client: AspenClient) -> None:
+    stats = client.get_cache_stats()
+    if stats is not None:
+        assert_type(stats["hits"], int)
+        assert_type(stats["max_bytes"], int | None)
+        assert_type(stats["hit_rate_percent"], float)
+        stats["hit_rate"]  # pyright: ignore[reportGeneralTypeIssues]
