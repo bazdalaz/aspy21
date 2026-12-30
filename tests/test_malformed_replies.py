@@ -67,7 +67,7 @@ def reply(mock_api):
 
 
 @pytest.fixture
-def client():
+def client(definitions_known):
     with AspenClient(BASE_URL, datasource="IP21") as c:
         yield c
 
@@ -113,11 +113,6 @@ class TestReads:
             with pytest.raises(AspenSqlError, match="is (list|dict)"):
                 client.read(["T1"], include=IncludeFields.ALL, output=output, **kwargs)
 
-    def test_row_without_a_value(self, reply, client, kwargs, row):
-        reply([{key: value for key, value in row().items() if key in ("ts", "name")}])
-        with pytest.raises(AspenSqlError, match="Unexpected"):
-            client.read(["T1"], **kwargs)
-
 
 @pytest.mark.parametrize(("kwargs", "row"), READS[:2])
 class TestTimes:
@@ -132,6 +127,75 @@ class TestTimes:
         reply([{key: value for key, value in row().items() if key != "ts"}])
         with pytest.raises(AspenSqlError, match="without"):
             client.read(["T1"], **kwargs)
+
+
+FIELDS_OF_A_READ = {
+    "raw": (RAW, history(status=0)),
+    "int": ({**SPAN, "read_type": ReaderType.INT, "interval": 600}, history(status=0)),
+    "avg": (AVG, average()),
+    "snapshot": ({}, current(**{"name->ip_input_quality": 0})),
+}
+
+
+@pytest.mark.parametrize("output", list(OutputFormat))
+@pytest.mark.parametrize(
+    ("kind", "field", "outcome"),
+    [
+        ("raw", "name", "raises"),
+        ("raw", "ts", "raises"),
+        ("raw", "value", "raises"),
+        ("raw", "status", "read"),
+        ("raw", "name->ip_description", "read"),
+        ("int", "name", "raises"),
+        ("int", "ts", "raises"),
+        ("int", "value", "raises"),
+        ("int", "status", "read"),
+        ("int", "name->ip_description", "read"),
+        ("avg", "name", "raises"),
+        ("avg", "ts", "raises"),
+        ("avg", "avg", "no data"),
+        ("avg", "name->ip_description", "read"),
+        ("snapshot", "name", "raises"),
+        ("snapshot", "name->ip_input_value", "no data"),
+        ("snapshot", "name->ip_input_quality", "read"),
+        ("snapshot", "name->ip_description", "read"),
+    ],
+)
+def test_missing_field(reply, client, caplog, kind, field, outcome, output):
+    """A field that is not in the record of one of two tags."""
+    kwargs, record = FIELDS_OF_A_READ[kind]
+    record = {**record, "name->ip_description": "Pump"}
+    damaged = {k: v for k, v in {**record, "name": "T2"}.items() if k != field}
+    reply([record, damaged])
+
+    def tags_read() -> set:
+        result = client.read(["T1", "T2"], include=IncludeFields.ALL, output=output, **kwargs)
+        if isinstance(result, list):
+            return {row["tag"] for row in result}
+        return {"T1", "T2"} & set(result.columns)
+
+    if outcome == "raises":
+        with pytest.raises(AspenSqlError, match="record without"):
+            tags_read()
+        return
+    assert tags_read() == ({"T1", "T2"} if outcome == "read" else {"T1"})
+    assert ("No data for T2" in caplog.messages) is (outcome == "no data")
+
+
+@pytest.mark.parametrize("without", [{}, {"avg": None}])
+def test_period_without_a_value(reply, client, caplog, without):
+    """A missing field is the same as null."""
+    empty = {"ts": "2025-01-01T00:30:00Z", "name": "T1", **without}
+    reply([empty, average()])
+    assert [record["value"] for record in client.read(["T1"], **AVG)] == [1.5]
+    assert caplog.messages == ["Skipped 1 record(s) without a value for T1"]
+
+
+@pytest.mark.parametrize(("kwargs", "row"), READS[1:])
+def test_no_record_has_a_value(reply, client, caplog, kwargs, row):
+    reply([{k: v for k, v in row(name).items() if k in ("ts", "name")} for name in ("T1", "T2")])
+    assert client.read(["T1", "T2"], **kwargs) == []
+    assert caplog.messages == ["No data for T1, T2"]
 
 
 def test_nested_status(reply, client):
@@ -172,6 +236,17 @@ class TestResultSets:
         reply({"data": [{"cols": COLS, "rows": [{"fld": FIELDS}]}]})
         assert [record["value"] for record in client.read(["T1"], **AVG)] == [1.5]
 
+    def test_row_without_a_value(self, reply, client, caplog):
+        """The column is declared, so the row has no value for it."""
+        reply({"data": [{"cols": COLS, "rows": [{"fld": FIELDS[:2]}, {"fld": FIELDS}]}]})
+        assert [record["value"] for record in client.read(["T1"], **AVG)] == [1.5]
+        assert caplog.messages == ["Skipped 1 record(s) without a value for T1"]
+
+    def test_undeclared_value_column(self, reply, client):
+        reply({"data": [{"cols": COLS[:2], "rows": [{"fld": FIELDS}]}]})
+        with pytest.raises(AspenSqlError, match="no column 'avg', columns"):
+            client.read(["T1"], **AVG)
+
     @pytest.mark.parametrize(
         "result_set",
         [
@@ -202,7 +277,8 @@ class TestDescriptionSearch:
             ["text"],
             [{"no_fld": 1}],
             [{"fld": None}],
-            [{"fld": [{"i": 0, "v": "T1"}]}],
+            [{"fld": []}],
+            [{"fld": [{"i": 1, "v": "Pump"}]}],
             [{"fld": ["T1", "Pump"]}],
             [{"fld": [{"i": 0, "v": None}, {"i": 1, "v": "Pump"}]}],
         ],
@@ -216,6 +292,27 @@ class TestDescriptionSearch:
         reply(DEEP)
         with pytest.raises(AspenSqlError, match="Unexpected SQL"):
             client.search(description="pump")
+
+    def test_row_with_only_a_name(self, reply, client):
+        """It is a tag without a description, and the others keep theirs."""
+        named = {"fld": [{"i": 0, "v": "T1"}, {"i": 1, "v": "Pump"}]}
+        reply({"data": [{"rows": [{"fld": [{"i": 0, "v": "T2"}]}, named]}]})
+        found = [{"name": "T2", "description": ""}, {"name": "T1", "description": "Pump"}]
+        assert client.search(description="*", include=IncludeFields.DESCRIPTION) == found
+        assert client.search(description="pump") == ["T1"]
+
+    def test_only_a_name_in_a_search_by_name(self, mock_api, client, caplog):
+        tags = {"data": {"tags": [{"t": "T1"}, {"t": "T2"}]}}
+        mock_api.get(f"{BASE_URL}/Browse").mock(return_value=httpx.Response(200, json=tags))
+        named = {"fld": [{"i": 0, "v": "T1"}, {"i": 1, "v": "Pump"}]}
+        rows = [named, {"fld": [{"i": 0, "v": "T2"}]}]
+        reply = httpx.Response(200, json={"data": [{"rows": rows}]})
+        mock_api.post(f"{BASE_URL}/SQL").mock(return_value=reply)
+        assert client.search("T*", include=IncludeFields.DESCRIPTION) == [
+            {"name": "T1", "description": "Pump"},
+            {"name": "T2", "description": ""},
+        ]
+        assert not caplog.messages
 
 
 class TestBrowse:

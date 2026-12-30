@@ -32,6 +32,8 @@ logger = get_logger("aspy21.client")
 
 # Most tags one search asks the server for: Browse's default maximum
 SEARCH_TAG_CAP = 10_000
+# Tags asked for beyond max_tags: some of those found can have a name that cannot be read
+SPARE_TAGS = 100
 # Tag names per SQL query when fetching descriptions for tags found through Browse
 DESCRIPTION_CHUNK = 500
 
@@ -220,7 +222,8 @@ def _parse_rows(rows: list, kind: str) -> tuple[list[FoundTag], int, int]:
         and the number of descriptions that are not text (read as "", like a missing one)
 
     Raises:
-        AspenSqlError: If a row does not have the expected structure, or if no row has a name
+        AspenSqlError: If a row does not have the expected structure, or if no row has a name.
+            A row with nothing but a name is a tag without a description
     """
     found: list[FoundTag] = []
     nameless = blank_descriptions = 0
@@ -228,14 +231,16 @@ def _parse_rows(rows: list, kind: str) -> tuple[list[FoundTag], int, int]:
         fields = row.get("fld") if isinstance(row, dict) else None
         if (
             not isinstance(fields, list)
-            or len(fields) < 2
+            or not fields
             or not all(isinstance(field, dict) for field in fields[:2])
         ):
-            raise AspenSqlError(f"Unexpected {kind} response: row without 'fld' list of 2 fields")
-        if not isinstance(fields[0].get("v"), str):
+            raise AspenSqlError(f"Unexpected {kind} response: row without 'fld' list of fields")
+        # A single field with the index 1 is the description of a row without a name
+        only_description = len(fields) == 1 and fields[0].get("i") == 1
+        if only_description or not isinstance(fields[0].get("v"), str):
             nameless += 1
             continue
-        description = fields[1].get("v")
+        description = fields[1].get("v") if len(fields) > 1 else None
         if description is not None and not isinstance(description, str):
             blank_descriptions += 1
             description = None

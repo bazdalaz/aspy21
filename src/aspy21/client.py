@@ -41,7 +41,7 @@ from .log_text import get_logger, name_some, shorten
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
 from .retry import RETRY_STATUS_CODES, failure_reason, send
-from .search import SEARCH_TAG_CAP, SearchServer, add_descriptions, find_tags
+from .search import SEARCH_TAG_CAP, SPARE_TAGS, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
     check_bound,
@@ -1931,20 +1931,26 @@ class AspenClient:
         # Hybrid mode: limit is rows per tag; max_tags caps the tags read. The names come from
         # the cache like those of a search without start. read() caches the data and gets the
         # descriptions
-        found = self._list_tags(
+        max_tags = max_tags or SEARCH_TAG_CAP
+        names = self._list_tags(
             tag,
             description,
             case_sensitive=case_sensitive,
-            limit=max_tags or SEARCH_TAG_CAP,
+            # A few more than needed, as names that cannot be read do not count
+            limit=max(max_tags, min(max_tags + SPARE_TAGS, SEARCH_TAG_CAP)),
             with_descriptions=False,
             call_auth=call_auth,
         )
-        unreadable = [name for name in found if "]]>" in name]
+        found: list[str] = []
+        unreadable: list[str] = []
+        for name in names:
+            if len(found) == max_tags:
+                break
+            (unreadable if "]]>" in name else found).append(name)
         if unreadable:
             logger.warning(
                 f"Not read, as a query cannot hold ']]>' in a tag name: {name_some(unreadable)}"
             )
-            found = [name for name in found if "]]>" not in name]
         if not found:
             from .readers.formatter import empty_result
 

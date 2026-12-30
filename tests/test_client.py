@@ -1615,7 +1615,7 @@ def test_search_hybrid_max_tags_caps_tags_read(mock_api):
     with _search_client() as c:
         c.search("FIC*", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=2)
 
-    assert "max=2&" in str(browse.calls.last.request.url)
+    assert "max=102&" in str(browse.calls.last.request.url)
     body = " ".join(call.request.content.decode() for call in sql.calls)
     assert "FIC101" in body and "FIC102" in body and "FIC103" not in body
 
@@ -1669,7 +1669,7 @@ def test_search_max_tags_accepts_whole_number_float(mock_api):
     with _search_client() as c:
         c.search("FIC*", start="2025-01-01 00:00:00", end="2025-01-01 01:00:00", max_tags=2.0)
 
-    assert "max=2&" in str(browse.calls.last.request.url)
+    assert "max=102&" in str(browse.calls.last.request.url)
     body = " ".join(call.request.content.decode() for call in sql.calls)
     assert "FIC102" in body and "FIC103" not in body
 

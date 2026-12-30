@@ -98,9 +98,10 @@ def _remove_queries(exc: httpx.HTTPStatusError) -> None:
     They can hold a key from the default params of the client, or a login ticket.
     """
     text = str(exc)
-    for url in (exc.response.headers.get("location"), str(exc.request.url)):
-        if url:
-            text = text.replace(url, _without_query(url))
+    urls = {exc.response.headers.get("location", ""), str(exc.request.url)} - {""}
+    # The longer one first: the other can be a part of it, and would leave the rest of its query
+    for url in sorted(urls, key=len, reverse=True):
+        text = text.replace(url, _without_query(url))
     exc.args = (text,)
 
 

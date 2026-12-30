@@ -54,6 +54,36 @@ def test_search_reads_the_other_tags(mock_api, client, caplog, by_description, r
     assert caplog.messages == ["Not read, as a query cannot hold ']]>' in a tag name: A]]>B"]
 
 
+@pytest.mark.usefixtures("definitions_known")
+@pytest.mark.parametrize("by_description", [False, True])
+@pytest.mark.parametrize(("max_tags", "read"), [(1, ["B"]), (2, ["B", "C"])])
+def test_such_names_do_not_count_as_max_tags(
+    mock_api, client, caplog, by_description, max_tags, read
+):
+    """The server is asked once, for a few names more."""
+    names = ["A]]>", "B", "C", "D]]>"]
+
+    def search(request: httpx.Request) -> httpx.Response:
+        return found(names[: int(request.url.params["max"])])
+
+    rows = [{"ts": "2025-01-01T01:00:00Z", "name": name, "avg": 1.5} for name in read]
+    replies = [httpx.Response(200, json=rows)]
+    if by_description:
+        replies.insert(0, found_by_description(names))
+    else:
+        mock_api.get(f"{BASE_URL}/Browse").mock(side_effect=search)
+    mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=replies)
+
+    description = "pump" if by_description else None
+    read_type = ReaderType.AVG
+    result = client.search(
+        "*", description=description, max_tags=max_tags, read_type=read_type, **SPAN
+    )
+    assert [record["tag"] for record in result] == read
+    assert len(mock_api.calls) == 2
+    assert caplog.messages == ["Not read, as a query cannot hold ']]>' in a tag name: A]]>"]
+
+
 @pytest.mark.parametrize("output", list(OutputFormat))
 def test_nothing_else_found(mock_api, client, caplog, output):
     """No data request is sent, and one warning names a few of the tags."""

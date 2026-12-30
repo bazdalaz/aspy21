@@ -128,14 +128,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after the row limit
 - A search pattern with thousands of `*` in a row is as fast as one with a single `*`
 - A reply that is not what IP.21 sends raises `AspenSqlError`, or `AspenBrowseError` for a search by
-  tag name: deeply nested JSON, rows that are not records or have no tag name, time or value field,
-  lists and objects in place of a value, and times that are none. Some of these raised
+  tag name: deeply nested JSON, rows that are not records or have no tag name or time, a table of
+  aggregates without the value column, lists and objects in place of a value, and times that are
+  none. A record of an aggregate or a current value that only lacks the value is still a missing
+  value, and the other tags are returned. Some of these replies raised
   `RecursionError` or `TypeError`, others were skipped with a warning or read as "no data", and a
   number as time gave a date in 1970
 - An error record between the rows of a reply raises `AspenSqlError`. Before, only the first and the
   last record were checked, and the other rows were returned and cached
 - `search()` with `start`: a tag found whose name holds `]]>` is left out with one warning that names
-  it, and the other tags are read. The whole call raised `ValueError`
+  it, and the other tags are read. The whole call raised `ValueError`. Such a name does not count as
+  one of `max_tags`: with a `max_tags` below 10,000 the server is asked for up to 100 names more
+- `search()` by description: a row with a tag name and nothing else is a tag without a description.
+  It was skipped
 - Log messages are always one line: line breaks and control characters in tag names, patterns and
   text of the server are escaped. Names and patterns are cut to 256 characters, except at `DEBUG`
 - A warning about tag descriptions or definitions that could not be read gives the HTTP status or the

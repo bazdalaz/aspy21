@@ -109,7 +109,8 @@ These rules hold for `tag` and `description`:
   case, a pattern in another case than the stored text finds nothing
 - In hybrid mode `limit` is the number of rows read per tag (default 10,000, while `read()`
   defaults to 100,000) and no longer caps the tags read: pass `max_tags` for that (default:
-  up to 10,000 tags)
+  up to 10,000 tags). A tag whose name holds `]]>` cannot be read: it is left out with a warning
+  and does not count as one of them
 - The limit of 10,000 tags under [Exact matches](#exact-matches) also applies when the server
   matches more than the pattern and the client filters: a tag-name pattern with `?` (the Browse
   endpoint only knows `*`, so `?` is sent as `*`), a description pattern that does not start with

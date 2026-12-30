@@ -198,13 +198,10 @@ class SqlSnapshotResponseParser(ResponseParser):
             tag_name = requested.get(tag_key(_record_name(record)))
             if not tag_name:
                 continue
-            if "name->ip_input_value" not in record:
-                raise AspenSqlError(
-                    f"Unexpected snapshot SQL response: record without a value for {tag_name}, "
-                    f"fields {list(record)}"
-                )
             _check_values(record.values(), "a field", tag_name)
-            values[tag_name] = record["name->ip_input_value"]
+            # A record without the field is a tag without a value: it must not cost the others
+            if "name->ip_input_value" in record:
+                values[tag_name] = record["name->ip_input_value"]
 
             # Extract description
             if record.get("name->ip_description") is not None:
@@ -427,6 +424,11 @@ class SqlAggregatesResponseParser(ResponseParser):
                 column, name = (col.get("i"), col.get("n")) if isinstance(col, dict) else (0, 0)
                 if isinstance(column, int) and isinstance(name, str):
                     col_map[column] = name
+            if not {value_column, f"ip_{value_column}"} & set(col_map.values()):
+                raise AspenSqlError(
+                    f"Unexpected aggregates response: no column '{value_column}', "
+                    f"columns {list(col_map.values())[:10]}"
+                )
 
             # Convert rows to list of dicts
             for row in rows:
@@ -466,12 +468,6 @@ class SqlAggregatesResponseParser(ResponseParser):
             if key not in tag_descriptions and desc_field:
                 tag_descriptions[key] = desc_field or ""
 
-        # One tag can have no value at all, but then the field is there and null
-        if not any(value_column in r or f"ip_{value_column}" in r for r in records):
-            raise AspenSqlError(
-                f"Unexpected aggregates response: no field '{value_column}', "
-                f"fields {list(records[0])[:10]}"
-            )
         logger.debug(f"Grouped records into {len(tag_records)} tags")
 
         # Build DataFrame for each tag
@@ -509,7 +505,7 @@ class SqlAggregatesResponseParser(ResponseParser):
                         f"fields {list(record)[:10]}"
                     )
 
-                # Value column might have prefix
+                # Value column might have prefix. A missing field is a missing value, like null
                 value = _first_not_none(record, value_column, f"ip_{value_column}")
                 if value is None:
                     no_value_count += 1

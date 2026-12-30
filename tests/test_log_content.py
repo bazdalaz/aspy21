@@ -9,6 +9,7 @@ import pytest
 
 from aspy21 import AspenClient, IncludeFields, ReaderType
 from aspy21.log_text import get_logger, shorten
+from aspy21.retry import send
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 SPAN = {"start": "2025-01-01 00:00:00", "end": "2025-01-01 01:00:00"}
@@ -141,3 +142,34 @@ def test_message_with_arguments_and_surrogate(caplog):
     assert get_logger("aspy21.client").filters == logger.filters
     logger.warning("%s and %d", "a\nb\ud800", 5)
     assert caplog.messages == ["a\\nb\\ud800 and 5"]
+
+
+REQUEST = f"{BASE_URL}/Browse?dataSource=D&apikey={KEY}"
+
+
+@pytest.mark.parametrize(
+    ("location", "shown"),
+    [
+        (f"{BASE_URL}/Browse?dataSource=D", f"{BASE_URL}/Browse"),
+        (f"{BASE_URL}/Browse", f"{BASE_URL}/Browse"),
+        (REQUEST, f"{BASE_URL}/Browse"),
+        (f"{REQUEST}&ticket={TICKET}", f"{BASE_URL}/Browse"),
+        (f"/login?ticket={TICKET}", "/login"),
+        ("/ProcessData/AtProcessDataREST.dll/Browse?dataSource=D", None),
+        (f"?dataSource=D&apikey={KEY}", ""),
+        ("Browse", "Browse"),
+        ("", None),
+    ],
+)
+def test_error_text_of_a_redirect(mock_api, location, shown):
+    """Either URL can be a part of the other."""
+    mock_api.get(url__startswith=BASE_URL).mock(
+        return_value=httpx.Response(302, headers={"location": location})
+    )
+    with httpx.Client() as http, pytest.raises(httpx.HTTPStatusError) as caught:
+        send(http, "GET", REQUEST, retries=0)
+    text = str(caught.value)
+    assert f"for url '{BASE_URL}/Browse'\n" in text
+    assert not any(secret in text for secret in (KEY, TICKET, "dataSource"))
+    if shown is not None:
+        assert f"Redirect location: '{shown}'" in text
