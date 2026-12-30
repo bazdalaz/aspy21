@@ -24,6 +24,7 @@ SPAN = {"start": "2025-01-01 00:00:00", "end": "2025-01-01 01:00:00"}
 RAW = {**SPAN, "read_type": ReaderType.RAW}
 AVG = {**SPAN, "read_type": ReaderType.AVG}
 ERROR = {"AtPD_ErrorCode": -1, "AtPD_ErrorString": "Cannot read disk history"}
+# Python before 3.14 cannot decode this, later versions can
 DEEP = "[" * 100_000 + "]" * 100_000
 
 
@@ -75,7 +76,7 @@ def client():
 class TestReads:
     def test_deep_nesting(self, reply, client, kwargs, row):
         reply(DEEP)
-        with pytest.raises(AspenSqlError, match="nested too deeply"):
+        with pytest.raises(AspenSqlError, match="Unexpected SQL"):
             client.read(["T1"], **kwargs)
 
     @pytest.mark.parametrize("other", [None, "text", 7, ["T1", 1.5]])
@@ -213,7 +214,7 @@ class TestDescriptionSearch:
 
     def test_deep_nesting(self, reply, client):
         reply(DEEP)
-        with pytest.raises(AspenSqlError, match="nested too deeply"):
+        with pytest.raises(AspenSqlError, match="Unexpected SQL"):
             client.search(description="pump")
 
 
@@ -227,7 +228,7 @@ class TestBrowse:
             {"data": {"result": "ok"}},
             {"data": {"tags": None}},
             {"data": {"tags": [{"t": None}, {"name": "T1"}]}},
-            DEEP,
+            pytest.param(DEEP, id="deep"),
         ],
     )
     @pytest.mark.parametrize("hybrid", [False, True])

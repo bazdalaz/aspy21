@@ -74,7 +74,7 @@ def _to_datetimes(values: list) -> pd.DatetimeIndex | list:
             time = pd.to_datetime(value)
         except (ValueError, OverflowError):
             time = pd.NaT
-        if pd.isna(time):
+        if time is pd.NaT:
             raise AspenSqlError(f"Unexpected SQL response: {value[:50]!r} is not a timestamp")
         parsed.append(time)
     return parsed
