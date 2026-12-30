@@ -167,7 +167,7 @@ def test_error_text_of_a_redirect(mock_api, location, shown):
         return_value=httpx.Response(302, headers={"location": location})
     )
     with httpx.Client() as http, pytest.raises(httpx.HTTPStatusError) as caught:
-        send(http, "GET", REQUEST, retries=0)
+        send(http, "GET", REQUEST, retries=0, auth=httpx.Auth())
     text = str(caught.value)
     assert f"for url '{BASE_URL}/Browse'\n" in text
     assert not any(secret in text for secret in (KEY, TICKET, "dataSource"))

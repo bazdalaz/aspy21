@@ -119,7 +119,7 @@ def _status_column(values: list) -> Any:
     return values
 
 
-def _record_list(response: object, kind: str) -> list:
+def record_list(response: object, kind: str) -> list:
     """Return response as a list of records (response="Record"), else raise AspenSqlError.
 
     An empty list is a well-formed "no data" response; any other shape is unexpected and
@@ -184,7 +184,7 @@ class SqlSnapshotResponseParser(ResponseParser):
             Tuple of (DataFrame with single row, tag descriptions dict). A status column
             is named StatusKey(tag)
         """
-        response = _record_list(response, "snapshot")
+        response = record_list(response, "snapshot")
         if not response:
             logger.debug("No data in snapshot SQL response")
             return pd.DataFrame(), {}
@@ -241,7 +241,7 @@ class SqlHistoryResponseParser(ResponseParser):
 
     def parse(
         self,
-        response: object,
+        response: list,
         tag_names: list[str],
         include_status: bool,
         max_rows: int,
@@ -252,13 +252,12 @@ class SqlHistoryResponseParser(ResponseParser):
             response: SQL query response, a list of records
             tag_names: List of tag names to extract
             include_status: Whether to include status column
-            max_rows: Maximum rows per tag (0 = unlimited)
+            max_rows: Maximum rows per tag
 
         Returns:
             Tuple of (list of DataFrames, tag descriptions dict). A status column is
             named StatusKey(tag)
         """
-        response = _record_list(response, "history")
         if not response:
             logger.debug("No data in SQL response")
             return [], {}
@@ -289,10 +288,8 @@ class SqlHistoryResponseParser(ResponseParser):
             if tag_key(name) in tag_descriptions
         }
         for tag_name in tag_names:
-            records = tag_records.get(tag_key(tag_name), [])
-            if max_rows > 0:
-                # The first max_rows records, as a query for this tag alone returns them
-                records = records[:max_rows]
+            # The first max_rows records, as a query for this tag alone returns them
+            records = tag_records.get(tag_key(tag_name), [])[:max_rows]
 
             if not records:
                 continue
@@ -334,22 +331,7 @@ class SqlAggregatesResponseParser(ResponseParser):
 
     def parse(
         self,
-        response: object,
-        tag_names: list[str],
-        value_column: str,  # "min", "max", "avg", or "rng"
-        max_rows: int,
-    ) -> tuple[list[pd.DataFrame], dict[str, str]]:
-        """Parse SQL aggregates response (see parse_counted).
-
-        Returns:
-            Tuple of (list of DataFrames, dict of tag descriptions)
-        """
-        frames, descriptions, _ = self.parse_counted(response, tag_names, value_column, max_rows)
-        return frames, descriptions
-
-    def parse_counted(
-        self,
-        response: object,
+        response: list,
         tag_names: list[str],
         value_column: str,  # "min", "max", "avg", or "rng"
         max_rows: int,
@@ -357,10 +339,10 @@ class SqlAggregatesResponseParser(ResponseParser):
         """Parse SQL aggregates response, counting the records returned per tag.
 
         Args:
-            response: SQL query response (can be dict with "data" wrapper or list of records)
+            response: SQL query response, a list of records
             tag_names: List of tag names to extract
             value_column: Name of the value column (min, max, avg, or rng)
-            max_rows: Maximum rows per tag (0 = unlimited)
+            max_rows: Maximum rows per tag
 
         Returns:
             Tuple of (list of DataFrames, dict of tag descriptions, records per tag). The
@@ -375,89 +357,15 @@ class SqlAggregatesResponseParser(ResponseParser):
             f"Parsing aggregates response for {len(tag_names)} tag(s), column {value_column}"
         )
 
-        if isinstance(response, list) and not response:
-            # An empty dict is not a "no data" response: it is checked below and raised
+        if not response:
             logger.debug("Empty SQL aggregates response")
             return [], {}, {}
-
-        # Handle SQL response format: {"data": [{"cols": [...], "rows": [...]}]}
-        records = []
-        if isinstance(response, dict):
-            # A malformed response is an error, not "no data"
-            if "data" not in response:
-                keys = list(response.keys())
-                raise AspenSqlError(f"Unexpected aggregates response: no 'data' field, keys {keys}")
-
-            data_array = response["data"]
-
-            if not isinstance(data_array, list):
-                kind = type(data_array).__name__
-                raise AspenSqlError(f"Unexpected aggregates response: 'data' is {kind}")
-            if not data_array:
-                logger.debug("Empty 'data' array in SQL aggregates response")
-                return [], {}, {}
-
-            # Get first result set
-            result_set = data_array[0]
-
-            if not isinstance(result_set, dict):
-                kind = type(result_set).__name__
-                raise AspenSqlError(f"Unexpected aggregates response: result set is {kind}")
-
-            # Extract column definitions and row data
-            cols = result_set.get("cols", [])
-            rows = result_set.get("rows", [])
-            for name, items in (("cols", cols), ("rows", rows)):
-                if not isinstance(items, list):
-                    kind = type(items).__name__
-                    raise AspenSqlError(f"Unexpected aggregates response: '{name}' is {kind}")
-
-            logger.debug(f"Found {len(cols)} columns and {len(rows)} rows")
-
-            if not cols or not rows:
-                logger.debug("No columns or rows in SQL aggregates response")
-                return [], {}, {}
-
-            # Build column name mapping from index to name
-            col_map = {}
-            for col in cols:
-                column, name = (col.get("i"), col.get("n")) if isinstance(col, dict) else (0, 0)
-                if isinstance(column, int) and isinstance(name, str):
-                    col_map[column] = name
-            if not {value_column, f"ip_{value_column}"} & set(col_map.values()):
-                raise AspenSqlError(
-                    f"Unexpected aggregates response: no column '{value_column}', "
-                    f"columns {list(col_map.values())[:10]}"
-                )
-
-            # Convert rows to list of dicts
-            for row in rows:
-                fields = row.get("fld") if isinstance(row, dict) else None
-                if not isinstance(fields, list):
-                    raise AspenSqlError("Unexpected aggregates response: row without 'fld' list")
-                records.append(
-                    {
-                        col_map[field["i"]]: field["v"]
-                        for field in fields
-                        if isinstance(field, dict)
-                        and isinstance(field.get("i"), int)
-                        and "v" in field
-                        and field["i"] in col_map
-                    }
-                )
-            logger.debug(f"Extracted {len(records)} records from SQL response")
-
-        elif isinstance(response, list):
-            records = response
-        else:
-            kind = type(response).__name__
-            raise AspenSqlError(f"Unexpected aggregates response type: {kind}")
 
         # Group records by tag name
         tag_records: dict[str, list[dict]] = defaultdict(list)
         tag_descriptions: dict[str, str] = {}
 
-        for record in records:
+        for record in response:
             # Tag name might be in different fields depending on query structure
             key = tag_key(_record_name(record, "name", "ip_tag_name"))
 
@@ -485,9 +393,8 @@ class SqlAggregatesResponseParser(ResponseParser):
         for tag_name in tag_names:
             records_for_tag = tag_records.get(tag_key(tag_name), [])
             counts[tag_name] = len(records_for_tag)
-            if max_rows > 0:
-                # The first max_rows records, as a query for this tag alone returns them
-                records_for_tag = records_for_tag[:max_rows]
+            # The first max_rows records, as a query for this tag alone returns them
+            records_for_tag = records_for_tag[:max_rows]
 
             if not records_for_tag:
                 continue

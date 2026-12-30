@@ -12,10 +12,15 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+from pandas.api.typing import NaTType
 
 from .auth import _object_token
 
 T = TypeVar("T")
+
+# A start or end, for type checkers. NaT itself raises ValueError, but to pandas the type of
+# pd.Timestamp("2025-01-31") is Timestamp | NaTType
+TimeValue = str | date | NaTType
 
 
 def chunked(iterable: Iterable[T], size: int) -> Iterable[list[T]]:
@@ -222,7 +227,7 @@ def repeated_hour(
     return start, start + (second - first)
 
 
-def check_bound(value: str | date, server_tz: str | tzinfo | None, name: str) -> None:
+def check_bound(value: TimeValue, server_tz: str | tzinfo | None, name: str) -> None:
     """Raise ValueError for a timezone-aware bound of a read in the repeated autumn hour.
 
     A query has wall-clock times only, and IP.21 takes one that occurs twice as the first of
@@ -243,7 +248,7 @@ def check_bound(value: str | date, server_tz: str | tzinfo | None, name: str) ->
 
 
 def server_time_given(
-    value: str | date, server_tz: str | tzinfo | None, name: str = "time"
+    value: TimeValue, server_tz: str | tzinfo | None, name: str = "time"
 ) -> pd.Timestamp:
     """Return the server time that a time argument names, also if clocks skipped it.
 
@@ -273,7 +278,7 @@ def server_time_given(
 
 
 def to_server_time(
-    value: str | date, server_tz: str | tzinfo | None, name: str = "time"
+    value: TimeValue, server_tz: str | tzinfo | None, name: str = "time"
 ) -> pd.Timestamp:
     """Return the server time to send for a time argument (see server_time_given()).
 

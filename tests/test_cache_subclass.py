@@ -45,7 +45,7 @@ class OwnCache(AspenCache):
             del self.stored[key]
         return len(keys)
 
-    def get_stats(self) -> dict[str, Any]:
+    def get_stats(self) -> Any:
         return {"size": len(self.stored)}
 
     @staticmethod

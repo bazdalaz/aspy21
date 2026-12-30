@@ -36,7 +36,11 @@ def raw_browse_entries(client: AspenClient, datasource: str, pattern: str) -> li
     params = {"dataSource": datasource, "tag": pattern, "max": 1000, "getTrendable": 0}
     query = urllib.parse.urlencode(params, safe="*", quote_via=urllib.parse.quote)
     response = send(
-        client._client, "GET", f"{client.base_url}/Browse?{query}", retries=client.retries
+        client._client,
+        "GET",
+        f"{client.base_url}/Browse?{query}",
+        retries=client.retries,
+        auth=client._call_auth()[0],
     )
     data = response.json()
     tags = data.get("data", {}).get("tags", []) if isinstance(data, dict) else []

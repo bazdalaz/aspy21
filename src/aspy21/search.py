@@ -24,13 +24,14 @@ from .query_builder import (
     effective_pattern,
     pattern_matcher,
 )
-from .retry import failure_reason, send
+from .retry import failure_reason, post_sql, send
 from .utils import chunked, tag_key
 
 # These requests are part of search(): their messages carry the name of the client
 logger = get_logger("aspy21.client")
 
-# Most tags one search asks the server for: Browse's default maximum
+# Tags to ask for where a small limit could cut off the wanted ones, and the most that a search
+# with start reads: Browse's default maximum
 SEARCH_TAG_CAP = 10_000
 # Tags asked for beyond max_tags: some of those found can have a name that cannot be read
 SPARE_TAGS = 100
@@ -81,15 +82,7 @@ class SearchServer:
 
     def post_sql(self, xml: str) -> httpx.Response:
         """Send a query to the SQL endpoint, repeating it after transient failures."""
-        return send(
-            self.http_client,
-            "POST",
-            self.sql_url,
-            retries=self.retries,
-            auth=self.auth,
-            content=xml,
-            headers={"Content-Type": "text/xml"},
-        )
+        return post_sql(self.http_client, self.base_url, xml, retries=self.retries, auth=self.auth)
 
 
 def find_tags(

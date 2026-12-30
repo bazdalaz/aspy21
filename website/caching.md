@@ -222,8 +222,13 @@ with AspenClient(base_url=url, auth=auth, datasource="IP21", cache=True) as clie
 - `max_size` (default 1000) limits the number of entries, and `max_bytes` (default 512 MiB)
   the memory they take together. The least recently used entries are evicted to stay within
   both. `max_bytes=None` turns the memory limit off
-- A result larger than `max_bytes` is returned but not cached
+- A result larger than `max_bytes` is returned but not cached. This is logged at `DEBUG`
 - Sizes are estimates: large results are measured from a sample, to which text values over 1 kB are
   added. As a guide, 100,000 JSON
-  records take about 28 MB, and the same values in a DataFrame of 6 tags about 1 MB
+  records take about 28 MB, and the same values in a DataFrame of 6 tags with equal times (INT)
+  about 1 MB
+- A DataFrame of RAW history is larger, see
+  [Memory for many tags](reading.md#memory-for-many-tags): 100,000 values with different times take
+  about 6 MB for 6 tags and 81 MB for 100 tags. With 260 tags of 1,000 values each it is larger than
+  the default `max_bytes`, so it is never cached
 - Expired entries are removed with the next read or search

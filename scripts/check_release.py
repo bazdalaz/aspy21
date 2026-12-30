@@ -1489,7 +1489,8 @@ def section_errors(ctx: Context) -> None:
         query = f"dataSource={quote(NO_SUCH_DATASOURCE)}&tag=*&max=1&getTrendable=0"
         url = f"{ctx.client.base_url}/Browse?{query}"
         try:
-            response = send(ctx.client._client, "GET", url, retries=ctx.client.retries)
+            client, auth = ctx.client, ctx.client._call_auth()[0]
+            response = send(client._client, "GET", url, retries=client.retries, auth=auth)
         except httpx.HTTPStatusError as e:  # an HTTP status is an answer here
             response = e.response
         r.info(

@@ -419,27 +419,6 @@ class TestReReadRounds:
                 assert values == list(range(min(size, limit)))
 
 
-def test_history_reader_without_limit_sends_one_query(mock_api):
-    """max_rows=0 (no limit) keeps the single query; read() itself requires limit >= 1."""
-    from aspy21.readers import SqlHistoryReader
-
-    route = mock_api.post(f"{BASE_URL}/SQL").mock(side_effect=history_server({"A": 40, "B": 30}))
-    with httpx.Client() as http:
-        frames, _ = SqlHistoryReader(BASE_URL, "IP21", http).read(
-            ["A", "B"],
-            start="2025-01-01 00:00:00",
-            end="2025-01-01 12:00:00",
-            interval=None,
-            read_type=ReaderType.RAW,
-            include_status=False,
-            max_rows=0,
-            with_description=False,
-        )
-
-    assert [len(frame) for frame in frames] == [40, 30]
-    assert route.call_count == 1
-
-
 ALICE = httpx.BasicAuth("alice", "a")
 BOB = httpx.BasicAuth("bob", "b")
 

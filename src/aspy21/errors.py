@@ -20,7 +20,11 @@ class AspenError(ValueError):
 
 
 class AspenSqlError(AspenError):
-    """Raised when the IP.21 SQL endpoint reports an error (reads, description search)."""
+    """Raised when the IP.21 SQL endpoint reports an error.
+
+    Every request but a search by tag name goes to it. Also raised when a SQL response does not
+    have the expected structure.
+    """
 
 
 class AspenBrowseError(AspenError):

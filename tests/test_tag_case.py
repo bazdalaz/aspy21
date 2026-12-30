@@ -32,7 +32,7 @@ def test_history_matches_tag_case_insensitively(caplog):
 
     with caplog.at_level(logging.WARNING):
         frames, descriptions = SqlHistoryResponseParser().parse(
-            response, ["tag1.pv"], include_status=False, max_rows=0
+            response, ["tag1.pv"], include_status=False, max_rows=1000
         )
 
     assert len(frames) == 1
@@ -47,7 +47,7 @@ def test_history_same_tag_in_two_spellings():
     response = [history_record("2025-01-01T00:00:00Z", 1)]
 
     frames, _ = SqlHistoryResponseParser().parse(
-        response, ["tag1.pv", "TAG1.PV"], include_status=False, max_rows=0
+        response, ["tag1.pv", "TAG1.PV"], include_status=False, max_rows=1000
     )
 
     assert [list(frame.columns) for frame in frames] == [["tag1.pv"], ["TAG1.PV"]]
@@ -78,8 +78,8 @@ def test_aggregates_match_tag_case_insensitively():
         {"name": "TAG2.PV", "ts": "2025-01-01T01:00:00Z", "avg": 4.5, "ip_description": "T"}
     ]
 
-    frames, descriptions = SqlAggregatesResponseParser().parse(
-        response, ["tag2.pv"], value_column="avg", max_rows=0
+    frames, descriptions, _ = SqlAggregatesResponseParser().parse(
+        response, ["tag2.pv"], value_column="avg", max_rows=1000
     )
 
     assert len(frames) == 1

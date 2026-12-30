@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import numbers
+from collections.abc import Iterator
+from typing import Literal, Protocol
 
 from .log_text import get_logger
 from .query_builder import MAX_NAME_LENGTH
@@ -11,6 +13,24 @@ from .utils import tag_key
 
 # The checks are part of read() and search(): their messages carry the name of the client
 logger = get_logger("aspy21.client")
+
+
+class _Names(Protocol):
+    """A collection of texts: list, tuple, set, pandas Index or Series, numpy array.
+
+    Not a string: that can only be asked for text it contains, not for any object.
+    """
+
+    def __iter__(self) -> Iterator[str]: ...
+
+    def __contains__(self, item: object, /) -> bool: ...
+
+
+# Types of arguments, for type checkers. The names are the values of the enums
+TagNames = _Names | Iterator[str]
+ReadTypeName = Literal["RAW", "INT", "SNAPSHOT", "MIN", "MAX", "AVG", "RNG"]
+IncludeName = Literal["NONE", "STATUS", "DESCRIPTION", "ALL"]
+OutputName = Literal["JSON", "DATAFRAME"]
 
 
 def _whole_number(value: object) -> int | None:

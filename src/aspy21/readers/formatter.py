@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from abc import ABC, abstractmethod
 from datetime import tzinfo
 from itertools import accumulate, pairwise
 from typing import Any, cast
@@ -512,12 +511,8 @@ def empty_result(server_tz: str | tzinfo | None, *, with_description: bool = Fal
     return result
 
 
-class OutputFormatter(ABC):
-    """Abstract base class for output formatting strategies.
-
-    Each formatter implements a specific strategy for formatting data
-    (e.g., DataFrame, JSON) with various options (status, description).
-    """
+class OutputFormatter:
+    """Base class of the output formats, with the options they share."""
 
     def __init__(self, include_status: bool, with_description: bool):
         """Initialize formatter with configuration options.
@@ -528,24 +523,6 @@ class OutputFormatter(ABC):
         """
         self.include_status = include_status
         self.with_description = with_description
-
-    @abstractmethod
-    def format(
-        self,
-        df: pd.DataFrame,
-        tags: list[str],
-        tag_descriptions: dict[str, str],
-    ) -> pd.DataFrame | list[dict]:
-        """Format the merged DataFrame into the desired output format.
-
-        Args:
-            df: Merged DataFrame with all tag data
-            tags: List of requested tag names
-            tag_descriptions: Dictionary of tag descriptions
-
-        Returns:
-            Formatted output (DataFrame or list of dictionaries)
-        """
 
 
 class DataFrameFormatter(OutputFormatter):
@@ -631,24 +608,6 @@ class JsonFormatter(OutputFormatter):
 
     Converts DataFrames to a list of dictionaries with one record per tag per timestamp.
     """
-
-    def format(
-        self,
-        df: pd.DataFrame,
-        tags: list[str],
-        tag_descriptions: dict[str, str],
-    ) -> list[dict]:
-        """Convert DataFrame to JSON list format.
-
-        Args:
-            df: DataFrame with tag data
-            tags: List of requested tag names
-            tag_descriptions: Dictionary of tag descriptions
-
-        Returns:
-            List of dictionaries with timestamp, tag, value, and optional fields
-        """
-        return self.format_frames([df], tags, tag_descriptions)
 
     def format_frames(
         self,

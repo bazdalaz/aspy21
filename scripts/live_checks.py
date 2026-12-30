@@ -22,9 +22,7 @@ import httpx
 import pandas as pd
 from dotenv import load_dotenv
 
-import aspy21.client as client_module
-from aspy21 import AspenClient, AspenError, configure_logging, query_builder
-from aspy21.readers import base_reader
+from aspy21 import AspenClient, AspenError, configure_logging, query_builder, retry
 from aspy21.retry import send
 from aspy21.utils import check_timezone, tag_key
 
@@ -698,6 +696,7 @@ def post_sql(client: AspenClient, xml: str) -> httpx.Response:
         "POST",
         f"{client.base_url}/SQL",
         retries=client.retries,
+        auth=client._call_auth()[0],
         content=xml,
         headers={"Content-Type": "text/xml"},
     )
@@ -716,7 +715,7 @@ def raw_sql(client: AspenClient, sql: str, mode: str = "Record") -> httpx.Respon
 
 @contextmanager
 def server_timer() -> Iterator[list[float]]:
-    """Add the time of each request, body included, to the yielded list."""
+    """Add the time of each SQL request, body included, to the yielded list."""
     seconds: list[float] = []
 
     def timed(original: Callable[..., Any]) -> Callable[..., Any]:
@@ -729,13 +728,10 @@ def server_timer() -> Iterator[list[float]]:
 
         return timed_send
 
-    # Readers send the data requests, the client the ones for definitions
-    modules = (base_reader, client_module)
-    originals = [module.send for module in modules]
-    for module, original in zip(modules, originals, strict=True):
-        module.send = timed(original)  # type: ignore[assignment]
+    # Every query goes through post_sql(), which calls send()
+    original = retry.send
+    retry.send = timed(original)  # type: ignore[assignment]
     try:
         yield seconds
     finally:
-        for module, original in zip(modules, originals, strict=True):
-            module.send = original  # type: ignore[assignment]
+        retry.send = original  # type: ignore[assignment]

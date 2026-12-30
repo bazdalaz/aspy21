@@ -40,7 +40,7 @@ from .errors import AspenSqlError, is_no_data_result, sql_response_json
 from .log_text import get_logger, name_some, shorten
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
-from .retry import RETRY_STATUS_CODES, failure_reason, send
+from .retry import RETRY_STATUS_CODES, failure_reason, post_sql
 from .search import SEARCH_TAG_CAP, SPARE_TAGS, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
@@ -57,19 +57,22 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from datetime import date, tzinfo
+    from datetime import tzinfo
     from typing import Self
 
     from httpx import Auth
 
+    from .arguments import IncludeName, OutputName, ReadTypeName, TagNames
+    from .cache import CacheStats
     from .readers.base_reader import BaseReader
+    from .utils import TimeValue
 
 logger = get_logger(__name__)
 
-# Cache operations used for read() results (see _determine_cache_operation)
 DEFAULT_TIMEOUT = 30.0  # seconds
 
-_READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates", "read_snapshot")
+# Cache operations of read() results
+_READ_CACHE_OPERATIONS = ("read_historical", "read_aggregates")
 
 # Longest time, in seconds, to cache a read without a value for one of its tags: the values
 # may arrive late, but a misspelt name must not repeat the request on every read
@@ -266,9 +269,10 @@ class AspenClient:
                   never appear in log messages or cache keys, and used as the tuple
                   when auth is not given (auth takes precedence, as in httpx). With a
                   provided http_client they are sent when it has no auth of its own.
-            timeout: Request timeout in seconds (default: 30.0). Each attempt to connect
-                takes at most 10 of them, so a server that cannot be reached is noticed
-                early. An httpx.Timeout or None (no limit) is used as given
+            timeout: Longest wait in seconds for each step of a request: connecting, sending,
+                and each part of the reply (default: 30.0). The whole request can take longer.
+                Each attempt to connect takes at most 10 of them, so a server that cannot be
+                reached is noticed early. An httpx.Timeout or None (no limit) is used as given
             verify_ssl: Whether to verify SSL certificates (default: True). Only True or
                 False: for a server with a company certificate see the last example
             datasource: IP.21 datasource name, e.g. "IP21". Required: read() and
@@ -445,12 +449,9 @@ class AspenClient:
         )
 
         reader_args = (self.base_url, self.datasource, self._client, self.server_timezone)
-        fallback_auth = self._fallback_auth
         self._readers = [
-            SnapshotReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
-            # Check aggregates before history
-            AggregatesReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
-            SqlHistoryReader(*reader_args, retries=self.retries, fallback_auth=fallback_auth),
+            reader(*reader_args, retries=self.retries)
+            for reader in (SnapshotReader, AggregatesReader, SqlHistoryReader)
         ]
 
         logger.info(f"Initialized AspenClient for {self.base_url}")
@@ -506,7 +507,7 @@ class AspenClient:
 
     @datasource.setter
     def datasource(self, value: str | None) -> None:
-        self._datasource = value or ""  # Empty string = use server default
+        self._datasource = value or ""  # read() and search() raise ValueError without one
         self._update_readers(datasource=self._datasource)
 
     @property
@@ -591,7 +592,7 @@ class AspenClient:
         if self._owns_client:
             self._client.close()
 
-    def _is_historical_data(self, end: str | None) -> bool:
+    def _is_historical_data(self, end: str) -> bool:
         """Check if the requested data is historical (in the past).
 
         Only historical data should be cached with long TTL, as it's immutable. Data
@@ -604,9 +605,6 @@ class AspenClient:
         Returns:
             True if data is definitely in the past, False otherwise
         """
-        if end is None:
-            return False
-
         try:
             end_dt = to_server_time(end, self.server_timezone)
             # IP.21 archives values late (store-and-forward, compression), so only
@@ -617,30 +615,9 @@ class AspenClient:
                 # them after a clock change. IP.21 takes an end that occurs twice as the first
                 end_dt = end_dt.tz_localize(self.server_timezone, ambiguous=True)
             return end_dt < current_time(self.server_timezone) - pd.Timedelta(seconds=margin)
-        except (ValueError, TypeError):
-            # If we can't parse, assume not historical to be safe
+        except ValueError:
+            # A margin of centuries goes back further than pandas can tell: nothing is final
             return False
-
-    def _determine_cache_operation(
-        self, read_type: ReaderType, start: str | None, end: str | None
-    ) -> str:
-        """Determine cache operation type based on read parameters.
-
-        Args:
-            read_type: Type of read operation
-            start: Start timestamp
-            end: End timestamp
-
-        Returns:
-            Cache operation string for TTL lookup
-        """
-        if start is None and end is None:
-            return "read_snapshot"
-
-        if read_type in (ReaderType.AVG, ReaderType.MIN, ReaderType.MAX, ReaderType.RNG):
-            return "read_aggregates"
-
-        return "read_historical"
 
     def _client_cache_identity(
         self, call_auth: tuple[Auth, str | None] | None = None, *, with_cookies: bool = True
@@ -728,13 +705,14 @@ class AspenClient:
             **self._client_cache_identity(call_auth),
         }
 
-    def get_cache_stats(self) -> dict | None:
+    def get_cache_stats(self) -> CacheStats | None:
         """Get cache statistics.
 
         Returns:
-            Dictionary with cache stats, or None if cache disabled: ``enabled``, ``size`` and
-            ``max_size`` (number of entries), ``bytes`` (their estimated memory) and
-            ``max_bytes``, ``hits``, ``misses``, ``total_requests`` and ``hit_rate_percent``
+            Dictionary with cache stats, or None for a client without a cache: ``enabled``,
+            ``size`` and ``max_size`` (number of entries), ``bytes`` (their estimated memory)
+            and ``max_bytes``, ``hits``, ``misses``, ``total_requests`` and
+            ``hit_rate_percent``
         """
         return self._cache.get_stats() if self._cache else None
 
@@ -760,9 +738,9 @@ class AspenClient:
 
     def invalidate_cache(
         self,
-        tags: list[str] | None = None,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        tags: TagNames | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
     ) -> int:
         """Invalidate specific cache entries.
 
@@ -827,8 +805,8 @@ class AspenClient:
     def _resolve_read_args(
         self,
         *,
-        start: str | date | None,
-        end: str | date | None,
+        start: TimeValue | None,
+        end: TimeValue | None,
         interval: float | None,
         limit: float,
         read_type: ReaderType,
@@ -912,56 +890,56 @@ class AspenClient:
     @overload
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: Literal[OutputFormat.DATAFRAME],
+        output: Literal[OutputFormat.DATAFRAME, "DATAFRAME"],
     ) -> pd.DataFrame: ...
 
     @overload
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: OutputFormat = OutputFormat.JSON,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict]: ...
 
     def read(
         self,
-        tags: list[str],
+        tags: TagNames,
         *,
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
         limit: float = 100_000,
-        output: OutputFormat = OutputFormat.JSON,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict]:
         """Read process data for multiple tags.
 
@@ -1134,13 +1112,13 @@ class AspenClient:
         self,
         tags: list[str],
         *,
-        start: str | date | None,
-        end: str | date | None,
+        start: TimeValue | None,
+        end: TimeValue | None,
         interval: float | None,
-        read_type: ReaderType,
-        include: IncludeFields,
+        read_type: ReaderType | ReadTypeName,
+        include: IncludeFields | IncludeName,
         limit: float,
-        output: OutputFormat,
+        output: OutputFormat | OutputName,
         call_auth: tuple[Auth, str | None] | None = None,
     ) -> pd.DataFrame | list[dict]:
         """read(), with the auth snapshot of the calling search() (see _call_auth)."""
@@ -1164,7 +1142,6 @@ class AspenClient:
         # Convert output enum to boolean for internal use
         as_df = output == OutputFormat.DATAFRAME
 
-        end_given = end is not None
         effective_read_type, range_start, range_end, interval, limit, second_pass = (
             self._resolve_read_args(
                 start=start, end=end, interval=interval, limit=limit, read_type=read_type
@@ -1216,10 +1193,8 @@ class AspenClient:
         generation = self._cache._generation if self._cache else None
         notes: list[str] = []  # warnings about the result, repeated when it is a cache hit
         # Without an end, the read ends now: the next one has another range and never hits
-        if self._cache and end_given and self._is_historical_data(range_end):
-            cache_operation = self._determine_cache_operation(
-                effective_read_type, range_start, range_end
-            )
+        if self._cache and end is not None and range_end and self._is_historical_data(range_end):
+            cache_operation = "read_aggregates" if is_aggregate else "read_historical"
             cache_key_params = build_cache_key_params()
             cached_result, cached_notes = lookup(self._cache, cache_operation, cache_key_params)
             if cached_result is not None:
@@ -1228,7 +1203,7 @@ class AspenClient:
                     logger.warning(note)
                 return cached_result
 
-        # Require datasource for historical reads (RAW, INT, MIN, MAX, AVG, RNG)
+        # A snapshot without one is refused by its reader
         if range_start is not None and range_end is not None and not self.datasource:
             message = "Datasource is required for historical reads. "
             message += "Please set datasource when creating AspenClient: "
@@ -1260,23 +1235,19 @@ class AspenClient:
         base_url, datasource = self.base_url, self.datasource
 
         # Select appropriate reader strategy
-        for reader in self._readers:
-            if reader.can_handle(effective_read_type, range_start, range_end):
-                frames, tag_descriptions = reader.read(
-                    tags=tags,
-                    start=range_start,
-                    end=range_end,
-                    interval=interval,
-                    read_type=effective_read_type,
-                    include_status=include_status,
-                    max_rows=limit,
-                    with_description=with_description,
-                    auth=call_auth[0],
-                    notes=notes,
-                )
-                break
-        else:
-            raise ValueError(f"No reader available for read_type={effective_read_type}")
+        reader = next(r for r in self._readers if effective_read_type in r.read_types)
+        frames, tag_descriptions = reader.read(
+            tags=tags,
+            start=range_start,
+            end=range_end,
+            interval=interval,
+            read_type=effective_read_type,
+            include_status=include_status,
+            max_rows=limit,
+            with_description=with_description,
+            auth=call_auth[0],
+            notes=notes,
+        )
 
         guessed: list[str] = []
         if range_start is not None:  # a snapshot has its time zone already
@@ -1442,14 +1413,8 @@ class AspenClient:
         logger.debug(f"SQL query XML: {xml}")
         generation = TAG_TYPES.generation
         try:
-            response = send(
-                self._client,
-                "POST",
-                f"{base_url}/SQL",
-                retries=self.retries,
-                auth=call_auth[0],
-                content=xml,
-                headers={"Content-Type": "text/xml"},
+            response = post_sql(
+                self._client, base_url, xml, retries=self.retries, auth=call_auth[0]
             )
             records = sql_response_json(response)
             # An empty body means that the server knows none of the tags
@@ -1486,8 +1451,8 @@ class AspenClient:
         *,
         tag: str,
         description: str | None,
-        start: str | date | None,
-        end: str | date | None,
+        start: TimeValue | None,
+        end: TimeValue | None,
         interval: float | None,
         read_type: ReaderType,
         output: OutputFormat,
@@ -1642,12 +1607,12 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | date,
-        end: str | date | None = None,
+        start: TimeValue,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: Literal[OutputFormat.DATAFRAME],
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: Literal[OutputFormat.DATAFRAME, "DATAFRAME"],
     ) -> pd.DataFrame: ...
 
     @overload
@@ -1659,12 +1624,12 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | date,
-        end: str | date | None = None,
+        start: TimeValue,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
@@ -1679,9 +1644,11 @@ class AspenClient:
         start: None = None,
         end: None = None,
         interval: None = None,
-        read_type: Literal[ReaderType.INT] = ReaderType.INT,
-        include: Literal[IncludeFields.NONE, IncludeFields.STATUS] = IncludeFields.NONE,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: Literal[ReaderType.INT, "INT"] = ReaderType.INT,
+        include: Literal[
+            IncludeFields.NONE, IncludeFields.STATUS, "NONE", "STATUS"
+        ] = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[str]: ...
 
     @overload
@@ -1696,9 +1663,9 @@ class AspenClient:
         start: None = None,
         end: None = None,
         interval: None = None,
-        read_type: Literal[ReaderType.INT] = ReaderType.INT,
-        include: Literal[IncludeFields.DESCRIPTION, IncludeFields.ALL],
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: Literal[ReaderType.INT, "INT"] = ReaderType.INT,
+        include: Literal[IncludeFields.DESCRIPTION, IncludeFields.ALL, "DESCRIPTION", "ALL"],
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict]: ...
 
     @overload
@@ -1713,9 +1680,9 @@ class AspenClient:
         start: None = None,
         end: None = None,
         interval: None = None,
-        read_type: Literal[ReaderType.INT] = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: Literal[OutputFormat.JSON] = OutputFormat.JSON,
+        read_type: Literal[ReaderType.INT, "INT"] = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: Literal[OutputFormat.JSON, "JSON"] = OutputFormat.JSON,
     ) -> list[dict] | list[str]: ...
 
     @overload
@@ -1727,12 +1694,12 @@ class AspenClient:
         case_sensitive: bool = False,
         limit: float = 10_000,
         max_tags: float | None = None,
-        start: str | date | None,
-        end: str | date | None = None,
+        start: TimeValue | None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: OutputFormat = OutputFormat.JSON,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict] | list[str]: ...
 
     def search(
@@ -1744,12 +1711,12 @@ class AspenClient:
         limit: float = 10_000,
         max_tags: float | None = None,
         # Read parameters (optional, triggers hybrid mode when start is provided)
-        start: str | date | None = None,
-        end: str | date | None = None,
+        start: TimeValue | None = None,
+        end: TimeValue | None = None,
         interval: float | None = None,
-        read_type: ReaderType = ReaderType.INT,
-        include: IncludeFields = IncludeFields.NONE,
-        output: OutputFormat = OutputFormat.JSON,
+        read_type: ReaderType | ReadTypeName = ReaderType.INT,
+        include: IncludeFields | IncludeName = IncludeFields.NONE,
+        output: OutputFormat | OutputName = OutputFormat.JSON,
     ) -> pd.DataFrame | list[dict] | list[str]:
         """Search for tags by name pattern and/or description, optionally reading their data.
 

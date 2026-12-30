@@ -1,5 +1,6 @@
 """Example demonstrating caching functionality to reduce API load and improve performance."""
 
+import logging
 import os
 import sys
 import time
@@ -11,12 +12,22 @@ from dotenv import load_dotenv
 
 from aspy21 import AspenClient, CacheConfig, OutputFormat, configure_logging
 
+
+def verify_ssl_setting() -> bool:
+    """ASPEN_VERIFY_SSL: only false, 0, no and off turn the certificate check off."""
+    value = os.getenv("ASPEN_VERIFY_SSL", "").strip().lower()
+    if value not in ("", "true", "1", "yes", "on", "false", "0", "no", "off"):
+        sys.exit("ERROR: ASPEN_VERIFY_SSL must be true or false")
+    return value not in ("false", "0", "no", "off")
+
+
 # Load .env from project root
 env_path = Path(__file__).parent.parent / ".env"
 load_dotenv(env_path)
 
-# Configure logging to see cache hits/misses (set to INFO to reduce noise)
-configure_logging(level="INFO")
+# Log level from ASPEN_LOG_LEVEL. The cache logs its hits and misses at DEBUG
+configure_logging()
+logging.getLogger("aspy21.cache").setLevel(logging.DEBUG)
 
 print("\n" + "=" * 80)
 print("Caching Example - Reduce API Load & Improve Performance")
@@ -28,6 +39,8 @@ username = os.getenv("ASPEN_USERNAME")
 password = os.getenv("ASPEN_PASSWORD")
 datasource = os.getenv("ASPEN_DATASOURCE", "")
 server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE") or None
+timeout = float(os.getenv("ASPEN_TIMEOUT", "60.0"))
+verify_ssl = verify_ssl_setting()
 test_tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
 
 # Validate required variables
@@ -65,6 +78,8 @@ with AspenClient(
     auth=(username, password),
     datasource=datasource,
     server_timezone=server_timezone,
+    timeout=timeout,
+    verify_ssl=verify_ssl,
     cache=True,  # Enable caching with default settings
 ) as client:
     # First read - will hit the API
@@ -128,6 +143,8 @@ with AspenClient(
     auth=(username, password),
     datasource=datasource,
     server_timezone=server_timezone,
+    timeout=timeout,
+    verify_ssl=verify_ssl,
     cache=custom_config,
 ) as client:
     print(
@@ -162,6 +179,8 @@ with AspenClient(
     auth=(username, password),
     datasource=datasource,
     server_timezone=server_timezone,
+    timeout=timeout,
+    verify_ssl=verify_ssl,
     cache=True,
 ) as client:
     # Make some requests to populate cache
@@ -196,6 +215,8 @@ with AspenClient(
     auth=(username, password),
     datasource=datasource,
     server_timezone=server_timezone,
+    timeout=timeout,
+    verify_ssl=verify_ssl,
     cache=True,
 ) as client:
     # First request - hits API
@@ -247,6 +268,8 @@ with AspenClient(
     auth=(username, password),
     datasource=datasource,
     server_timezone=server_timezone,
+    timeout=timeout,
+    verify_ssl=verify_ssl,
     cache=True,
 ) as client:
     # Read historical data (will be cached with long TTL - 24h)

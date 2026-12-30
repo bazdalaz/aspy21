@@ -18,6 +18,7 @@ nav:
   - Errors, retries and logging: errors.md
   - Async programs: async.md
   - API reference: api.md
+  - Upgrading: upgrading.md
   - Changelog: changelog.md
 
 theme:

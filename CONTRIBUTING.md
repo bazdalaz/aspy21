@@ -151,7 +151,7 @@ pytest --cov=aspy21 --cov-report=html
 pytest tests/test_client.py
 
 # Run specific test
-pytest tests/test_client.py::TestAspenClient::test_read_basic
+pytest tests/test_client.py::test_read_basic
 
 # Run in verbose mode
 pytest -vv
@@ -168,12 +168,13 @@ pytest -vv
 #### Example Test
 
 ```python
-def test_read_with_invalid_tags_raises_error(
-    aspen_client: AspenClient,
-) -> None:
-    """Test that read() raises ValueError for empty tag list."""
-    with pytest.raises(ValueError, match="At least one tag is required"):
-        aspen_client.read([])
+def test_read_without_tags_raises_error() -> None:
+    """read() raises ValueError for an empty list of tags."""
+    with (
+        AspenClient("https://aspen.example.com/api", datasource="IP21") as client,
+        pytest.raises(ValueError, match="At least one tag is required"),
+    ):
+        client.read([])
 ```
 
 ## Code Quality
@@ -366,4 +367,4 @@ Contributors are recognized in:
 - CHANGELOG.md (for significant contributions)
 - Release notes
 
-Thank you for contributing to aspy21! 🎉
+Thank you for contributing to aspy21!

@@ -67,28 +67,6 @@ class TestReadParameterValidation:
 
         client.close()
 
-    def test_no_reader_available_for_read_type(self, mock_api, monkeypatch):
-        """Test ValueError when no reader can handle the read type."""
-        client = AspenClient(
-            base_url="https://aspen.local/ProcessData/AtProcessDataREST.dll",
-            datasource="IP21",
-        )
-
-        # Mock all readers to return False for can_handle()
-        for reader in client._readers:
-            monkeypatch.setattr(reader, "can_handle", lambda *args, **kwargs: False)
-
-        with pytest.raises(ValueError, match="No reader available for read_type"):
-            client.read(
-                tags=["TAG1"],
-                start="2025-01-01 00:00:00",
-                end="2025-01-01 01:00:00",
-                interval=600,
-                read_type=ReaderType.RAW,
-            )
-
-        client.close()
-
 
 class TestSearchErrorHandling:
     """Tests for search() error handling."""

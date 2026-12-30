@@ -11,7 +11,7 @@ in the [API reference](api.md#aspy21.AspenClient).
 with AspenClient(
     base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
-    datasource="IP21"  # Required for historical reads
+    datasource="IP21"  # Required for reads and searches
 ) as client:
     # Your code here
     pass
@@ -21,6 +21,9 @@ Basic authentication sends the password with every request. Over a plain `http:/
 base URL it travels in clear text, and the client logs a warning (also for credentials in
 `base_url` and for the auth of a provided `http_client`); use `https://` where the server
 offers it. `verify_ssl=False` also logs a warning.
+
+The warning is logged when the client is created and when `base_url` is changed. It does not cover
+a login in the headers or cookies of an `http_client`, or an `http_client.auth` that is set later.
 
 `auth` is a tuple of two strings, which may be empty, or an `httpx.Auth` object; anything else
 raises `TypeError`.
@@ -32,7 +35,7 @@ For public or internal endpoints:
 ```python
 with AspenClient(
     base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
-    datasource="IP21"  # Required for historical reads
+    datasource="IP21"  # Required for reads and searches
 ) as client:
     # Your code here
     pass
@@ -44,13 +47,18 @@ with AspenClient(
 with AspenClient(
     base_url="https://aspen.example.com/ProcessData/AtProcessDataREST.dll",
     auth=("user", "password"),
-    timeout=60.0,           # Request timeout (seconds)
+    timeout=60.0,           # Longest wait for each step of a request (seconds)
     verify_ssl=True,        # SSL certificate verification
     datasource="IP21"       # Required for reads and searches
 ) as client:
     # Your code here
     pass
 ```
+
+The `timeout` applies to each step of a request: connecting, sending, and each wait for the next
+part of the reply. It does not limit the time of the whole request: a large reply that keeps
+arriving can take longer. The size of a reply is not limited either; ask for less with a shorter
+time range, fewer tags or a `limit`.
 
 Each attempt to connect takes at most 10 seconds of the `timeout`, so a server that cannot be
 reached is noticed early, also with a long timeout for slow queries. For other limits pass an
@@ -85,6 +93,16 @@ with (
 ):
     # Your code here
     pass
+```
+
+### A token in a header
+
+Remove the line break at the end of a token that is read from a file. httpx refuses a header with
+one, and the text of its error, `Illegal header value`, shows the token:
+
+```python
+token = Path("token.txt").read_text().strip()
+http = httpx.Client(headers={"Authorization": f"Bearer {token}"})
 ```
 
 ### Credentials in the URL

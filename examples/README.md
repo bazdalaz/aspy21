@@ -50,16 +50,17 @@ python examples/basic_usage.py
 - Creates an AspenClient with context manager (auto-cleanup)
 - Reads test tags specified in `ASPEN_TEST_TAGS` environment variable
 - Retrieves data for the last hour and prints the time range
+- Says so when the server returned no values
 - Warns when an `ASPEN_*` environment variable differs from `.env` (the environment wins)
 - Outputs results as a pandas DataFrame
-- Demonstrates proper error handling with try/except
+- Prints the kind of an error and exits with status 1
 
 **Environment variables used:**
 - `ASPEN_BASE_URL` - Server endpoint URL
 - `ASPEN_USERNAME` - Username for authentication
 - `ASPEN_PASSWORD` - Password for authentication
 - `ASPEN_DATASOURCE` - Datasource name (required for reads and searches)
-- `ASPEN_TIMEOUT` - Request timeout in seconds (default: 60.0)
+- `ASPEN_TIMEOUT` - Longest wait for each step of a request in seconds (default: 60.0)
 - `ASPEN_VERIFY_SSL` - SSL certificate verification (default: True; `false`, `0`, `no` or `off` turn it off)
 - `ASPEN_LOG_LEVEL` - Logging level (INFO, DEBUG, etc.)
 - `ASPEN_TEST_TAGS` - Comma-separated list of tag names to read (required)
@@ -82,8 +83,8 @@ python examples/caching_example.py
 **What it does:**
 
 It reads the first tags of `ASPEN_TEST_TAGS` (required). All reads cover the same hour, ending a
-day ago (`ASPEN_SERVER_TIMEZONE` applies as in `basic_usage.py`). Reads ending within the last
-hour are not cached.
+day ago. Reads ending within the last hour are not cached. The settings are those of
+`basic_usage.py`, and each hit or miss of the cache is logged.
 
 - **Example 1**: Basic caching with defaults
   - Times a cache miss (first call) and a cache hit (second call)
@@ -128,8 +129,8 @@ python examples/search_and_read.py
 
 **What it does:**
 
-All reads cover the last hour, computed as in `basic_usage.py` (including
-`ASPEN_SERVER_TIMEZONE`).
+All reads cover the last hour. The settings are those of `basic_usage.py`, without
+`ASPEN_TEST_TAGS`. An error ends the script with status 1.
 
 - **Example 1**: Search for tags matching pattern, get tag names, then read data separately
   - Uses `include=IncludeFields.NONE` to return `list[str]` of tag names
@@ -174,8 +175,8 @@ python examples/multi_tag_merge.py --hours 24 # longer live read
   two values of one tag at the same timestamp, and integer values. Checks that values line
   up on the time index, gaps are NaN, every value is kept once, and JSON values are plain
   Python types
-- **Live** (needs `ASPEN_BASE_URL` and `ASPEN_TEST_TAGS`): reads raw data for the test tags
-  as a DataFrame and as JSON, reports values, gaps and duplicate timestamps per tag, and
+- **Live** (needs `ASPEN_BASE_URL`, `ASPEN_DATASOURCE` and `ASPEN_TEST_TAGS`): reads raw data
+  for the test tags as a DataFrame and as JSON, reports values, gaps and duplicate timestamps per tag, and
   checks that both outputs hold the same values
 
 ## Creating Your Own Scripts
@@ -190,7 +191,7 @@ configure_logging("INFO")
 with AspenClient(
     base_url="https://your-server/ProcessData/AtProcessDataREST.dll",
     auth=("your-username", "your-password"),
-    datasource="IP21",  # Required for historical reads
+    datasource="IP21",  # Required for reads and searches
 ) as client:
     # Read data (JSON: a list of records; use output=OutputFormat.DATAFRAME for a DataFrame)
     data = client.read(

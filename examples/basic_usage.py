@@ -100,12 +100,15 @@ try:
             output=OutputFormat.DATAFRAME,
         )
 
-        print("\n" + "=" * 80)
-        print("SUCCESS - Data retrieved!")
-        print("=" * 80)
-        print(f"\nRetrieved {len(df)} rows:\n")
-        print(df)
-        print()
+        if df.empty:
+            print("The server returned no values for these tags in this time range\n")
+        else:
+            print("\n" + "=" * 80)
+            print("SUCCESS - Data retrieved!")
+            print("=" * 80)
+            print(f"\nRetrieved {len(df)} rows:\n")
+            print(df)
+            print()
 
     # Connection automatically closed here
 

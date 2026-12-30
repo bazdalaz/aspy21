@@ -31,9 +31,9 @@ one machine, not to predict how long a read takes.
 
 ## Current numbers
 
-Medians from one run on 2026-12-24: aspy21 0.2.1, Python 3.12.11, pandas 3.1.0, numpy 2.5.4,
-httpx 0.28.1, pytest-benchmark 5.3.0, macOS 27.3.1 on an Apple M2 with 16 GB.
-The rows for snapshots with status were measured the same day on 0.3.0.
+Medians from one run on 2026-12-30 with the state of the code before 0.7.0: Python 3.12.11,
+pandas 3.1.0, numpy 2.5.4, httpx 0.28.1, pytest-benchmark 5.3.0, macOS 27.3.1 on an Apple M2 with
+16 GB. The same benchmark can differ by 5 to 10% from run to run.
 
 ### Large reads
 
@@ -41,31 +41,31 @@ RAW history of 6 tags, 116,400 rows, values sent as padded text:
 
 | Read | DataFrame | JSON |
 |------|-----------|------|
-| Values only | 220 ms | 266 ms |
-| With status and descriptions | 229 ms | 281 ms |
-| With `server_timezone` | 231 ms | 325 ms |
+| Values only | 171 ms | 263 ms |
+| With status and descriptions | 193 ms | 278 ms |
+| With `server_timezone` | 196 ms | 333 ms |
 
 | Other reads | DataFrame | JSON |
 |-------------|-----------|------|
-| 10,000 rows of padded text, 5 tags | 15 ms | 21 ms |
-| 100,000 rows of padded text, 5 tags | 128 ms | 204 ms |
-| Snapshot of 3,000 tags | 31 ms | 45 ms |
-| Snapshot of 3,000 tags with status | 47 ms | 73 ms |
-| Snapshot of 3,000 tags with status and descriptions | 105 ms | 73 ms |
-| Hourly averages of 300 tags over a day | 142 ms | 66 ms |
+| 10,000 rows of padded text, 5 tags | 11 ms | 13 ms |
+| 100,000 rows of padded text, 5 tags | 105 ms | 141 ms |
+| Snapshot of 3,000 tags | 21 ms | 36 ms |
+| Snapshot of 3,000 tags with status | 36 ms | 64 ms |
+| Snapshot of 3,000 tags with status and descriptions | 101 ms | 67 ms |
+| Hourly averages of 300 tags over a day | 32 ms | 26 ms |
 
 ### Cache
 
 | Operation | Time |
 |-----------|------|
-| Cache hit, small result | 0.025 ms |
-| Cache hit, 116,400 JSON records | 21 ms |
-| First read of 116,400 JSON records, cache off | 190 ms |
-| First read of 116,400 JSON records, cache on | 204 ms |
-| Read from a mocked server that waits 100 ms, cache off | 107 ms |
-| Key generation | 0.004 ms |
+| Cache hit, small result | 0.033 ms |
+| Cache hit, 116,400 JSON records | 20 ms |
+| First read of 116,400 JSON records, cache off | 108 ms |
+| First read of 116,400 JSON records, cache on | 144 ms |
+| Read from a mocked server that waits 100 ms, cache off | 109 ms |
+| Key generation | 0.003 ms |
 | Lookup among 1,000 entries | 0.003 ms |
-| 150 writes into a cache of 100 entries | 2.6 ms |
+| 150 writes into a cache of 100 entries | 1.5 ms |
 
 A cache hit sends no request, so it takes the same time however slow the server is. A large
 result still takes time to copy out of the cache.

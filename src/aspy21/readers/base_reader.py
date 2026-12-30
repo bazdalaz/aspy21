@@ -10,7 +10,7 @@ import pandas as pd
 
 from ..errors import AspenSqlError
 from ..log_text import name_some, shorten
-from ..retry import send
+from ..retry import post_sql
 from ..utils import tag_key
 
 if TYPE_CHECKING:
@@ -24,50 +24,6 @@ if TYPE_CHECKING:
 # What a reader's parse step returns: frames, tag descriptions, and the number of records
 # the server returned per requested tag (before rows without a value are skipped)
 ParsedRead = tuple[list[pd.DataFrame], dict[str, str], dict[str, int]]
-
-
-def _row_count(response: object) -> int:
-    """Count the rows of a SQL response in the "Record" or "Original" format."""
-    if isinstance(response, list):
-        return len(response)
-    if isinstance(response, dict):
-        data = response.get("data")
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            rows = data[0].get("rows")
-            if isinstance(rows, list):
-                return len(rows)
-    return 0
-
-
-def _record_names(response: object) -> list[object]:
-    """Return the tag name of each record of a "Record" or "Original" format response."""
-    if isinstance(response, list):
-        return [record.get("name") for record in response]
-    if isinstance(response, dict):
-        data = response.get("data")
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            cols, rows = data[0].get("cols"), data[0].get("rows")
-            if not isinstance(cols, list) or not isinstance(rows, list):
-                return []
-            index = next(
-                (
-                    col.get("i")
-                    for col in cols
-                    if isinstance(col, dict) and col.get("n") in ("name", "ip_tag_name")
-                ),
-                None,
-            )
-            names: list[object] = []
-            for row in rows:
-                fields = row.get("fld") if isinstance(row, dict) else None
-                name = None
-                for field in fields if isinstance(fields, list) else []:
-                    if isinstance(field, dict) and field.get("i") == index:
-                        name = field.get("v")
-                        break
-                names.append(name)
-            return names
-    return []
 
 
 def _tags_in_result_order(names: list[object], tags: list[str]) -> list[int] | None:
@@ -151,8 +107,11 @@ class BaseReader(ABC):
     """Abstract base class for Aspen data readers.
 
     Each reader implements a specific strategy for reading data from
-    the Aspen InfoPlus.21 REST API (e.g., snapshot, SQL history, XML history).
+    the Aspen InfoPlus.21 REST API: snapshot, history or aggregates.
     """
+
+    # The read types that this reader is for; each type has one reader
+    read_types: frozenset[ReaderType]
 
     def __init__(
         self,
@@ -162,7 +121,6 @@ class BaseReader(ABC):
         server_timezone: str | tzinfo | None = None,
         *,
         retries: int = 0,
-        fallback_auth: httpx.Auth | None = None,
     ) -> None:
         """Initialize the reader.
 
@@ -172,17 +130,14 @@ class BaseReader(ABC):
             http_client: HTTP client instance for making requests
             server_timezone: Time zone of the IP.21 server, or None for this machine's zone
             retries: How many times to repeat a request that failed transiently
-            fallback_auth: Auth sent when http_client has no auth of its own (credentials
-                from base_url with a provided http_client)
         """
         self.base_url = base_url
         self.datasource = datasource
         self.http_client = http_client
         self.server_timezone = server_timezone
         self.retries = retries
-        self.fallback_auth = fallback_auth
 
-    def _post_sql(self, xml_query: str, auth: httpx.Auth | None = None) -> httpx.Response:
+    def _post_sql(self, xml_query: str, auth: httpx.Auth) -> httpx.Response:
         """POST a query to the SQL endpoint, retrying transient failures.
 
         Args:
@@ -192,23 +147,14 @@ class BaseReader(ABC):
         Returns:
             Successful response
         """
-        return send(
-            self.http_client,
-            "POST",
-            f"{self.base_url}/SQL",
-            retries=self.retries,
-            auth=auth,
-            fallback_auth=self.fallback_auth,
-            content=xml_query,
-            headers={"Content-Type": "text/xml"},
-        )
+        return post_sql(self.http_client, self.base_url, xml_query, retries=self.retries, auth=auth)
 
     def _read_capped(
         self,
         tags: list[str],
         max_rows: int,
-        query: Callable[[list[str], int], object],
-        parse: Callable[[object, list[str]], ParsedRead],
+        query: Callable[[list[str], int], list],
+        parse: Callable[[list, list[str]], ParsedRead],
         notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read all tags in one query, re-reading the tags a shared row limit cut short.
@@ -235,7 +181,7 @@ class BaseReader(ABC):
 
         Args:
             tags: Tag names
-            max_rows: Maximum rows per tag (0 = no limit)
+            max_rows: Maximum rows per tag
             query: Sends one query for (tags, row_limit) and returns its records
             parse: Parses (records, tags) into (frames, descriptions,
                 records per tag)
@@ -255,7 +201,7 @@ class BaseReader(ABC):
         counts: dict[str, int] = {}
         full_counts: list[int] = []  # record counts of tags returned whole
 
-        def ask(asked: list[str], limit: int) -> object:
+        def ask(asked: list[str], limit: int) -> list:
             try:
                 return query(asked, limit)
             except AspenSqlError as e:
@@ -263,7 +209,7 @@ class BaseReader(ABC):
                     raise
                 raise AspenSqlError(f"{e} - {_unreadable_history_hint(asked, tags)}") from e
 
-        def take(records: object, round_tags: list[str]) -> None:
+        def take(records: list, round_tags: list[str]) -> None:
             frames, descriptions, round_counts = parse(records, round_tags)
             for tag in round_tags:
                 by_tag.pop(tag, None)
@@ -283,14 +229,13 @@ class BaseReader(ABC):
                 remaining, missing = missing, []
                 row_limit = max_rows * len(remaining)
             records = ask(remaining, row_limit)
-            names = _record_names(records)
-            returned = max(_row_count(records), len(names))
-            if len(remaining) == 1 or max_rows == 0 or returned < row_limit:
+            returned = len(records)
+            if len(remaining) == 1 or returned < row_limit:
                 take(records, remaining)
                 remaining = []
                 continue
 
-            order = _tags_in_result_order(names, remaining)
+            order = _tags_in_result_order([record.get("name") for record in records], remaining)
             if not order:
                 logger.debug(
                     f"Re-read: query returned its row limit ({row_limit}) but not grouped "
@@ -316,7 +261,7 @@ class BaseReader(ABC):
 
             in_vain = returned - sum(min(counts[tag], max_rows) for tag in done)
             worth = (len(remaining) - len(next_tags) - 1) * _REQUEST_ROWS
-            del records, names  # can be large, and are not needed during the re-reads
+            del records  # can be large, and are not needed during the re-reads
             if next_tags and in_vain > worth:
                 single, next_tags = next_tags[:alone], next_tags[alone:]
                 alone *= 2
@@ -342,13 +287,12 @@ class BaseReader(ABC):
                 )
             remaining = next_tags
 
-        if max_rows > 0:
-            cut = [tag for tag in tags if counts.get(tag, 0) >= max_rows]
-            if cut:
-                warning = _row_limit_warning(cut, max_rows, by_tag)
-                logger.warning(warning)
-                if notes is not None:
-                    notes.append(warning)
+        cut = [tag for tag in tags if counts.get(tag, 0) >= max_rows]
+        if cut:
+            warning = _row_limit_warning(cut, max_rows, by_tag)
+            logger.warning(warning)
+            if notes is not None:
+                notes.append(warning)
 
         return [by_tag[tag] for tag in tags if tag in by_tag], tag_descriptions
 
@@ -363,7 +307,7 @@ class BaseReader(ABC):
         include_status: bool,
         max_rows: int,
         with_description: bool,
-        auth: httpx.Auth | None = None,
+        auth: httpx.Auth,
         notes: list[str] | None = None,
     ) -> tuple[list[pd.DataFrame], dict[str, str]]:
         """Read data for the given tags.
@@ -372,34 +316,16 @@ class BaseReader(ABC):
             tags: List of tag names to retrieve
             start: Start timestamp
             end: End timestamp
-            interval: Interval in seconds for aggregated data
-            read_type: Type of data retrieval (RAW, INT, SNAPSHOT, AVG)
+            interval: Seconds between interpolated values, or length of an aggregate period
+            read_type: Type of data retrieval, one of read_types
             include_status: Include status column in output
             max_rows: Maximum number of rows to return per tag
             with_description: Include tag descriptions in response
             auth: Auth sent with every request of this read in place of the client's,
-                so they all use the same credentials; None for the client's own auth
+                so they all use the same credentials
             notes: Gets the logged warnings that hold for the result wherever it is used,
                 also when it comes from the cache later
 
         Returns:
             Tuple of (list of DataFrames, dict of tag descriptions)
-        """
-
-    @abstractmethod
-    def can_handle(
-        self,
-        read_type: ReaderType,
-        start: str | None,
-        end: str | None,
-    ) -> bool:
-        """Check if this reader can handle the given request.
-
-        Args:
-            read_type: Type of data retrieval
-            start: Start timestamp
-            end: End timestamp
-
-        Returns:
-            True if this reader can handle the request
         """

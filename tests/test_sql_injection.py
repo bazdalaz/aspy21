@@ -89,7 +89,7 @@ def history(value: str) -> str:
 
 def history_single(value: str) -> str:
     return sql_of(
-        SqlHistoryQueryBuilder().build(value, "2025-01-01", "2025-01-02", "IP21", ReaderType.INT)
+        SqlHistoryQueryBuilder().build([value], "2025-01-01", "2025-01-02", "IP21", ReaderType.INT)
     )
 
 
@@ -177,7 +177,7 @@ def history_timestamp(field: str):
         args[field] = value
         return sql_of(
             SqlHistoryQueryBuilder().build(
-                tags="T1",
+                tags=["T1"],
                 datasource="IP21",
                 read_type=ReaderType.RAW,
                 start=args["start"],

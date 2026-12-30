@@ -26,7 +26,7 @@ def test_build_snapshot_sql_query_multiple_tags():
 def test_build_snapshot_sql_query_with_description_single_tag():
     builder = SqlSnapshotQueryBuilder()
     xml = builder.build(
-        tags="REACTOR_1.PHASE",
+        tags=["REACTOR_1.PHASE"],
         datasource="PLANT",
         with_description=True,
         include_status=True,
@@ -61,7 +61,7 @@ def test_history_query_escapes_quotes_in_tags():
     from aspy21.query_builder import SqlHistoryQueryBuilder
 
     builder = SqlHistoryQueryBuilder()
-    single = builder.build(INJECTION_TAG, "2025-01-01", "2025-01-02", "IP21", ReaderType.RAW)
+    single = builder.build([INJECTION_TAG], "2025-01-01", "2025-01-02", "IP21", ReaderType.RAW)
     multi = builder.build([INJECTION_TAG, "T2"], "2025-01-01", "2025-01-02", "IP21", ReaderType.RAW)
 
     assert "name='T1'' or name like ''%'" in _cdata_sql(single)
@@ -127,7 +127,7 @@ def test_datasource_is_escaped_in_xml_attribute(datasource):
     xmls = [
         SqlSnapshotQueryBuilder().build(tags=["T1"], datasource=datasource),
         SqlHistoryQueryBuilder().build(
-            "T1", "2025-01-01", "2025-01-02", datasource, ReaderType.RAW
+            ["T1"], "2025-01-01", "2025-01-02", datasource, ReaderType.RAW
         ),
         SqlSearchQueryBuilder().build(datasource=datasource, description="temp"),
     ]
@@ -144,7 +144,9 @@ def test_cdata_terminator_is_rejected():
     with pytest.raises(ValueError, match=r"\]\]>"):
         SqlSnapshotQueryBuilder().build(tags=["T1]]><x/>"], datasource="IP21")
     with pytest.raises(ValueError, match=r"\]\]>"):
-        SqlHistoryQueryBuilder().build("T1]]>", "2025-01-01", "2025-01-02", "IP21", ReaderType.RAW)
+        SqlHistoryQueryBuilder().build(
+            ["T1]]>"], "2025-01-01", "2025-01-02", "IP21", ReaderType.RAW
+        )
 
 
 def test_aggregates_query_converts_timestamps_to_ip21_format():

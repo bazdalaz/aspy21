@@ -735,7 +735,7 @@ class TestAuthChangeDuringCall:
         shared = AspenCache()
         with httpx.Client(auth=ALICE) as http, _client(cache=shared, http_client=http) as client:
             alice_identity = client._client_cache_identity()
-            reader = next(r for r in client._readers if r.can_handle(ReaderType.INT, START, END))
+            reader = next(r for r in client._readers if ReaderType.INT in r.read_types)
             original_read = reader.read
 
             def read_after_switch(*args: Any, **kwargs: Any):

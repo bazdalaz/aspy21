@@ -669,13 +669,12 @@ def test_a_client_that_cannot_be_made_gives_no_traceback(server, monkeypatch, ca
     assert "Traceback" not in out and "ca.pem" not in out
 
 
-@pytest.mark.parametrize("name", ["basic_usage.py", "search_and_read.py", "multi_tag_merge.py"])
-def test_examples_show_no_url_after_an_error(loopback, tmp_path, name):
-    LoopbackHandler.status = 404
-    (tmp_path / "examples").mkdir()  # the examples read .env from the folder above
-    script = shutil.copy(SCRIPTS.parent / "examples" / name, tmp_path / "examples")
-    environment = {**os.environ, "ASPEN_BASE_URL": f"http://127.0.0.1:{loopback}/PrivatePath"}
-    done = subprocess.run(
+def run_example(name: str, folder: Path, port: int) -> subprocess.CompletedProcess[str]:
+    """Run an example against the loopback server."""
+    (folder / "examples").mkdir()  # the examples read .env from the folder above
+    script = shutil.copy(SCRIPTS.parent / "examples" / name, folder / "examples")
+    environment = {**os.environ, "ASPEN_BASE_URL": f"http://127.0.0.1:{port}/PrivatePath"}
+    return subprocess.run(
         [sys.executable, script],
         env=environment,
         capture_output=True,
@@ -683,11 +682,40 @@ def test_examples_show_no_url_after_an_error(loopback, tmp_path, name):
         timeout=60,
         check=False,
     )
+
+
+@pytest.mark.parametrize("name", ["basic_usage.py", "search_and_read.py", "multi_tag_merge.py"])
+def test_examples_show_no_url_after_an_error(loopback, tmp_path, name):
+    LoopbackHandler.status = 404
+    done = run_example(name, tmp_path, loopback)
     out = done.stdout + done.stderr
     assert done.returncode == 1, out
     assert "HTTPStatusError: HTTP 404" in out
     for hidden in ("PrivatePath", "FAKEDS", "Traceback", "svc_user"):
         assert hidden not in out
+
+
+def test_an_example_without_data_reports_no_success(loopback, tmp_path):
+    done = run_example("basic_usage.py", tmp_path, loopback)
+    assert done.returncode == 0, done.stderr
+    assert "returned no values" in done.stdout
+    assert "SUCCESS" not in done.stdout
+
+
+def test_the_cache_example_shows_what_the_cache_does(loopback, tmp_path):
+    done = run_example("caching_example.py", tmp_path, loopback)
+    out = done.stdout + done.stderr
+    assert done.returncode == 0, out
+    assert "Cache miss: read" in out
+
+
+def test_the_merge_example_mocks_the_definitions(loopback, tmp_path, monkeypatch):
+    monkeypatch.setenv("ASPEN_LOG_LEVEL", "WARNING")
+    done = run_example("multi_tag_merge.py", tmp_path, loopback)
+    offline = done.stdout[: done.stdout.index("=== Live")]
+    assert offline.count("[PASS]") == 10
+    assert "[FAIL]" not in offline
+    assert "definition" not in done.stderr
 
 
 def test_connection_secrets(monkeypatch):
@@ -838,7 +866,9 @@ def example_function(name: str) -> Callable[[], bool]:
     return scope["verify_ssl_setting"]
 
 
-@pytest.mark.parametrize("example", ["basic_usage.py", "multi_tag_merge.py"])
+@pytest.mark.parametrize(
+    "example", ["basic_usage.py", "caching_example.py", "multi_tag_merge.py", "search_and_read.py"]
+)
 def test_verify_ssl(monkeypatch, example):
     in_example = example_function(example)
     for value in ON + OFF:

@@ -13,7 +13,6 @@ import pytest
 import respx
 
 from aspy21 import AspenClient, OutputFormat, ReaderType
-from aspy21.readers import SnapshotReader
 
 BASE_URL = "https://aspen.local/ProcessData/AtProcessDataREST.dll"
 START = "2025-01-01 00:00:00"
@@ -328,22 +327,3 @@ class TestSearch:
         assert routes[1].called
         assert routes[0].called
         assert result
-
-
-class TestSnapshotReaderCanHandle:
-    @pytest.mark.parametrize(
-        ("start", "end"), [(None, "2025-01-02"), ("2025-01-01", None), ("2025-01-01", "2025-01-02")]
-    )
-    def test_history_read_with_any_time_not_handled(self, start, end):
-        with httpx.Client() as http_client:
-            reader = SnapshotReader(
-                base_url="https://aspen.local", datasource="IP21", http_client=http_client
-            )
-            assert not reader.can_handle(ReaderType.RAW, start=start, end=end)
-
-    def test_no_times_handled(self):
-        with httpx.Client() as http_client:
-            reader = SnapshotReader(
-                base_url="https://aspen.local", datasource="IP21", http_client=http_client
-            )
-            assert reader.can_handle(ReaderType.INT, start=None, end=None)

@@ -74,7 +74,8 @@ It is used for data analysis and reporting, data pipelines, process monitoring a
 
 This site is built from the `main` branch, so it can be ahead of the release that `pip` installs.
 Changes that are not released yet are listed at the top of the [changelog](changelog.md), under
-*Unreleased*. To see the version you have:
+*Unreleased*, and what a program must change is in [Upgrading](upgrading.md). To see the version you
+have:
 
 ```python
 import aspy21

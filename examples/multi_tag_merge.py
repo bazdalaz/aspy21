@@ -9,7 +9,8 @@ The script runs two parts:
 1. Offline: mocked server responses with gaps, duplicate timestamps and integer values
    (needs respx: pip install respx)
 2. Live: a RAW read of ASPEN_TEST_TAGS from the server in .env, checking that the
-   DataFrame and JSON outputs hold the same values (skipped without ASPEN_BASE_URL)
+   DataFrame and JSON outputs hold the same values (skipped without ASPEN_BASE_URL,
+   ASPEN_DATASOURCE or ASPEN_TEST_TAGS)
 
 Usage:
     python examples/multi_tag_merge.py [--hours N]
@@ -20,8 +21,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
@@ -50,8 +52,15 @@ def record(tag: str, minute: int, value: object) -> dict:
 def mock_read(body: list[dict], tags: list[str], output: OutputFormat) -> pd.DataFrame | list:
     import respx
 
+    def reply(request: httpx.Request) -> httpx.Response:
+        # Before the first read of a tag, the client asks for its definition
+        if b"definition" in request.content:
+            definitions = [{"name": tag, "DEFINITION": "IP_AnalogDef"} for tag in tags]
+            return httpx.Response(200, json=definitions)
+        return httpx.Response(200, json=body)
+
     with respx.mock:
-        respx.post(f"{MOCK_URL}/SQL").mock(return_value=httpx.Response(200, json=body))
+        respx.post(f"{MOCK_URL}/SQL").mock(side_effect=reply)
         with AspenClient(MOCK_URL, datasource="IP21", retries=0) as client:
             return client.read(
                 tags,
@@ -123,9 +132,10 @@ def live_read(base_url: str, tags: list[str], start: str, end: str) -> tuple[pd.
     username, password = os.getenv("ASPEN_USERNAME"), os.getenv("ASPEN_PASSWORD")
     with AspenClient(
         base_url,
-        datasource=os.getenv("ASPEN_DATASOURCE") or None,
+        datasource=os.getenv("ASPEN_DATASOURCE"),
         auth=(username, password) if username and password else None,
         server_timezone=os.getenv("ASPEN_SERVER_TIMEZONE") or None,
+        timeout=float(os.getenv("ASPEN_TIMEOUT", "60.0")),
         verify_ssl=verify_ssl_setting(),
     ) as client:
         df = client.read(
@@ -142,16 +152,23 @@ def live_read(base_url: str, tags: list[str], start: str, end: str) -> tuple[pd.
 def run_live(hours: float) -> None:
     base_url = os.getenv("ASPEN_BASE_URL")
     tags = [t.strip() for t in os.getenv("ASPEN_TEST_TAGS", "").split(",") if t.strip()]
-    if not base_url or not tags:
-        print("\nLive check skipped: set ASPEN_BASE_URL and ASPEN_TEST_TAGS in .env")
+    if not base_url or not os.getenv("ASPEN_DATASOURCE") or not tags:
+        print(
+            "\nLive check skipped: set ASPEN_BASE_URL, ASPEN_DATASOURCE and ASPEN_TEST_TAGS in .env"
+        )
         return
 
-    end = datetime.now().replace(microsecond=0)
-    start = end - timedelta(hours=hours)
+    # The offset in these strings lets read() convert them to server time; without
+    # ASPEN_SERVER_TIMEZONE, this machine must be in the server's time zone
+    server_timezone = os.getenv("ASPEN_SERVER_TIMEZONE")
+    zone = ZoneInfo(server_timezone) if server_timezone else None
+    now = datetime.now(UTC)
+    start = (now - timedelta(hours=hours)).astimezone(zone).isoformat(timespec="seconds")
+    end = now.astimezone(zone).isoformat(timespec="seconds")
     print(f"\n=== Live: RAW read of {tags}, {start} to {end}")
 
     try:
-        df, records = live_read(base_url, tags, str(start), str(end))
+        df, records = live_read(base_url, tags, start, end)
     except Exception as e:
         # The text of the error can hold the whole request URL
         status = f": HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else ""
