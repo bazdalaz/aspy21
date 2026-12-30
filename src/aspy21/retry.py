@@ -172,3 +172,18 @@ def send(
         reraise=True,
     )
     return retrying(attempt)
+
+
+def post_sql(
+    client: httpx.Client, base_url: str, xml: str, *, retries: int, auth: httpx.Auth
+) -> httpx.Response:
+    """Send a query (see query_builder.sql_request) to the SQL endpoint with send()."""
+    return send(
+        client,
+        "POST",
+        f"{base_url}/SQL",
+        retries=retries,
+        auth=auth,
+        content=xml,
+        headers={"Content-Type": "text/xml"},
+    )

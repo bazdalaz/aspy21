@@ -10,7 +10,7 @@ import pandas as pd
 
 from ..errors import AspenSqlError
 from ..log_text import name_some, shorten
-from ..retry import send
+from ..retry import post_sql
 from ..utils import tag_key
 
 if TYPE_CHECKING:
@@ -147,15 +147,7 @@ class BaseReader(ABC):
         Returns:
             Successful response
         """
-        return send(
-            self.http_client,
-            "POST",
-            f"{self.base_url}/SQL",
-            retries=self.retries,
-            auth=auth,
-            content=xml_query,
-            headers={"Content-Type": "text/xml"},
-        )
+        return post_sql(self.http_client, self.base_url, xml_query, retries=self.retries, auth=auth)
 
     def _read_capped(
         self,

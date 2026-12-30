@@ -565,10 +565,10 @@ class TestLookup:
                 client.clear_cache()
                 return response
 
-            send = client_module.send
-            monkeypatch.setattr(client_module, "send", send_and_clear)
+            send = client_module.post_sql
+            monkeypatch.setattr(client_module, "post_sql", send_and_clear)
             assert values_of(client.read(["T"], **RANGE), "T") == ["2"]
-            monkeypatch.setattr(client_module, "send", send)
+            monkeypatch.setattr(client_module, "post_sql", send)
             server.add("T", "IP_AnalogDef", ["2"])
 
             assert values_of(client.read(["T"], **RANGE), "T") == [2.0]

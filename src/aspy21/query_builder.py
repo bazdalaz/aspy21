@@ -234,6 +234,30 @@ def cdata(sql: str) -> str:
     return f"<![CDATA[{sql}]]>"
 
 
+def sql_request(
+    group: str, datasource: str, sql: str, max_rows: int, *, response: str = "Record"
+) -> str:
+    """Return the body of a request to the SQL endpoint.
+
+    Args:
+        group: Name of the request, returned with the result
+        datasource: Aspen datasource name
+        sql: SQLplus query
+        max_rows: Most rows in the whole result
+        response: "Record" for a list of records, "Original" for columns and rows
+
+    Raises:
+        ValueError: If the query contains "]]>" (see cdata())
+    """
+    return (
+        f'<SQL g="{group}" t="SQLplus" ds={xml_attr(datasource)} '
+        f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
+        f'm="{int(max_rows)}" to="30" response="{response}" s="1">'  # s=1 for Select
+        f"{cdata(sql)}"
+        f"</SQL>"
+    )
+
+
 class QueryBuilder(ABC):  # noqa: B024
     """Abstract base class for query building strategies.
 
@@ -328,16 +352,7 @@ class SqlHistoryQueryBuilder(QueryBuilder):
         # Build SQL query - use history(80) for field length
         sql_query = f"Select {select_clause} from history(80) where {where_clause}"
 
-        # Build XML request for SQL endpoint with response="Record" for clean JSON arrays
-        xml = (
-            f'<SQL g="aspy21_history" t="SQLplus" ds={xml_attr(datasource)} '
-            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'm="{int(max_rows)}" to="30" response="Record" s="1">'  # s=1 for Select
-            f"{cdata(sql_query)}"
-            f"</SQL>"
-        )
-
-        return xml
+        return sql_request("aspy21_history", datasource, sql_query, max_rows)
 
 
 class SqlSnapshotQueryBuilder(QueryBuilder):
@@ -376,15 +391,7 @@ class SqlSnapshotQueryBuilder(QueryBuilder):
 
         sql_query = f"Select {select_clause} from all_records where name in ({tag_list_str})"
 
-        xml = (
-            f'<SQL g="aspy21_snapshot" t="SQLplus" ds={xml_attr(datasource)} '
-            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'm="{len(tags)}" to="30" response="Record" s="1">'
-            f"{cdata(sql_query)}"
-            f"</SQL>"
-        )
-
-        return xml
+        return sql_request("aspy21_snapshot", datasource, sql_query, len(tags))
 
 
 class SqlSearchQueryBuilder(QueryBuilder):
@@ -423,16 +430,7 @@ class SqlSearchQueryBuilder(QueryBuilder):
             f"from all_records where {where_clause}"
         )
 
-        # Build XML request for SQL endpoint
-        xml = (
-            f'<SQL g="aspy21_search" t="SQLplus" ds={xml_attr(datasource)} '
-            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'm="{int(max_results)}" to="30" response="Original" s="1">'
-            f"{cdata(sql_query)}"
-            f"</SQL>"
-        )
-
-        return xml
+        return sql_request("aspy21_search", datasource, sql_query, max_results, response="Original")
 
 
 class SqlDescriptionQueryBuilder(QueryBuilder):
@@ -455,12 +453,8 @@ class SqlDescriptionQueryBuilder(QueryBuilder):
             f"Select {name_column(tags)}, name->ip_description d "
             f"from all_records where name in ({tag_list_str})"
         )
-        return (
-            f'<SQL g="aspy21_descriptions" t="SQLplus" ds={xml_attr(datasource)} '
-            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'm="{len(tags)}" to="30" response="Original" s="1">'
-            f"{cdata(sql_query)}"
-            f"</SQL>"
+        return sql_request(
+            "aspy21_descriptions", datasource, sql_query, len(tags), response="Original"
         )
 
 
@@ -484,13 +478,7 @@ class SqlDefinitionQueryBuilder(QueryBuilder):
             f"Select {name_column(tags)}, definition "
             f"from all_records where name in ({tag_list_str})"
         )
-        return (
-            f'<SQL g="aspy21_definitions" t="SQLplus" ds={xml_attr(datasource)} '
-            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'm="{len(tags)}" to="30" response="Record" s="1">'
-            f"{cdata(sql_query)}"
-            f"</SQL>"
-        )
+        return sql_request("aspy21_definitions", datasource, sql_query, len(tags))
 
 
 # Column of the aggregates table with the values of each read type
@@ -567,13 +555,7 @@ class SqlAggregatesQueryBuilder(QueryBuilder):
         logger.debug(f"Generated SQL query: {full_sql}")
 
         # The row limit (m) applies to the whole result, not per tag
-        return (
-            f'<SQL g="aspy21_aggregates" t="SQLplus" ds={xml_attr(datasource)} '
-            f'dso="CHARINT=N;CHARFLOAT=N;CHARTIME=N;CONVERTERRORS=N" '
-            f'm="{int(max_rows)}" to="30" response="Record" s="1">'
-            f"{cdata(full_sql)}"
-            f"</SQL>"
-        )
+        return sql_request("aspy21_aggregates", datasource, full_sql, max_rows)
 
 
 def wall_clock_period(start: str, end: str) -> pd.Timedelta:

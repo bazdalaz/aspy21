@@ -40,7 +40,7 @@ from .errors import AspenSqlError, is_no_data_result, sql_response_json
 from .log_text import get_logger, name_some, shorten
 from .models import IncludeFields, OutputFormat, ReaderType
 from .query_builder import SqlDefinitionQueryBuilder, wall_clock_period
-from .retry import RETRY_STATUS_CODES, failure_reason, send
+from .retry import RETRY_STATUS_CODES, failure_reason, post_sql
 from .search import SEARCH_TAG_CAP, SPARE_TAGS, SearchServer, add_descriptions, find_tags
 from .tag_types import TAG_TYPES, TagType, parse_definitions
 from .utils import (
@@ -1408,14 +1408,8 @@ class AspenClient:
         logger.debug(f"SQL query XML: {xml}")
         generation = TAG_TYPES.generation
         try:
-            response = send(
-                self._client,
-                "POST",
-                f"{base_url}/SQL",
-                retries=self.retries,
-                auth=call_auth[0],
-                content=xml,
-                headers={"Content-Type": "text/xml"},
+            response = post_sql(
+                self._client, base_url, xml, retries=self.retries, auth=call_auth[0]
             )
             records = sql_response_json(response)
             # An empty body means that the server knows none of the tags
